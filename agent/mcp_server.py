@@ -103,6 +103,32 @@ def profile_status(name: str) -> str:
         _call("GET", "/api/v1/profiles/%s/status" % _q(name)), indent=1)
 
 
+@mcp.tool()
+def edit_profile(name: str, fields_json: str) -> str:
+    """Edit a profile. `fields_json` is a JSON object of fields to change
+    (same fields as the dashboard edit): e.g. {"client_tag": "client-a",
+    "proxy_name": "my-proxy"} — proxy_name "" detaches the proxy;
+    {"custom_proxy": {"type": "socks5", "host": "1.2.3.4", "port": 1080}}
+    sets a raw proxy; also os, engine, group_name, timezone, locale,
+    user_agent, screen_width/screen_height, fingerprint modes and
+    {"regenerate_fingerprint": true}. Refused while the profile runs."""
+    try:
+        fields = json.loads(fields_json)
+    except ValueError as exc:
+        raise RuntimeError("fields_json is not valid JSON: %s" % exc)
+    if not isinstance(fields, dict):
+        raise RuntimeError("fields_json must be a JSON object")
+    return json.dumps(
+        _call("PATCH", "/api/v1/profiles/%s" % _q(name), fields), indent=1)
+
+
+@mcp.tool()
+def delete_profile(name: str) -> str:
+    """Permanently delete a profile (refused while it is running)."""
+    return json.dumps(
+        _call("DELETE", "/api/v1/profiles/%s" % _q(name)), indent=1)
+
+
 # ---------------------------------------------------------------------------
 # Drive sessions (agent-controlled browser)
 # ---------------------------------------------------------------------------

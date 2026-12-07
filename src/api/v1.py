@@ -16,6 +16,8 @@ Routes (Bearer-auth, scoped):
     GET    /api/v1/profiles                       profiles:read
     POST   /api/v1/profiles                       profiles:write
     GET    /api/v1/profiles/{name}                profiles:read
+    PATCH  /api/v1/profiles/{name}                profiles:write
+    DELETE /api/v1/profiles/{name}                profiles:write
     POST   /api/v1/profiles/{name}/launch         profiles:launch
     POST   /api/v1/profiles/{name}/stop           profiles:launch
     GET    /api/v1/profiles/{name}/status         profiles:read
@@ -292,6 +294,221 @@ def v1_get_profile(name: str,
     view = _view(persona)
     view["status"] = _status_of(name)
     return {"profile": view}
+
+
+class ProfileEditBody(BaseModel):
+    """Body for PATCH /api/v1/profiles/{name} (mirrors the dashboard's
+    profile edit; every field optional, only given fields change)."""
+
+    client_tag: str | None = None
+    os: str | None = None
+    engine: str | None = None
+    proxy_name: str | None = None  # "" detaches the proxy
+    custom_proxy: dict | None = None  # {type, host, port, username, ...}
+    group_name: str | None = None  # "" ungroups
+    timezone: str | None = None
+    locale: str | None = None
+    user_agent: str | None = None
+    platform: str | None = None
+    screen_width: int | None = None
+    screen_height: int | None = None
+    webgl_vendor: str | None = None
+    webgl_renderer: str | None = None
+    hardware_concurrency: int | None = None
+    device_memory: int | None = None
+    timezone_mode: str | None = None
+    language_mode: str | None = None
+    webrtc_mode: str | None = None
+    location_mode: str | None = None
+    location_perm: str | None = None
+    display_lang_mode: str | None = None
+    screen_mode: str | None = None
+    fonts_mode: str | None = None
+    webgl_mode: str | None = None
+    webgpu_mode: str | None = None
+    noise_canvas: bool | None = None
+    noise_webgl: bool | None = None
+    noise_audio: bool | None = None
+    noise_mediadevice: bool | None = None
+    noise_clientrects: bool | None = None
+    noise_speech: bool | None = None
+    ext_mode: str | None = None
+    sync_mode: str | None = None
+    bsettings_mode: str | None = None
+    random_fingerprint: bool | None = None
+    regenerate_fingerprint: bool = False
+    platform_acct: str | None = None
+    startup_urls: list | None = None
+    remark: str | None = None
+
+
+def _refuse_if_busy(name: str):
+    """409 when the profile is running (dashboard) or agent-driven."""
+    if _status_of(name) in ("running", "starting", "downloading"):
+        raise HTTPException(
+            409, "profile '%s' is %s; stop it before editing"
+                 % (name, _status_of(name)))
+    if drive_session_active(name):
+        raise HTTPException(
+            409, "profile '%s' has an active drive session; "
+                 "close it before editing" % name)
+
+
+@router.patch("/profiles/{name}",
+              dependencies=[Depends(require_bearer(_keys.SCOPE_WRITE))])
+def v1_edit_profile(name: str, body: ProfileEditBody):
+    """Edit a profile (same fields and rules as the dashboard edit)."""
+    manager = _CTX.profile_manager
+    if manager is None:
+        raise HTTPException(500, "profile manager not configured")
+    try:
+        persona = manager.get(name)
+    except KeyError:
+        raise HTTPException(404, "no profile named '%s'" % name)
+    _refuse_if_busy(name)
+
+    fields: dict = {}
+    if body.client_tag is not None:
+        fields["client_tag"] = body.client_tag
+    if body.os is not None:
+        if body.os not in _VALID_OS:
+            raise HTTPException(
+                400, "os must be one of %s" % (list(_VALID_OS),))
+        fields["os"] = body.os
+    if body.engine is not None:
+        try:
+            from src.engines import normalize_engine_name
+            fields["engine"] = normalize_engine_name(body.engine)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+    if body.proxy_name is not None:
+        if body.proxy_name == "":
+            fields["proxy"] = None
+        else:
+            try:
+                from src.proxy.manager import ProxyManager
+                fields["proxy"] = ProxyManager().get(body.proxy_name)
+            except KeyError:
+                raise HTTPException(
+                    400, "unknown proxy_name '%s'" % body.proxy_name)
+    if body.custom_proxy is not None:
+        cp = body.custom_proxy
+        ptype = (cp.get("type") or "").strip()
+        host = (cp.get("host") or "").strip()
+        try:
+            port = int(cp.get("port", 0))
+        except (ValueError, TypeError):
+            port = 0
+        if not ptype:
+            fields["proxy"] = None
+        elif not host or not (1 <= port <= 65535):
+            raise HTTPException(400, "custom proxy needs host and port")
+        elif ptype not in ("http", "https", "socks5", "socks4"):
+            raise HTTPException(400, "bad proxy type '%s'" % ptype)
+        else:
+            fields["proxy"] = {
+                "type": ptype, "host": host, "port": port,
+                "username": cp.get("username") or None,
+                "password": cp.get("password") or None,
+                "ip_checker": cp.get("ip_checker") or None,
+                "change_ip_url": cp.get("change_ip_url") or None}
+    if body.group_name is not None:
+        group_name = body.group_name.strip() or None
+        try:
+            manager.assign_group(name, group_name)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+    for key in ("timezone", "locale", "user_agent", "platform",
+                "webgl_vendor", "webgl_renderer", "hardware_concurrency",
+                "device_memory", "timezone_mode", "language_mode",
+                "webrtc_mode", "location_mode", "location_perm",
+                "display_lang_mode", "screen_mode", "fonts_mode",
+                "webgl_mode", "webgpu_mode", "noise_canvas", "noise_webgl",
+                "noise_audio", "noise_mediadevice", "noise_clientrects",
+                "noise_speech", "ext_mode", "sync_mode", "bsettings_mode",
+                "random_fingerprint"):
+        val = getattr(body, key)
+        if val is not None:
+            fields[key] = val
+    screen = {}
+    if body.screen_width is not None:
+        screen["width"] = body.screen_width
+    if body.screen_height is not None:
+        screen["height"] = body.screen_height
+    if screen:
+        merged = dict(persona.get("screen") or {})
+        merged.update(screen)
+        fields["screen"] = merged
+        vp = dict(persona.get("viewport") or {})
+        if body.screen_width is not None:
+            vp["width"] = body.screen_width
+        if body.screen_height is not None:
+            vp["height"] = max(400, body.screen_height - 80)
+        fields["viewport"] = vp
+    if body.regenerate_fingerprint:
+        try:
+            from src.fingerprints.generator import generate_persona
+            eng = fields.get("engine",
+                             persona.get("engine") or "camoufox")
+            gen_engine = {"camoufox": "firefox",
+                          "patchright": "chromium"}.get(eng, "firefox")
+            fresh = generate_persona(
+                name,
+                os=fields.get("os", persona.get("os", "windows")),
+                engine=gen_engine)
+            fp = dict(persona.get("fingerprint") or {})
+            for key in ("user_agent", "platform", "timezone", "locale",
+                        "screen", "viewport", "webgl_vendor",
+                        "webgl_renderer", "hardware_concurrency",
+                        "device_memory", "color_depth", "canvas_seed",
+                        "fonts", "touch_points"):
+                if key in fresh:
+                    fp[key] = fresh[key]
+            fields["fingerprint"] = fp
+        except Exception as exc:
+            raise HTTPException(
+                500, "fingerprint regeneration failed: %s" % exc)
+    try:
+        persona = manager.update(name, **fields)
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(400, str(exc))
+    # Top-level columns the manager keeps outside the persona blob.
+    if (body.platform_acct is not None or body.startup_urls is not None
+            or body.remark is not None):
+        import json as _json
+        with manager._connect() as conn:
+            if body.platform_acct is not None:
+                conn.execute(
+                    "UPDATE profiles SET platform_acct = ? WHERE name = ?",
+                    (body.platform_acct or None, name))
+            if body.startup_urls is not None:
+                conn.execute(
+                    "UPDATE profiles SET startup_urls = ? WHERE name = ?",
+                    (_json.dumps(body.startup_urls), name))
+            if body.remark is not None:
+                conn.execute(
+                    "UPDATE profiles SET remark = ? WHERE name = ?",
+                    (body.remark or None, name))
+        persona = manager.get(name)
+    view = _view(persona)
+    view["status"] = _status_of(name)
+    return {"profile": view}
+
+
+@router.delete("/profiles/{name}",
+               dependencies=[Depends(require_bearer(_keys.SCOPE_WRITE))])
+def v1_delete_profile(name: str):
+    """Permanently delete a profile (refuses while running/driven)."""
+    manager = _CTX.profile_manager
+    if manager is None:
+        raise HTTPException(500, "profile manager not configured")
+    try:
+        manager.get(name)
+    except KeyError:
+        raise HTTPException(404, "no profile named '%s'" % name)
+    _refuse_if_busy(name)
+    manager.delete(name, permanent=True)
+    return {"profile": name, "deleted": True}
 
 
 @router.post("/profiles/{name}/launch")
