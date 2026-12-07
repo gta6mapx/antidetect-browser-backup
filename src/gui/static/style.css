@@ -37,26 +37,30 @@
   --toast-shadow: #00000066;
   --scrollbar-hov: #33334f;
   --line-strong: #33334f;
-  --font-body: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-  --font-display: "Space Grotesk", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, Menlo, monospace;
+  /* Self-hosted webfonts are not vendored (no reachable font mirror from
+   * the build environment), so the stacks deliberately lead with the OS
+   * UI fonts — Segoe UI on Windows, system-ui elsewhere. */
+  --font-body: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-display: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace;
 }
-/* Light theme (AdsPower-style): white surfaces, blue accents, dark text.
+/* Light theme: white surfaces, the same brand violet as dark (darkened
+ * for contrast), dark text.
  * Activated by data-theme="light" on <html>; choice persisted in localStorage. */
 html[data-theme="light"] {
   --bg: #ffffff; --bg2: #f5f7fa;
   --surface: #ffffff; --surface2: #eef1f6;
   --line: #dfe3ea; --line-soft: #eef1f5;
   --text: #1a1c22; --muted: #5f6368; --dim: #8a8f98;
-  --violet: #1a73e8; --violet-deep: #1669c7; --violet-dim: #1a73e81a;
-  --lilac: #1967d2; --mint: #0b8043; --mint-dim: #e6f4ea;
+  --violet: #6D5CE8; --violet-deep: #5A48D7; --violet-dim: #6D5CE81a;
+  --lilac: #7B68F0; --mint: #0b8043; --mint-dim: #e6f4ea;
   --amber: #e37400; --red: #d93025; --grey: #9aa0a6;
   --on-accent: #ffffff;
-  --accent-glow: #1a73e844;
-  --btn-shadow: #1a73e833;
-  --select-hl: #1a73e844;
-  --focus-ring: #1a73e822;
-  --tag-border: #1a73e833;
+  --accent-glow: #6D5CE844;
+  --btn-shadow: #6D5CE833;
+  --select-hl: #6D5CE844;
+  --focus-ring: #6D5CE822;
+  --tag-border: #6D5CE833;
   --logo-glow: #0b804388;
   --pulse-ring: #0b804355;
   --danger-ghost: #d9302511;
@@ -655,8 +659,9 @@ select.ps-in { cursor: pointer; }
  *  2. Elevation: 4 violet-tinted shadow levels (--elev-1..4), never flat grey.
  *  3. Surfaces: gradient washes on sidebar/stats/modals + "lit from above"
  *     1px inner highlight (--top-hi) on cards, buttons, chips, inputs.
- *  4. Type: Space Grotesk display with -0.025em tracking, antialiased body,
- *     tabular numerals on every stat/number, refined uppercase labels.
+ *  4. Type: system UI stack (no webfonts vendored) with tight display
+ *     tracking, antialiased body, tabular numerals on every stat/number,
+ *     refined uppercase labels.
  *  5. Buttons: richer 3-stop primary gradient with inner top light + deep
  *     colored drop shadow; ghost buttons get borders + lift; danger is tinted.
  *  6. Status: soft tinted backgrounds + tinted borders for ok/warn/err pills.
@@ -671,7 +676,7 @@ select.ps-in { cursor: pointer; }
   /* --- core surfaces: deeper ink with violet undertint --- */
   --bg: #090910; --bg2: #0E0E17; --bg-soft: #101019;
   --surface: #14141E; --surface2: #1A1A28;
-  --card: var(--surface); --ink: var(--text);
+  --card: var(--surface); --ink: var(--text); --fg: var(--text);
   --line: #26263A; --line-soft: #1C1C2C; --line-strong: #34345A;
   /* --- text hierarchy --- */
   --text: #EFF0F7; --muted: #A6A9C4; --dim: #676B8A;
@@ -724,41 +729,42 @@ select.ps-in { cursor: pointer; }
 html[data-theme="light"] {
   --bg: #FBFCFE; --bg2: #F3F5F9; --bg-soft: #EDF1F7;
   --surface: #FFFFFF; --surface2: #EEF2F7;
-  --card: #FFFFFF; --ink: var(--text);
+  --card: #FFFFFF; --ink: var(--text); --fg: var(--text);
   --line: #E1E6EE; --line-soft: #EEF2F7; --line-strong: #C7D0DE;
   --text: #14161C; --muted: #5B6472; --dim: #8B93A3;
-  --violet: #1a73e8; --violet-deep: #1663C7; --violet-dim: #1a73e814;
-  --lilac: #1967D2; --mint: #0B8043; --mint-dim: #E3F3E9;
+  /* Same brand violet hue as the dark theme, darkened for contrast on white. */
+  --violet: #6D5CE8; --violet-deep: #5A48D7; --violet-dim: #6D5CE814;
+  --lilac: #7B68F0; --mint: #0B8043; --mint-dim: #E3F3E9;
   --amber: #D97A00; --red: #D93025; --grey: #9AA0A6;
   --info: #0B57D0;
-  --accent-glow: #1a73e840; --btn-shadow: #1a73e82E;
-  --select-hl: #1a73e82E; --focus-ring: #1a73e81F;
-  --tag-border: #1a73e833; --logo-glow: #0b804366; --pulse-ring: #0b804344;
-  --danger-ghost: #d930250D; --accent-soft: #1a73e81A;
+  --accent-glow: #6D5CE840; --btn-shadow: #6D5CE82E;
+  --select-hl: #6D5CE82E; --focus-ring: #6D5CE81F;
+  --tag-border: #6D5CE833; --logo-glow: #0b804366; --pulse-ring: #0b804344;
+  --danger-ghost: #d930250D; --accent-soft: #6D5CE81A;
   --overlay: #2B344280; --toast-shadow: #1018282E;
   --scrollbar-hov: #B9C2D0;
   --elev-1: 0 1px 2px rgba(16,24,40,.08);
   --elev-2: 0 4px 14px rgba(16,24,40,.10), 0 1px 4px rgba(16,24,40,.06);
-  --elev-3: 0 14px 36px rgba(16,24,40,.14), 0 4px 14px rgba(26,115,232,.08);
-  --elev-4: 0 28px 72px rgba(16,24,40,.20), 0 8px 28px rgba(26,115,232,.10);
-  --glow-accent: 0 0 24px rgba(26,115,232,.28);
+  --elev-3: 0 14px 36px rgba(16,24,40,.14), 0 4px 14px rgba(109,92,232,.08);
+  --elev-4: 0 28px 72px rgba(16,24,40,.20), 0 8px 28px rgba(109,92,232,.10);
+  --glow-accent: 0 0 24px rgba(109,92,232,.28);
   --glow-mint: 0 0 20px rgba(11,128,67,.22);
   --glow-red: 0 0 20px rgba(217,48,37,.20);
   --glow-amber: 0 0 20px rgba(217,122,0,.22);
   --top-hi: inset 0 1px 0 rgba(255,255,255,.9);
-  --ring: 0 0 0 3px rgba(26,115,232,.18), 0 0 12px rgba(26,115,232,.18);
-  --violet-soft: rgba(26,115,232,.10);
+  --ring: 0 0 0 3px rgba(109,92,232,.18), 0 0 12px rgba(109,92,232,.18);
+  --violet-soft: rgba(109,92,232,.10);
   --mint-soft: rgba(11,128,67,.09);  --mint-line: rgba(11,128,67,.32);
   --amber-soft: rgba(217,122,0,.10); --amber-line: rgba(217,122,0,.35);
   --red-soft: rgba(217,48,37,.07);   --red-line: rgba(217,48,37,.32);
   --info-soft: rgba(11,87,208,.08);  --info-line: rgba(11,87,208,.32);
-  --btn-primary-grad: linear-gradient(180deg, #3E8CF1 0%, #1a73e8 45%, #1663C7 100%);
+  --btn-primary-grad: linear-gradient(180deg, #8B7CFF 0%, #6D5CE8 45%, #5A48D7 100%);
   --btn-primary-shadow: inset 0 1px 0 rgba(255,255,255,.32), inset 0 -1px 0 rgba(10,40,90,.22),
-    0 6px 18px rgba(26,115,232,.32), 0 2px 6px rgba(16,24,40,.12);
+    0 6px 18px rgba(109,92,232,.32), 0 2px 6px rgba(16,24,40,.12);
   --btn-ghost-grad: linear-gradient(180deg, #FFFFFF, #F5F8FB);
-  --side-wash: radial-gradient(120% 42% at 50% 0%, rgba(26,115,232,.07), transparent 70%);
+  --side-wash: radial-gradient(120% 42% at 50% 0%, rgba(109,92,232,.07), transparent 70%);
   --modal-wash: linear-gradient(180deg, #FFFFFF, rgba(255,255,255,0) 32%);
-  --brand-grad: linear-gradient(180deg, #14161C 10%, #1967D2 115%);
+  --brand-grad: linear-gradient(180deg, #14161C 10%, #6D5CE8 115%);
   --input-bg: linear-gradient(180deg, #F6F8FB, #FFFFFF);
   --input-shadow: inset 0 1px 2px rgba(16,24,40,.07), 0 1px 0 rgba(255,255,255,.7);
   --seg-bg: #E7ECF3; --seg-shadow: inset 0 1px 3px rgba(16,24,40,.10);
@@ -1072,7 +1078,7 @@ html[data-theme="light"] .ps-user-chip .ps-role { color: var(--violet); }
 
 /* ================= 9. SELECTION, FOCUS, SCROLLBAR ================= */
 ::selection { background: rgba(154,139,255,.34); color: #FFFFFF; }
-html[data-theme="light"] ::selection { background: rgba(26,115,232,.20); color: inherit; }
+html[data-theme="light"] ::selection { background: rgba(109,92,232,.20); color: inherit; }
 * { scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
 ::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-thumb {
@@ -1874,7 +1880,7 @@ input[type="checkbox"]:disabled { opacity: .45; cursor: not-allowed; transform: 
   box-shadow: inset 3px 0 0 var(--accent);
 }
 html[data-theme="light"] .ps-table tbody tr:hover {
-  background: #eef4ff;
+  background: var(--violet-dim);
 }
 /* Action buttons always visible (see the interaction layer note). */
 .ps-table tbody tr .ps-actions {
@@ -1909,9 +1915,9 @@ html[data-theme="light"] .ps-table tbody tr:hover {
 /* VIP Analytics dashboard */
 .ps-an-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px; margin-bottom: 16px; }
 .ps-an-card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px; }
-.ps-an-card.gold { border-color: #f5b94255; background: linear-gradient(135deg, var(--card), #f5b94211); }
-.ps-an-card.warn { border-color: #ff6b6b55; }
-.ps-an-card.ok { border-color: #3ddc8455; }
+.ps-an-card.gold { border-color: var(--amber-line); background: linear-gradient(135deg, var(--card), var(--amber-soft)); }
+.ps-an-card.warn { border-color: var(--red-line); }
+.ps-an-card.ok { border-color: var(--mint-line); }
 .ps-an-k { font-size: 13px; color: var(--dim); margin-bottom: 6px; }
 .ps-an-v { font-size: 34px; font-weight: 700; }
 .ps-an-sub { font-size: 12px; color: var(--dim); margin-top: 4px; }
@@ -1921,7 +1927,7 @@ html[data-theme="light"] .ps-table tbody tr:hover {
 .ps-an-panel h3 { margin: 0 0 12px; font-size: 15px; }
 .ps-an-row { display: flex; align-items: center; gap: 10px; margin: 8px 0; }
 .ps-an-label { width: 170px; font-size: 13px; flex-shrink: 0; }
-.ps-an-track { flex: 1; height: 8px; background: #ffffff14; border-radius: 4px; overflow: hidden; }
+.ps-an-track { flex: 1; height: 8px; background: color-mix(in srgb, var(--text) 8%, transparent); border-radius: 4px; overflow: hidden; }
 .ps-an-track.big { height: 10px; margin-top: 10px; }
 .ps-an-fill { height: 100%; border-radius: 4px; transition: width .4s; }
 .ps-an-val { width: 40px; text-align: right; font-size: 13px; font-weight: 600; }
@@ -1934,21 +1940,21 @@ html[data-theme="light"] .ps-table tbody tr:hover {
 .ps-scraper-controls { display: flex; align-items: center; gap: 10px; }
 .ps-scraper-controls label { font-size: 13px; color: var(--dim); display: flex; align-items: center; gap: 6px; }
 .ps-in.sm { width: 70px; padding: 6px 8px; }
-.ps-warn-banner { background: #f5b94218; border: 1px solid #f5b94255; border-radius: 8px; padding: 10px 14px; font-size: 13px; margin-bottom: 14px; }
-.ps-ok { color: #3ddc84; font-weight: 600; }
-.ps-err { color: #ff6b6b; }
+.ps-warn-banner { background: var(--amber-soft); border: 1px solid var(--amber-line); border-radius: 8px; padding: 10px 14px; font-size: 13px; margin-bottom: 14px; }
+.ps-ok { color: var(--mint); font-weight: 600; }
+.ps-err { color: var(--red); }
 .ps-dim { color: var(--dim); }
 
 /* VIP Analytics — premium */
 .ps-an-hero { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; margin-bottom: 16px; }
 .ps-an-card { display: flex; gap: 14px; align-items: center; background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 18px; position: relative; overflow: hidden; }
-.ps-an-card::before { content: ""; position: absolute; inset: 0 0 auto 0; height: 3px; background: var(--accent, #6aa8ff); opacity: .8; }
-.ps-an-card.hero1 { --accent: #6aa8ff; }
-.ps-an-card.hero2 { --accent: #f5b942; background: linear-gradient(135deg, var(--card), #f5b94214); }
-.ps-an-card.hero3 { --accent: #3ddc84; }
-.ps-an-card.hero5 { --accent: #b48cff; }
-.ps-an-card.hero-warn { --accent: #ff6b6b; }
-.ps-an-card.hero-ok { --accent: #3ddc84; }
+.ps-an-card::before { content: ""; position: absolute; inset: 0 0 auto 0; height: 3px; background: var(--accent, var(--violet)); opacity: .8; }
+.ps-an-card.hero1 { --accent: var(--info); }
+.ps-an-card.hero2 { --accent: var(--amber); background: linear-gradient(135deg, var(--card), var(--amber-soft)); }
+.ps-an-card.hero3 { --accent: var(--mint); }
+.ps-an-card.hero5 { --accent: var(--lilac); }
+.ps-an-card.hero-warn { --accent: var(--red); }
+.ps-an-card.hero-ok { --accent: var(--mint); }
 .ps-an-ic { font-size: 30px; filter: drop-shadow(0 2px 6px #0006); }
 .ps-an-v { font-size: 32px; font-weight: 800; letter-spacing: -.5px; }
 .ps-an-v small { font-size: 14px; font-weight: 400; color: var(--dim); }
@@ -1959,9 +1965,9 @@ html[data-theme="light"] .ps-table tbody tr:hover {
 .ps-an-legend b { color: var(--fg); }
 .ps-an-feed { max-height: 320px; overflow-y: auto; }
 .ps-an-act { display: flex; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--border); }
-.ps-an-act-dot { width: 8px; height: 8px; border-radius: 50%; background: #6aa8ff; margin-top: 6px; flex-shrink: 0; }
+.ps-an-act-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--info); margin-top: 6px; flex-shrink: 0; }
 .ps-an-act-t { font-size: 13px; font-weight: 600; }
-.ps-an-act-tg { color: #6aa8ff; font-weight: 400; }
+.ps-an-act-tg { color: var(--info); font-weight: 400; }
 .ps-an-act-s { font-size: 12px; color: var(--dim); margin-top: 2px; }
 
 /* Proxy Scraper — advanced filters */
@@ -1973,26 +1979,12 @@ html[data-theme="light"] .ps-table tbody tr:hover {
 .ps-in.sm.wide { width: 130px; }
 .ps-scraper-stats { font-size: 13px; color: var(--dim); margin-bottom: 12px; }
 .ps-scraper-stats b { color: var(--fg); }
-.ps-g-badge { display: inline-block; min-width: 18px; height: 18px; line-height: 18px; text-align: center; border-radius: 50%; background: #4285f4; color: #fff; font-size: 11px; font-weight: 700; margin-left: 6px; vertical-align: middle; }
+.ps-g-badge { display: inline-block; min-width: 18px; height: 18px; line-height: 18px; text-align: center; border-radius: 50%; background: var(--accent); color: #fff; font-size: 11px; font-weight: 700; margin-left: 6px; vertical-align: middle; }
 
 /* Proxy Scraper — bulk test */
 .ps-bulk-card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; margin-bottom: 12px; }
 .ps-bulk-h { margin-bottom: 8px; font-size: 13px; }
 .ps-bulk-ta { width: 100%; min-height: 70px; font-family: monospace; font-size: 12px; resize: vertical; margin-bottom: 8px; }
 .ps-bulk-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-.ps-warn { color: #f0ad4e; font-weight: 600; }
-.px-status.warn { color: #f0ad4e; }
-
-/* Update banner (in-app update check). */
-.ps-update-banner {
-  margin: 8px 12px 0;
-  padding: 8px 10px;
-  border-radius: 8px;
-  background: rgba(245, 158, 11, 0.12);
-  border: 1px solid rgba(245, 158, 11, 0.4);
-  font-size: 12px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
+.ps-warn { color: var(--amber); font-weight: 600; }
+.px-status.warn { color: var(--amber); }

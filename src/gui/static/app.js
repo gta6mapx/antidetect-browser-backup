@@ -82,7 +82,6 @@ const api = {
   purgeOldTrash: () => req("POST", "/api/trash/purge"),
   getPreferences: () => req("GET", "/api/preferences"),
   savePreferences: (prefs) => req("POST", "/api/preferences", JSON.stringify({preferences: prefs})),
-  updateCheck: () => req("GET", "/api/update-check"),
   testProxy: (name) => req("POST", "/api/proxies/" + encodeURIComponent(name) + "/test"),
   testCustomProxy: (ptype, host, port, username, password) =>
     req("POST", "/api/proxies/test-custom", JSON.stringify({
@@ -110,11 +109,6 @@ const api = {
     "/api/profiles/" + encodeURIComponent(profile) + "/extensions/" +
     encodeURIComponent(ext) + "/toggle",
     JSON.stringify({ enabled })),
-  rpaRecipes: () => req("GET", "/api/rpa/recipes")
-    .then(d => d.recipes || d || []),
-  rpaRun: (recipe_id, profile) => req("POST", "/api/rpa/run",
-    JSON.stringify({ recipe_id, profile })),
-  rpaJobs: () => req("GET", "/api/rpa/jobs").then(d => d.jobs || d || []),
   activity: () => req("GET", "/api/activity").then(d => d.activity || []),
   clearActivity: () => req("DELETE", "/api/activity"),
   exportProfiles: (names) => req("POST", "/api/profiles/export",
@@ -232,6 +226,32 @@ function toast(message, kind = "info") {
   setTimeout(() => el.remove(), 4300);
 }
 
+/* ---------------- Field validation ---------------- */
+// Uses the .ps-in.invalid / [aria-invalid] styles from style.css: mark the
+// field, focus it, and tell the owner via the usual toast. The mark clears
+// as soon as the owner starts typing in the field again.
+function markInvalid(el, message) {
+  if (!el) return;
+  el.classList.add("invalid", "shake");
+  el.setAttribute("aria-invalid", "true");
+  el.addEventListener("animationend",
+    () => el.classList.remove("shake"), { once: true });
+  try { el.focus(); } catch { /* field may be hidden */ }
+  if (message) toast(message, "error");
+}
+function clearInvalid(el) {
+  el.classList.remove("invalid", "shake");
+  el.removeAttribute("aria-invalid");
+}
+document.addEventListener("input", (e) => {
+  const t = e.target;
+  if (t && t.classList && t.classList.contains("invalid")) clearInvalid(t);
+});
+document.addEventListener("change", (e) => {
+  const t = e.target;
+  if (t && t.classList && t.classList.contains("invalid")) clearInvalid(t);
+});
+
 function relTime(iso) {
   if (!iso) return "—";
   const t = new Date(iso).getTime();
@@ -335,17 +355,32 @@ function statusCell(p) {
   return `<span class="ps-status-dot ${esc(st)}"></span><span class="ps-status-label">${esc(label)}</span>${err}`;
 }
 
+/* Reset search/tag/group filters and re-query (no-results empty state). */
+function clearProfileFilters() {
+  state.query = "";
+  state.tag = null;
+  state.group = "";
+  state.page = 1;
+  const s = $("search"); if (s) s.value = "";
+  const gf = $("group-filter"); if (gf) gf.value = "";
+  refreshProfiles();
+}
+
 function renderTable() {
   const body = $("profiles-body");
   const rows = state.profiles.filter(matches);
   if (rows.length === 0) {
-    const empty = state.profiles.length === 0
+    const filtersActive = !!(state.query || state.tag || state.group);
+    const empty = (!filtersActive && state.total === 0)
       ? `<div class="ps-empty"><div>No profiles yet.</div>
          <button class="ps-btn primary sm" id="empty-new">+ Create one</button></div>`
-      : `<div class="ps-empty"><div>No profiles match your search or tag filter.</div></div>`;
+      : `<div class="ps-empty"><div>No profiles match your search or tag filter.</div>
+         <button class="ps-btn ghost sm" id="empty-clear-filters">Clear filters</button></div>`;
     body.innerHTML = `<tr><td colspan="9">${empty}</td></tr>`;
     const b = $("empty-new");
-    if (b) b.addEventListener("click", () => openModal("modal-new"));
+    if (b) b.addEventListener("click", () => showView("new-profile"));
+    const cf = $("empty-clear-filters");
+    if (cf) cf.addEventListener("click", clearProfileFilters);
     renderPagination();
     return;
   }
@@ -520,7 +555,11 @@ async function bulkStop() {
 async function bulkDelete() {
   const names = selectedNames();
   if (names.length === 0) { toast("No profiles selected", "error"); return; }
-  if (!confirm(`Delete ${names.length} profiles? This cannot be undone.`)) return;
+  if (!(await psConfirm({
+    title: `Delete ${names.length} profiles?`,
+    body: "The selected profiles will move to Trash — you can restore them from there.",
+    confirmLabel: "Delete", danger: true,
+  }))) return;
   // Smart: delete in parallel batches, track progress.
   let ok = 0, failed = [];
   const BATCH = 5;
@@ -695,8 +734,6 @@ document.addEventListener("click", (e) => {
     const mode = seg.dataset.val;
     $("edit-proxy-saved").hidden = mode !== "saved";
     $("edit-proxy-custom").hidden = mode !== "custom";
-    $("edit-proxy-rotating").hidden = mode !== "rotating";
-    $("edit-proxy-provider").hidden = mode !== "provider";
     e.preventDefault();
     return;
   }
@@ -954,6 +991,7 @@ function renderNewOverview() {
     ["Canvas", toggleState("canvas")],
     ["WebGL Image", toggleState("webgl")],
     ["AudioContext", toggleState("audio")],
+    ["Media device", toggleState("mediadevice")],
     ["ClientRects", toggleState("clientrects")],
     ["SpeechVoices", toggleState("speech")],
     ["Proxy", $("np-proxy").selectedOptions[0]?.textContent || "Direct"],
@@ -991,8 +1029,17 @@ if ($("np-ua-shuffle")) $("np-ua-shuffle").addEventListener("click", async () =>
 
 if ($("form-new-page")) $("form-new-page").addEventListener("submit", async (e) => {
   e.preventDefault();
-  const name = $("np-name").value.trim() ||
-    `profile-${Date.now().toString(36)}`;
+  const nameEl = $("np-name");
+  if (!nameEl.value.trim()) {
+    // Name lives on the General pane — bring it into view before marking.
+    document.querySelectorAll("#new-tabs .ps-tab").forEach(x =>
+      x.classList.toggle("active", x.dataset.tab === "general"));
+    document.querySelectorAll("#view-new-profile .ps-tabpane").forEach(pn =>
+      pn.classList.toggle("active", pn.dataset.pane === "general"));
+    markInvalid(nameEl, "Profile name is required.");
+    return;
+  }
+  const name = nameEl.value.trim();
   const payload = {
     name,
     os: pillVal("np-os") || "linux",
@@ -1045,7 +1092,11 @@ async function renderExtensionsList(profileName) {
   });
   wrap.querySelectorAll("[data-ext-del]").forEach(btn => {
     btn.addEventListener("click", async () => {
-      if (!confirm(`Remove extension "${btn.dataset.extDel}"?`)) return;
+      if (!(await psConfirm({
+        title: `Remove extension "${btn.dataset.extDel}"?`,
+        body: "The extension will be removed from this profile. This cannot be undone.",
+        confirmLabel: "Remove", danger: true,
+      }))) return;
       try {
         await api.deleteExtension(profileName, btn.dataset.extDel);
         toast("Extension removed", "success");
@@ -1069,16 +1120,6 @@ async function onExtensionUpload(e) {
 }
 
 /* ---------------- RPA UI ---------------- */
-if ($("nav-rpa")) $("nav-rpa").addEventListener("click", () => {
-  // Attach workflow builder first (so button always works).
-  try { initWorkflowBuilder(); } catch (e) { console.warn("wf init:", e); }
-  try { renderRpaRecipes(); } catch (e) { console.warn("rpa recipes:", e); }
-  try { renderRpaActivities(); } catch (e) { console.warn("rpa activities:", e); }
-  try { populateRpaRun(); } catch (e) { console.warn("rpa run:", e); }
-  try { renderRpaJobs(); } catch (e) { console.warn("rpa jobs:", e); }
-  openModal("modal-rpa");
-});
-
 document.querySelectorAll("#rpa-tabs .ps-tab").forEach(t => {
   t.addEventListener("click", () => {
     document.querySelectorAll("#rpa-tabs .ps-tab").forEach(x =>
@@ -1087,49 +1128,6 @@ document.querySelectorAll("#rpa-tabs .ps-tab").forEach(t => {
       pn.classList.toggle("active", pn.dataset.pane === t.dataset.tab));
   });
 });
-
-async function renderRpaRecipes() {
-  const wrap = $("rpa-recipes-list");
-  if (!wrap) return;
-  let recipes = [];
-  try { recipes = await api.rpaRecipes(); }
-  catch (e) { wrap.innerHTML = `<div class="ps-empty">Failed to load recipes.</div>`; return; }
-  const list = Array.isArray(recipes) ? recipes : Object.values(recipes);
-  if (list.length === 0) {
-    wrap.innerHTML = `<div class="ps-empty">No workflows yet. Add via CLI or API.</div>`;
-    return;
-  }
-  wrap.innerHTML = list.map(r => {
-    const id = r.id || r.name;
-    const name = r.name || r.id;
-    return `<div class="ps-group-row">
-      <span class="ps-mono">${esc(name)}</span>
-      <span class="dim">${esc(r.description || "")}</span>
-      <span style="flex:1"></span>
-      <button class="ps-btn ghost sm" data-rpa-export="${esc(id)}" title="Export JSON">⬇</button>
-      <button class="ps-btn ghost sm" data-rpa-run="${esc(id)}">Run</button>
-    </div>`;
-  }).join("");
-  wrap.querySelectorAll("[data-rpa-export]").forEach(btn => {
-    btn.addEventListener("click", async () => {
-      try {
-        const r = await api.get(`/api/rpa/recipes/${encodeURIComponent(btn.dataset.rpaExport)}`);
-        const blob = new Blob([JSON.stringify(r.recipe || r, null, 2)], { type: "application/json" });
-        const a = document.createElement("a");
-        a.href = URL.createObjectURL(blob);
-        a.download = (btn.dataset.rpaExport) + ".json";
-        a.click();
-        toast("Workflow exported.", "success");
-      } catch (e) { toast(`Export failed: ${e.message || e}`, "error"); }
-    });
-  });
-  wrap.querySelectorAll("[data-rpa-run]").forEach(btn => {
-    btn.addEventListener("click", () => {
-      $("rpa-recipe").value = btn.dataset.rpaRun;
-      document.querySelector('#rpa-tabs [data-tab="run"]').click();
-    });
-  });
-}
 
 async function renderRpaActivities() {
   const wrap = $("rpa-activities-list");
@@ -1155,14 +1153,14 @@ async function renderRpaActivities() {
 }
 
 function populateRpaRun() {
+  // Fills only the Run form's recipe select; the shared profile select
+  // (#rpa-profile) is owned by rpaProfileOptions() in the Phase 7 block.
   $("rpa-recipe").innerHTML = `<option value="">Loading…</option>`;
   api.rpaRecipes().then(recipes => {
     const list = Array.isArray(recipes) ? recipes : Object.values(recipes);
     $("rpa-recipe").innerHTML = list.map(r =>
       `<option value="${esc(r.id || r.name)}">${esc(r.name || r.id)}</option>`).join("");
   }).catch(() => { $("rpa-recipe").innerHTML = `<option value="">No recipes</option>`; });
-  $("rpa-profile").innerHTML = state.profiles.map(p =>
-    `<option value="${esc(p.name)}">${esc(p.name)}</option>`).join("");
 }
 
 /* ---------------- Workflow Builder (AdsPower-style) ---------------- */
@@ -1324,7 +1322,7 @@ function initWorkflowBuilder() {
       await req("POST", "/api/rpa/recipes", JSON.stringify(recipe));
       toast(`Workflow "${name}" saved.`, "success");
       closeModal($("modal-workflow"));
-      renderRpaRecipes();
+      api.rpaRecipes().then(renderRpaRecipes);
     } catch (e) {
       toast(`Save failed: ${e.message || e}`, "error");
     }
@@ -1356,7 +1354,7 @@ function initWorkflowBuilder() {
         }
         await req("POST", "/api/rpa/recipes", JSON.stringify(recipe));
         toast(`Workflow "${recipe.name}" imported.`, "success");
-        renderRpaRecipes();
+        api.rpaRecipes().then(renderRpaRecipes);
       } catch (e) {
         toast(`Import failed: ${e.message || e}`, "error");
       }
@@ -1365,36 +1363,19 @@ function initWorkflowBuilder() {
   }
 }
 
-async function renderRpaJobs() {
-  const wrap = $("rpa-jobs-list");
-  if (!wrap) return;
-  let jobs = [];
-  try { jobs = await api.rpaJobs(); }
-  catch (e) { wrap.innerHTML = `<div class="ps-empty">Failed to load jobs.</div>`; return; }
-  const list = Array.isArray(jobs) ? jobs : Object.values(jobs);
-  if (list.length === 0) {
-    wrap.innerHTML = `<div class="ps-empty">No RPA jobs yet.</div>`;
-    return;
-  }
-  wrap.innerHTML = list.slice(-20).reverse().map(j => `
-    <div class="ps-group-row">
-      <span class="ps-tag">${esc(j.status || "unknown")}</span>
-      <span class="ps-mono">${esc(j.recipe_id || j.recipe || "")}</span>
-      <span class="dim">${esc(j.profile || "")}</span>
-      <span class="dim">${esc(j.id || "")}</span>
-    </div>`).join("");
-}
-
 async function onRpaRun(e) {
   e.preventDefault();
   const recipe = $("rpa-recipe").value;
   const profile = $("rpa-profile").value;
   if (!recipe || !profile) { toast("Pick a recipe and profile", "error"); return; }
   try {
-    const r = await api.rpaRun(recipe, profile);
-    toast(`RPA job started: ${r.job_id || r.id || ""}`, "success");
+    // Server contract (RpaRunBody): {recipe_id, profile_name, data_path?, headless?}.
+    const r = await api.rpaRun({ recipe_id: recipe, profile_name: profile,
+      data_path: $("rpa-data").value.trim() || null,
+      headless: $("rpa-headless").value === "1" });
+    toast(`RPA job started: ${r.job_id || ""}`, "success");
     document.querySelector('#rpa-tabs [data-tab="jobs"]').click();
-    setTimeout(renderRpaJobs, 2000);
+    await renderRpaJobs(await api.rpaJobs());
   } catch (err) { toast("Run failed: " + (err.message || err), "error"); }
 }
 
@@ -1430,7 +1411,11 @@ async function renderActivityList() {
 }
 
 if ($("btn-activity-clear")) $("btn-activity-clear").addEventListener("click", async () => {
-  if (!confirm("Clear the activity log?")) return;
+  if (!(await psConfirm({
+    title: "Clear the activity log?",
+    body: "All activity entries will be removed. This cannot be undone.",
+    confirmLabel: "Clear", danger: true,
+  }))) return;
   try {
     await api.clearActivity();
     toast("Activity log cleared", "success");
@@ -1465,7 +1450,11 @@ async function onAction(name, act, evt) {
       await api.stop(name);
       toast(`Stopped "${name}".`, "success");
     } else if (act === "delete") {
-      if (!confirm(`Delete profile "${name}"? This cannot be undone.`)) return;
+      if (!(await psConfirm({
+        title: `Delete profile "${name}"?`,
+        body: "It will move to Trash — you can restore it from there.",
+        confirmLabel: "Delete", danger: true,
+      }))) return;
       await api.deleteProfile(name);
       state.selected.delete(name);
       toast(`Deleted "${name}".`, "success");
@@ -1545,7 +1534,6 @@ document.querySelectorAll('#row-menu [data-menu]').forEach(btn => {
     else if (action === "edit-fingerprint") openEdit(name, "fingerprint");
     else if (action === "cookies") openCookies(name);
     else if (action === "copy") {
-      if (!confirm(`Copy profile "${name}"?`)) return;
       try {
         await api.createProfile({ name: name + "-copy", copy_from: name });
         toast(`Profile copied as "${name}-copy".`, "success");
@@ -1563,7 +1551,12 @@ async function openCacheInfo(name) {
   try {
     const d = await api.get(`/api/profiles/${encodeURIComponent(name)}/cache`);
     const size = d.size_mb != null ? `${d.size_mb} MB` : "unknown";
-    if (confirm(`Cache for "${name}": ${size}\n\nClear cache data?`)) {
+    const clear = await psConfirm({
+      title: `Clear cache for "${name}"?`,
+      body: `Current cache size: ${size}. The browser rebuilds the cache as you browse.`,
+      confirmLabel: "Clear cache",
+    });
+    if (clear) {
       await req("DELETE", `/api/profiles/${encodeURIComponent(name)}/cache`);
       toast("Cache cleared.", "success");
     }
@@ -1908,6 +1901,15 @@ function profilesSignature() {
   return JSON.stringify([state.total, state.tag_counts, rows]);
 }
 
+/* Skeleton rows shown in the profiles table until the first data lands
+ * (matches the static placeholder rows in index.html). */
+function renderProfilesSkeleton() {
+  const body = $("profiles-body");
+  if (!body) return;
+  const row = `<tr class="ps-skeleton-row"><td colspan="11"><div class="ps-skeleton">&nbsp;</div></td></tr>`;
+  body.innerHTML = row.repeat(4);
+}
+
 async function refreshProfiles() {
   if (refreshing) return;
   refreshing = true;
@@ -1979,7 +1981,6 @@ setInterval(autoRefresh, 5000);
 
 /* ---------------- Modals ---------------- */
 function openModal(id) {
-  if (id === "modal-new") loadProxyOptions();
   $(id).hidden = false;
   const first = $(id).querySelector("input[type=text], select");
   if (first) setTimeout(() => first.focus(), 50);
@@ -1996,8 +1997,44 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") document.querySelectorAll(".ps-overlay").forEach(bd => bd.hidden = true);
 });
 
+/* ---------------- Confirm dialog ----------------
+ * psConfirm({title, body, confirmLabel, danger}) -> Promise<boolean>:
+ * the app's one styled replacement for the native browser dialog.
+ * Resolves true on confirm, false on cancel / backdrop click / Escape. */
+let _confirmSettle = null;
+function psConfirm({ title, body, confirmLabel, danger } = {}) {
+  const bd = $("modal-confirm");
+  if (!bd) return Promise.resolve(false);
+  if (_confirmSettle) _confirmSettle(false); // never stack two dialogs
+  $("confirm-title").textContent = title || "Are you sure?";
+  $("confirm-body").textContent = body || "";
+  const ok = $("confirm-ok");
+  ok.textContent = confirmLabel || "Confirm";
+  ok.className = "ps-btn " + (danger ? "danger" : "primary");
+  bd.hidden = false;
+  // Focus the safe choice on destructive dialogs, the action otherwise.
+  (danger ? $("confirm-cancel") : ok).focus();
+  return new Promise((resolve) => { _confirmSettle = resolve; });
+}
+function _settleConfirm(v) {
+  const bd = $("modal-confirm");
+  if (bd) bd.hidden = true;
+  const settle = _confirmSettle;
+  _confirmSettle = null;
+  if (settle) settle(v);
+}
+if ($("confirm-ok")) $("confirm-ok").addEventListener("click", () => _settleConfirm(true));
+if ($("confirm-cancel")) $("confirm-cancel").addEventListener("click", () => _settleConfirm(false));
+if ($("modal-confirm")) $("modal-confirm").addEventListener("mousedown", (e) => {
+  if (e.target === $("modal-confirm")) _settleConfirm(false);
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && _confirmSettle) _settleConfirm(false);
+});
+
 async function loadProxyOptions(selId, keepOption) {
-  const sel = $(selId || "new-proxy");
+  const sel = $(selId);
+  if (!sel) return;
   try {
     state.proxies = await api.listProxies();
     state.proxiesLoaded = true;
@@ -2010,30 +2047,6 @@ async function loadProxyOptions(selId, keepOption) {
   ).join("");
   if ([...sel.options].some(o => o.value === cur)) sel.value = cur;
 }
-
-/* ---------------- New profile ---------------- */
-if ($("form-new")) $("form-new").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const payload = {
-    name: $("new-name").value.trim(),
-    os: $("new-os").value,
-    engine: $("new-engine").value === "patchright" ? "patchright" : "camoufox",
-  };
-  const proxyName = $("new-proxy").value;
-  const tag = $("new-tag").value.trim();
-  if (proxyName) payload.proxy_name = proxyName;
-  if (tag) payload.client_tag = tag;
-  if (!payload.name) { toast("Profile name is required.", "error"); return; }
-  try {
-    await api.createProfile(payload);
-    toast(`Created "${payload.name}".`, "success");
-    closeModal(e.target);
-    e.target.reset();
-    await refreshProfiles();
-  } catch (err) {
-    toast("Create failed: " + (err.message || err), "error");
-  }
-});
 
 /* ---------------- Bulk import ---------------- */
 if ($("form-bulk")) $("form-bulk").addEventListener("submit", async (e) => {
@@ -2255,8 +2268,6 @@ function fillEditForm(prof) {
     b.classList.toggle("active", b.dataset.val === "custom"));
   $("edit-proxy-saved").hidden = true;
   $("edit-proxy-custom").hidden = false;
-  $("edit-proxy-rotating").hidden = true;
-  $("edit-proxy-provider").hidden = true;
   $("edit-px-type").value = "";
   $("edit-px-host").value = "";
   $("edit-px-port").value = "";
@@ -2360,9 +2371,19 @@ function fillEditForm(prof) {
 
 async function submitEdit(e) {
   e.preventDefault();
+  const nameEl = $("edit-display-name");
+  if (!nameEl.value.trim()) {
+    // Name lives on the General pane — bring it into view before marking.
+    document.querySelectorAll("#edit-tabs .ps-tab").forEach(x =>
+      x.classList.toggle("active", x.dataset.tab === "general"));
+    document.querySelectorAll("#form-edit .ps-tabpane").forEach(pn =>
+      pn.classList.toggle("active", pn.dataset.pane === "general"));
+    markInvalid(nameEl, "Profile name is required.");
+    return;
+  }
   const name = $("edit-name").value;
   const num = id => { const v = $(id).value.trim(); return v === "" ? null : parseInt(v, 10); };
-  // Proxy: saved, custom, rotating, provider (AdsPower-style).
+  // Proxy: saved or custom (AdsPower-style).
   const customProxy = !$("edit-proxy-custom").hidden;
   let proxy_name = $("edit-proxy").value;
   let custom_proxy = null;
@@ -2440,7 +2461,11 @@ async function submitEdit(e) {
 
 async function regenFingerprint() {
   const name = $("edit-name").value;
-  if (!confirm(`Regenerate fingerprint for "${name}"? The current fingerprint will be replaced.`)) return;
+  if (!(await psConfirm({
+    title: `Regenerate fingerprint for "${name}"?`,
+    body: "The current fingerprint will be replaced. This cannot be undone.",
+    confirmLabel: "Regenerate", danger: true,
+  }))) return;
   try {    await api.updateProfile(name, { regenerate_fingerprint: true });
     toast("Fingerprint regenerated.", "success");
     const prof = await api.getProfile(name);
@@ -2664,7 +2689,11 @@ async function renderTrash() {
       renderTrash(); refreshProfiles();
     }));
     box.querySelectorAll("[data-purge]").forEach(b => b.addEventListener("click", async () => {
-      if (!confirm("Hamesha ke liye delete? '" + b.dataset.purge + "'")) return;
+      if (!(await psConfirm({
+        title: `Permanently delete "${b.dataset.purge}"?`,
+        body: "This profile will be deleted from Trash forever. This cannot be undone.",
+        confirmLabel: "Delete forever", danger: true,
+      }))) return;
       await api.purgeTrash(b.dataset.purge);
       toast("Delete ho gaya", "ok");
       renderTrash();
@@ -2716,7 +2745,11 @@ function renderGroupsList() {
   wrap.querySelectorAll("[data-group-del]").forEach(btn => {
     btn.addEventListener("click", async () => {
       const name = btn.dataset.groupDel;
-      if (!confirm(`Delete group "${name}"? Its profiles become ungrouped.`)) return;
+      if (!(await psConfirm({
+        title: `Delete group "${name}"?`,
+        body: "Its profiles will become ungrouped.",
+        confirmLabel: "Delete", danger: true,
+      }))) return;
       try {
         await api.deleteGroup(name);
         toast(`Group "${name}" deleted`, "success");
@@ -2813,7 +2846,12 @@ async function renderProxiesList() {
   });
   $("px-bulk-del").addEventListener("click", async () => {
     const names = [...wrap.querySelectorAll(".px-sel:checked")].map(cb => cb.dataset.pxSel);
-    if (!names.length || !confirm(`${names.length} proxies delete karne hain?`)) return;
+    if (!names.length) return;
+    if (!(await psConfirm({
+      title: `Delete ${names.length} proxies?`,
+      body: "The selected proxies will be removed. This cannot be undone.",
+      confirmLabel: "Delete", danger: true,
+    }))) return;
     try {
       const d = await api.bulkDeleteProxies(names);
       toast(`Deleted ${d.deleted.length}`, "success");
@@ -2862,7 +2900,11 @@ async function renderProxiesList() {
   wrap.querySelectorAll("[data-px-del]").forEach(btn => {
     btn.addEventListener("click", async () => {
       const name = btn.closest("[data-proxy]").dataset.proxy;
-      if (!confirm(`Delete proxy "${name}"?`)) return;
+      if (!(await psConfirm({
+        title: `Delete proxy "${name}"?`,
+        body: "This cannot be undone.",
+        confirmLabel: "Delete", danger: true,
+      }))) return;
       try {
         await api.deleteProxy(name);
         toast(`Proxy "${name}" deleted`, "success");
@@ -3071,7 +3113,7 @@ function rpaProfileOptions() {
 
 function renderRpaRecipes(recipes) {
   rpa.recipes = recipes || [];
-  const box = $("rpa-recipes");
+  const box = $("rpa-recipes-list");
   if (!rpa.recipes.length) {
     box.innerHTML = `<div class="ps-empty">No recipes yet — paste a recipe JSON below and save it.</div>`;
     return;
@@ -3088,7 +3130,11 @@ function renderRpaRecipes(recipes) {
   box.querySelectorAll("[data-rpa-del]").forEach(b =>
     b.addEventListener("click", async () => {
       const id = b.getAttribute("data-rpa-del");
-      if (!confirm("Delete recipe " + id + "?")) return;
+      if (!(await psConfirm({
+        title: `Delete recipe ${id}?`,
+        body: "This cannot be undone.",
+        confirmLabel: "Delete", danger: true,
+      }))) return;
       try { await api.rpaDeleteRecipe(id); toast("Recipe deleted.", "success"); }
       catch (err) { toast("Delete failed: " + (err.message || err), "error"); }
       await renderRpaRecipes(await api.rpaRecipes());
@@ -3104,12 +3150,12 @@ async function rpaStartRun(recipeId) {
     const res = await api.rpaRun({ recipe_id: recipeId, profile_name: profile,
                                    data_path: dataPath, headless });
     toast("RPA job started: " + res.job_id, "success");
-    await renderRpaJobs();
+    await renderRpaJobs(await api.rpaJobs());
   } catch (err) { toast("Run failed: " + (err.message || err), "error"); }
 }
 
 function renderRpaJobs(jobs) {
-  const box = $("rpa-jobs");
+  const box = $("rpa-jobs-list");
   if (!jobs || !jobs.length) {
     box.innerHTML = `<div class="ps-empty">No jobs yet.</div>`;
     return;
@@ -3173,7 +3219,7 @@ function renderRpaJobs(jobs) {
 
 async function rpaRefreshAll() {
   try { renderRpaRecipes(await api.rpaRecipes()); }
-  catch (err) { $("rpa-recipes").innerHTML = `<div class="ps-empty">Load failed: ${esc(err.message || err)}</div>`; }
+  catch (err) { $("rpa-recipes-list").innerHTML = `<div class="ps-empty">Load failed: ${esc(err.message || err)}</div>`; }
   try { renderRpaJobs(await api.rpaJobs()); } catch { /* non-fatal */ }
 }
 
@@ -3189,8 +3235,12 @@ function rpaStopPoll() {
 }
 
 if ($("nav-rpa")) $("nav-rpa").addEventListener("click", async () => {
+  // Attach workflow builder first (so its buttons always work).
+  try { initWorkflowBuilder(); } catch (e) { console.warn("wf init:", e); }
+  try { renderRpaActivities(); } catch (e) { console.warn("rpa activities:", e); }
   openModal("modal-rpa");
   rpaProfileOptions();
+  populateRpaRun();
   await rpaRefreshAll();
   rpaStartPoll();
 });
@@ -3217,18 +3267,9 @@ if ($("btn-rpa-create")) $("btn-rpa-create").addEventListener("click", async () 
     setTheme(currentTheme() === "light" ? "dark" : "light"));
   if (logoutBtn) logoutBtn.addEventListener("click", logout);
   await requireAuth();  // redirects to /login when there is no valid session
-  // In-app update check (best-effort, silent on failure).
-  try {
-    const uc = await api.updateCheck();
-    if (uc.update_available && $("update-banner")) {
-      $("update-banner").hidden = false;
-      $("btn-update-now").addEventListener("click", () => {
-        toast("pc\\update.bat chalao, phir run.bat restart karo", "info");
-      });
-    }
-  } catch { /* non-fatal */ }
   try { state.proxies = await api.listProxies(); } catch { /* non-fatal */ }
   await refreshGroups();
+  renderProfilesSkeleton();
   await refreshProfiles();
   const gf = $("form-group-new");
   if (gf) gf.addEventListener("submit", onGroupCreate);
@@ -3340,7 +3381,11 @@ async function renderApiKeys() {
       ${k.revoked ? "" : `<button class="ps-btn ghost" data-revoke-key="${k.id}">Revoke</button>`}
     </div>`).join("") : `<div class="ps-empty">No API keys yet.</div>`;
   wrap.querySelectorAll("[data-revoke-key]").forEach(b => b.addEventListener("click", async () => {
-    if (!confirm("Revoke this API key?")) return;
+    if (!(await psConfirm({
+      title: "Revoke this API key?",
+      body: "Anything using this key will lose access immediately. This cannot be undone.",
+      confirmLabel: "Revoke", danger: true,
+    }))) return;
     await api.revokeApiKey(b.dataset.revokeKey);
     toast("Key revoked", "success"); renderApiKeys();
   }));
@@ -3374,7 +3419,11 @@ async function renderWebhooks() {
       <button class="ps-btn ghost" data-del-wh="${w.id}">Delete</button>
     </div>`).join("") : `<div class="ps-empty">No webhooks yet.</div>`;
   wrap.querySelectorAll("[data-del-wh]").forEach(b => b.addEventListener("click", async () => {
-    if (!confirm("Delete this webhook?")) return;
+    if (!(await psConfirm({
+      title: "Delete this webhook?",
+      body: "This cannot be undone.",
+      confirmLabel: "Delete", danger: true,
+    }))) return;
     await api.deleteWebhook(b.dataset.delWh);
     toast("Webhook deleted", "success"); renderWebhooks();
   }));

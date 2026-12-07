@@ -24,11 +24,6 @@
           <div class="ps-brand-sub">Profile Manager</div>
         </div>
       </div>
-      <div id="update-banner" class="ps-update-banner" hidden>
-        <span>&#8595; Naya version available</span>
-        <button class="ps-btn ghost sm" id="btn-update-now">Update karo</button>
-      </div>
-
       <nav class="ps-nav">
         <button class="ps-navitem active" id="nav-profiles"><span class="ps-nav-ic">&#9783;</span><span>Profiles</span></button>
         <button class="ps-navitem" id="nav-trash"><span class="ps-nav-ic">&#128465;</span><span>Trash</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
@@ -122,7 +117,10 @@
               </tr>
             </thead>
             <tbody id="profiles-body">
-              <tr><td colspan="11"><div class="ps-empty">Loading profiles&hellip;</div></td></tr>
+              <tr class="ps-skeleton-row"><td colspan="11"><div class="ps-skeleton">&nbsp;</div></td></tr>
+              <tr class="ps-skeleton-row"><td colspan="11"><div class="ps-skeleton">&nbsp;</div></td></tr>
+              <tr class="ps-skeleton-row"><td colspan="11"><div class="ps-skeleton">&nbsp;</div></td></tr>
+              <tr class="ps-skeleton-row"><td colspan="11"><div class="ps-skeleton">&nbsp;</div></td></tr>
             </tbody>
           </table>
         </div>
@@ -211,9 +209,9 @@
             <!-- General section -->
             <div class="ps-tabpane active" data-pane="general">
               <div class="ps-field">
-                <label class="ps-flabel" for="np-name">Name</label>
+                <label class="ps-flabel" for="np-name">Name (required)</label>
                 <div class="ps-in-wrap">
-                  <input class="ps-in" id="np-name" type="text" placeholder="Optional: profile name" maxlength="100">
+                  <input class="ps-in" id="np-name" type="text" placeholder="Profile name — required" maxlength="100">
                   <span class="ps-counter" id="np-name-count">0 / 100</span>
                 </div>
               </div>
@@ -268,7 +266,6 @@
                 <div class="ps-seg" id="np-proxy-mode">
                   <button type="button" class="ps-seg-btn active" data-val="custom">Custom</button>
                   <button type="button" class="ps-seg-btn" data-val="saved">Saved Proxies</button>
-                  <button type="button" class="ps-seg-btn" data-val="rotating">Rotating Proxy</button>
                 </div>
               </div>
               <div class="ps-field">
@@ -310,6 +307,7 @@
                   <button type="button" class="ps-pill" data-val="disabled">Disabled</button>
                   <button type="button" class="ps-pill active" data-val="proxy">Proxy UDP</button>
                 </div>
+                <p class="ps-hint">Stops websites from seeing your real network address.</p>
               </div>
               <div class="ps-field">
                 <label class="ps-flabel">Timezone</label>
@@ -318,16 +316,19 @@
                   <button type="button" class="ps-pill" data-val="real">Real</button>
                   <button type="button" class="ps-pill" data-val="custom">Custom</button>
                 </div>
+                <p class="ps-hint">The time zone websites see. Best kept matching your proxy's country.</p>
               </div>
               <div class="ps-field">
                 <label class="ps-flabel">Hardware noise</label>
                 <div class="ps-toggles">
                   <label class="ps-toggle-row"><span>Canvas</span><button type="button" class="ps-toggle" data-val="canvas" role="switch" aria-checked="false"><span class="ps-knob"></span></button></label>
                   <label class="ps-toggle-row"><span>WebGL Image</span><button type="button" class="ps-toggle" data-val="webgl" role="switch" aria-checked="false"><span class="ps-knob"></span></button></label>
-                  <label class="ps-toggle-row"><span>AudioContext</span><button type="button" class="ps-toggle" data-val="audio" role="switch" aria-checked="false"><span class="ps-knob"></span></button></label>
+                  <label class="ps-toggle-row"><span>AudioContext</span><button type="button" class="ps-toggle on" data-val="audio" role="switch" aria-checked="true"><span class="ps-knob"></span></button></label>
+                  <label class="ps-toggle-row"><span>Media device [Auto]</span><button type="button" class="ps-toggle on" data-val="mediadevice" role="switch" aria-checked="true"><span class="ps-knob"></span></button></label>
                   <label class="ps-toggle-row"><span>ClientRects</span><button type="button" class="ps-toggle on" data-val="clientrects" role="switch" aria-checked="true"><span class="ps-knob"></span></button></label>
                   <label class="ps-toggle-row"><span>SpeechVoices</span><button type="button" class="ps-toggle on" data-val="speech" role="switch" aria-checked="true"><span class="ps-knob"></span></button></label>
                 </div>
+                <p class="ps-hint">Adds tiny random changes so this profile's hardware looks unique instead of shared.</p>
               </div>
             </div>
             <!-- Advanced section -->
@@ -356,51 +357,6 @@
         </div>
       </div>
     </main>
-  </div>
-
-  <!-- ================= New Profile modal ================= -->
-  <div id="modal-new" class="ps-overlay center" hidden>
-    <div class="ps-modal ps-pop">
-      <div class="ps-drawer-h">
-        <div><div class="ps-eyebrow">Create</div><div class="ps-drawer-title">New Profile</div></div>
-        <button class="ps-x" data-close aria-label="Close">&#10005;</button>
-      </div>
-      <form id="form-new" class="ps-form">
-        <div class="ps-field">
-          <label class="ps-flabel" for="new-name">Profile name</label>
-          <input class="ps-in" id="new-name" type="text" required placeholder="e.g. client-acme-01">
-        </div>
-        <div class="ps-row">
-          <div class="ps-field">
-            <label class="ps-flabel" for="new-os">Operating system</label>
-            <select class="ps-in" id="new-os" required>
-              <option value="windows">Windows</option>
-              <option value="macos">macOS</option>
-              <option value="linux">Linux</option>
-            </select>
-          </div>
-          <div class="ps-field">
-            <label class="ps-flabel" for="new-proxy">Proxy</label>
-            <select class="ps-in" id="new-proxy"><option value="">None (direct)</option></select>
-          </div>
-        </div>
-        <div class="ps-field">
-          <label class="ps-flabel" for="new-engine">Browser engine</label>
-          <select class="ps-in" id="new-engine">
-            <option value="camoufox">Firefox (Camoufox) — fingerprint spoofing</option>
-            <option value="patchright">Chromium (Patchright) — driver stealth</option>
-          </select>
-        </div>
-        <div class="ps-field">
-          <label class="ps-flabel" for="new-tag">Client tag <span class="ps-flabel-hint">(optional)</span></label>
-          <input class="ps-in" id="new-tag" type="text" placeholder="e.g. acme">
-        </div>
-        <div class="ps-modal-foot">
-          <button type="button" class="ps-btn ghost" data-close>Cancel</button>
-          <button type="submit" class="ps-btn primary">Create</button>
-        </div>
-      </form>
-    </div>
   </div>
 
   <!-- ================= Profile row dropdown menu ================= -->
@@ -520,8 +476,6 @@
             <div class="ps-seg" id="edit-proxy-mode">
               <button type="button" class="ps-seg-btn active" data-val="custom">Custom</button>
               <button type="button" class="ps-seg-btn" data-val="saved">Saved Proxies</button>
-              <button type="button" class="ps-seg-btn" data-val="rotating">Rotating Proxy</button>
-              <button type="button" class="ps-seg-btn" data-val="provider">Proxy Provider</button>
             </div>
           </div>
           <div id="edit-proxy-saved" hidden>
@@ -529,16 +483,6 @@
               <label class="ps-flabel" for="edit-proxy">Proxy</label>
               <select class="ps-in" id="edit-proxy"><option value="">None (direct)</option></select>
             </div>
-          </div>
-          <div id="edit-proxy-rotating" hidden>
-            <div class="ps-field">
-              <label class="ps-flabel" for="edit-px-pool">Rotation pool</label>
-              <select class="ps-in" id="edit-px-pool" disabled><option value="">Coming soon…</option></select>
-            </div>
-            <p class="ps-hint">⚠️ Rotating proxy pools coming soon. Use Custom proxy for now.</p>
-          </div>
-          <div id="edit-proxy-provider" hidden>
-            <p class="ps-hint">⚠️ Proxy provider integration coming soon. Use Custom proxy for now.</p>
           </div>
           <div id="edit-proxy-custom">
             <div class="ps-field">
@@ -602,6 +546,7 @@
               <button type="button" class="ps-pill" data-val="disabled">Disabled</button>
               <button type="button" class="ps-pill active" data-val="proxy">Proxy UDP</button>
             </div>
+            <p class="ps-hint">Stops websites from seeing your real network address.</p>
           </div>
           <div class="ps-field">
             <label class="ps-flabel">Timezone</label>
@@ -611,6 +556,7 @@
               <button type="button" class="ps-pill" data-val="custom">Custom</button>
             </div>
             <input class="ps-in" id="edit-tz" type="text" placeholder="e.g. America/New_York" style="margin-top:8px" hidden>
+            <p class="ps-hint">The time zone websites see. Best kept matching your proxy's country.</p>
           </div>
           <div class="ps-field">
             <label class="ps-flabel">Location</label>
@@ -623,6 +569,7 @@
               <label class="ps-radio"><input type="radio" name="edit-loc-perm" value="ask" checked> <span>Ask each time</span></label>
               <label class="ps-radio"><input type="radio" name="edit-loc-perm" value="allow"> <span>Always allow</span></label>
             </div>
+            <p class="ps-hint">The location websites are shown when they ask for it.</p>
           </div>
           <div class="ps-field">
             <label class="ps-flabel">Language</label>
@@ -631,6 +578,7 @@
               <button type="button" class="ps-pill" data-val="custom">Custom</button>
             </div>
             <input class="ps-in" id="edit-locale" type="text" placeholder="e.g. en-US" style="margin-top:8px" hidden>
+            <p class="ps-hint">The language your browser tells websites you use.</p>
           </div>
           <div class="ps-field">
             <label class="ps-flabel">Display language</label>
@@ -639,6 +587,7 @@
               <button type="button" class="ps-pill" data-val="real">Real</button>
               <button type="button" class="ps-pill" data-val="custom">Custom</button>
             </div>
+            <p class="ps-hint">The language shown in the browser's own menus.</p>
           </div>
           <div class="ps-field">
             <label class="ps-flabel">Screen Resolution</label>
@@ -662,6 +611,7 @@
                 <input class="ps-in" id="edit-sh" type="number" min="600" max="4320" placeholder="Height">
               </div>
             </div>
+            <p class="ps-hint">The screen size websites think you have.</p>
           </div>
           <div class="ps-field">
             <label class="ps-flabel">Fonts</label>
@@ -669,6 +619,7 @@
               <button type="button" class="ps-pill active" data-val="default">Default</button>
               <button type="button" class="ps-pill" data-val="custom">Custom</button>
             </div>
+            <p class="ps-hint">The list of fonts websites can check on this profile.</p>
           </div>
           <div class="ps-field">
             <label class="ps-flabel">Hardware noise</label>
@@ -680,6 +631,7 @@
               <label class="ps-noise-item"><button type="button" class="ps-toggle on" data-val="clientrects" role="switch" aria-checked="true"><span class="ps-knob"></span></button><span>ClientRects</span></label>
               <label class="ps-noise-item"><button type="button" class="ps-toggle on" data-val="speech" role="switch" aria-checked="true"><span class="ps-knob"></span></button><span>SpeechVoices</span></label>
             </div>
+            <p class="ps-hint">Adds tiny random changes so this profile's hardware looks unique instead of shared.</p>
           </div>
           <div class="ps-field">
             <label class="ps-flabel">WebGL metadata</label>
@@ -703,6 +655,7 @@
                 <button type="button" class="ps-icon-btn" id="edit-renderer-shuffle" title="Random renderer">🔀</button>
               </div>
             </div>
+            <p class="ps-hint">The graphics card name websites can read.</p>
           </div>
           <div class="ps-field">
             <label class="ps-flabel">WebGPU</label>
@@ -711,6 +664,7 @@
               <button type="button" class="ps-pill" data-val="real">Real</button>
               <button type="button" class="ps-pill" data-val="disabled">Disabled</button>
             </div>
+            <p class="ps-hint">Newer graphics details websites can read. Usually follows WebGL.</p>
           </div>
           <div class="ps-field">
             <button type="button" class="ps-link" id="edit-fp-more">Show more ∨</button>
@@ -1042,6 +996,14 @@
           </div>
           <div id="rpa-recipes-list" class="ps-groups-list"></div>
           <p class="ps-hint" style="margin-top:8px">Workflows automate multi-step browser tasks across your anti-detect profiles — form filling, data extraction, scheduled runs.</p>
+          <div class="ps-field" style="margin-top:14px">
+            <label class="ps-flabel" for="rpa-recipe-json">Recipe JSON</label>
+            <textarea class="ps-in" id="rpa-recipe-json" rows="5" placeholder='{"name": "My recipe", "steps": [...]}'></textarea>
+            <div style="display:flex;gap:8px;margin-top:8px">
+              <button type="button" class="ps-btn primary sm" id="btn-rpa-create">Save recipe</button>
+              <button type="button" class="ps-btn ghost sm" id="btn-rpa-refresh">Refresh</button>
+            </div>
+          </div>
         </div>
         <div class="ps-tabpane" data-pane="activities">
           <div id="rpa-activities-list" class="ps-groups-list"></div>
@@ -1056,6 +1018,17 @@
             <div class="ps-field">
               <label class="ps-flabel" for="rpa-profile">Profile</label>
               <select class="ps-in" id="rpa-profile"></select>
+            </div>
+            <div class="ps-field">
+              <label class="ps-flabel" for="rpa-data">Data file (optional)</label>
+              <input class="ps-in" id="rpa-data" type="text" placeholder="Path to a CSV data file">
+            </div>
+            <div class="ps-field">
+              <label class="ps-flabel" for="rpa-headless">Browser</label>
+              <select class="ps-in" id="rpa-headless">
+                <option value="1" selected>Headless (background)</option>
+                <option value="0">Visible window</option>
+              </select>
             </div>
             <div class="ps-modal-foot">
               <button type="submit" class="ps-btn primary">Run recipe</button>
@@ -1382,6 +1355,20 @@
           <button type="button" class="ps-btn ghost" data-close>Close</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- ================= Confirm dialog (psConfirm) ================= -->
+  <div id="modal-confirm" class="ps-overlay center" hidden>
+    <div class="ps-modal ps-pop" style="max-width:440px" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-body">
+      <div class="ps-form" style="padding:20px 22px">
+        <h3 id="confirm-title" style="margin:0 0 8px">Are you sure?</h3>
+        <p class="ps-hint" id="confirm-body" style="margin:0"></p>
+        <div class="ps-modal-foot" style="margin-top:18px">
+          <button type="button" class="ps-btn ghost" id="confirm-cancel">Cancel</button>
+          <button type="button" class="ps-btn primary" id="confirm-ok">Confirm</button>
+        </div>
+      </div>
     </div>
   </div>
 
