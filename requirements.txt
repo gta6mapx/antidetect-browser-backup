@@ -27,6 +27,7 @@ ua-parser
 fastapi
 uvicorn
 python-multipart
+mcp<2  # hosted MCP server at /mcp (src/mcp_host.py); also used by agent/mcp_server.py
 zstandard
 indexed_zstd
 click

@@ -9,8 +9,51 @@ Two ways in, same API underneath:
 
 | Who | How |
 |---|---|
-| An agent **on this PC** (Claude Code, OpenCode, VS Code) | the MCP server in this folder (below) |
-| An agent **on another machine** (e.g. Muse on the owner's server) | the same HTTP API over Tailscale — see `docs/TAILSCALE.md` in the repo root docs or ask the owner |
+| An agent **on this PC** (Claude Code, OpenCode, VS Code) | the MCP server in this folder (below) — or the hosted MCP (next section), no install |
+| An agent **on another machine** (e.g. Muse on the owner's server) | the hosted MCP or the same HTTP API over Tailscale — see `docs/TAILSCALE.md` in the repo root docs or ask the owner |
+
+## Hosted MCP — no install
+
+The dashboard itself serves MCP at **`/mcp`** (streamable HTTP). Any
+MCP-capable agent connects with just the URL and its API key — no
+script to install or run:
+
+- On this PC: `http://127.0.0.1:8765/mcp`
+- From another machine: `https://<tailscale-or-tunnel-address>/mcp`
+  (the same address as the dashboard, with `/mcp` added)
+
+Every request carries the key as a header:
+`Authorization: Bearer <your-api-key>` (create the key as in step 1
+below — the scopes decide what the agent may do).
+
+**Claude Code:**
+
+```bat
+claude mcp add --transport http antidetect http://127.0.0.1:8765/mcp --header "Authorization: Bearer paste-your-key-here"
+```
+
+**Generic MCP config (JSON)** — for clients that take a server URL:
+
+```json
+{
+  "mcpServers": {
+    "antidetect": {
+      "url": "http://127.0.0.1:8765/mcp",
+      "headers": { "Authorization": "Bearer paste-your-key-here" }
+    }
+  }
+}
+```
+
+The hosted server exposes the same tools as the local MCP script
+(step 4), including profile edit/delete. One difference:
+`drive_screenshot` returns the PNG as base64 in its result
+(`screenshot_b64`) instead of saving a file — the browser runs on the
+server, not on the agent's machine.
+
+Prefer the hosted MCP whenever the agent supports remote/HTTP MCP
+servers; use the local script below only for agents that can only run
+stdio servers.
 
 ## 1. Create an API key
 
@@ -77,8 +120,8 @@ setx ANTIDETECT_API_KEY "paste-your-key-here"
 
 ## 4. Tools the agent gets
 
-Profiles: `list_profiles`, `create_profile`, `launch_profile`,
-`stop_profile`, `profile_status`.
+Profiles: `list_profiles`, `create_profile`, `edit_profile`,
+`delete_profile`, `launch_profile`, `stop_profile`, `profile_status`.
 
 Browser driving (a *drive session* launches the profile's browser under
 agent control — the profile must not already be running in the

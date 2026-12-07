@@ -17,6 +17,7 @@ import os
 import secrets
 import string
 import threading
+import time
 
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
@@ -67,11 +68,23 @@ def _actor(request) -> str:
         return user.get("username", "unknown")
     return getattr(user, "username", "unknown") or "unknown"
 
-# running[name] = {"status": "starting"|"running"|"stopped",
+# running[name] = {"status": "starting"|"running"|"stopped"|"failed"|...,
 #                  "launched": LaunchedProfile|None,
-#                  "error": str|None}
+#                  "error": str|None,
+#                  "cancel": threading.Event (set by stop / the launch
+#                            watchdog; the launch worker checks it
+#                            between startup stages),
+#                  "done": threading.Event (set when the launch worker
+#                          leaves the launch call),
+#                  "starting_since": float|None}
 _running = {}
 _running_lock = threading.Lock()
+
+# A launch stuck in "starting" longer than this (seconds) is declared
+# failed by the launch watchdog: a profile must never sit in "starting"
+# forever with no way out. Generous on purpose — a slow first start on
+# a loaded machine is still a start.
+LAUNCH_START_TIMEOUT = 180
 
 # last_used[name] = ISO-8601 UTC timestamp of the last successful launch
 _last_used = {}
@@ -212,15 +225,55 @@ def _v1_status(name):
         return entry["status"] if entry is not None else "stopped"
 
 
+def _launch_watchdog(name, entry):
+    """Daemon-thread body: fail a launch stuck in "starting".
+
+    Waits for the launch worker to leave the launch call
+    (``entry["done"]``). If LAUNCH_START_TIMEOUT passes first and this
+    entry is still in "starting", the launch is declared failed and
+    cancelled: the worker closes the browser if it ever does come up —
+    the same cleanup path as a manual stop — so nothing leaks, the
+    profile never sits in "starting" forever, and it can be relaunched.
+    """
+    if entry["done"].wait(LAUNCH_START_TIMEOUT):
+        return
+    with _running_lock:
+        if _running.get(name) is not entry or entry["status"] != "starting":
+            return
+        error = ("launch timed out — browser did not start in %ds"
+                 % LAUNCH_START_TIMEOUT)
+        entry["status"] = "failed"
+        entry["error"] = error
+        entry["cancel"].set()
+        entry["last_launch_at"] = 0  # Allow immediate relaunch.
+    print("[LAUNCH TIMEOUT] profile '%s': %s" % (name, error))
+    try:
+        from src.api import on_profile_failed
+        on_profile_failed(name, error)
+    except Exception:
+        pass
+
+
 def _launch_worker(name, persona):
-    """Daemon-thread body: launch the browser, then record the outcome."""
+    """Daemon-thread body: launch the browser, then record the outcome.
+
+    Stages: (1) make sure the browser binary exists (status
+    "downloading"), (2) launch the browser (status "starting"). The
+    stop endpoint can cancel at either stage via ``entry["cancel"]``
+    and :func:`_launch_watchdog` cancels a stage-2 launch that overruns
+    LAUNCH_START_TIMEOUT. Every exit path converges on the finish logic
+    below: a browser that arrives after its launch was cancelled,
+    timed out or superseded is closed immediately, never leaked, and
+    only the entry this worker created is ever mutated.
+    """
+    with _running_lock:
+        entry = _running.get(name)
+    if entry is None:
+        return
+    cancel = entry["cancel"]
     try:
         engine = _engine_for(persona)
         # Auto-download the browser binary (and fpgen model) if missing.
-        with _running_lock:
-            entry = _running.get(name)
-            if entry is not None and entry["status"] == "downloading":
-                pass  # status already set by the endpoint
         if not engine.binary_present():
             print("[DOWNLOAD] browser binary missing for '%s'; downloading..."
                   % name)
@@ -229,15 +282,23 @@ def _launch_worker(name, persona):
                     "browser binary download failed; check your internet "
                     "connection and try again")
             print("[DOWNLOAD] browser binary ready for '%s'" % name)
+        # Stage boundary: bail out if the launch was cancelled (or this
+        # entry was superseded by a newer launch) while downloading.
         with _running_lock:
-            entry = _running.get(name)
-            if entry is not None and entry["status"] == "downloading":
-                entry["status"] = "starting"
+            if cancel.is_set() or _running.get(name) is not entry:
+                entry["done"].set()
+                return
+            entry["status"] = "starting"
+            entry["starting_since"] = time.time()
+        threading.Thread(target=_launch_watchdog, args=(name, entry),
+                         daemon=True).start()
         launched = engine.launch_profile(persona, headless=False)
     except Exception as exc:
+        entry["done"].set()
         with _running_lock:
-            entry = _running.get(name)
-            if entry is not None and entry["status"] == "starting":
+            if (_running.get(name) is entry
+                    and entry["status"] in ("starting", "downloading")
+                    and not cancel.is_set()):
                 entry["status"] = "stopped"
                 entry["launched"] = None
                 entry["error"] = str(exc)[:500]
@@ -248,11 +309,12 @@ def _launch_worker(name, persona):
         except Exception:
             pass
         return
+    entry["done"].set()
     with _running_lock:
-        entry = _running.get(name)
-        if entry is None or entry.get("status") != "starting":
-            # The profile was stopped (or removed) while the browser was
-            # launching; do not leak a window the user cannot see in the GUI.
+        if _running.get(name) is not entry or entry["status"] != "starting":
+            # The profile was stopped, timed out or superseded while the
+            # browser was launching; do not leak a window the user
+            # cannot see in the GUI.
             still_wanted = False
         else:
             still_wanted = True
@@ -445,7 +507,15 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app):
-        yield
+        # The hosted MCP server (mounted at the end of create_app) needs
+        # its streamable-HTTP session manager running for the app's
+        # whole lifetime — a mounted sub-app's own lifespan never runs.
+        mcp_server = getattr(app.state, "mcp_server", None)
+        if mcp_server is not None:
+            async with mcp_server.session_manager.run():
+                yield
+        else:
+            yield
         _close_all_running()
 
     app = FastAPI(title="Anti-Detect Browser GUI backend", lifespan=lifespan)
@@ -1041,7 +1111,6 @@ def create_app() -> FastAPI:
             # or the browser is running. No time-based cooldown — the user
             # must be able to relaunch immediately after a failure or stop
             # ("limit na lagao").
-            import time
             if entry is not None and entry["status"] in (
                     "running", "starting", "downloading"):
                 raise HTTPException(
@@ -1057,7 +1126,10 @@ def create_app() -> FastAPI:
                 engine = None
             _running[name] = {"status": "downloading" if not binary_ok else "starting",
                               "launched": None, "error": None,
-                              "last_launch_at": time.time()}
+                              "last_launch_at": time.time(),
+                              "cancel": threading.Event(),
+                              "done": threading.Event(),
+                              "starting_since": None}
         threading.Thread(target=_launch_worker, args=(name, persona),
                          daemon=True).start()
         _activity_log.record(_actor(request), "profile.launch", name)
@@ -1065,13 +1137,23 @@ def create_app() -> FastAPI:
 
     @app.post("/api/profiles/{name}/stop")
     def stop_profile(request: Request, name: str):
-        """Stop a running profile's browser; never raises out of close()."""
+        """Stop a profile's browser; never raises out of close().
+
+        Also accepts a profile that is still starting or downloading:
+        its launch is cancelled (the launch worker aborts at the next
+        stage boundary and closes the browser if it appears anyway),
+        so a stuck launch always has a way out.
+        """
         with _running_lock:
             entry = _running.get(name)
             if entry is None or entry["status"] not in ("running",
-                                                        "starting"):
+                                                        "starting",
+                                                        "downloading"):
                 raise HTTPException(
                     404, "profile '%s' is not running" % name)
+            cancel = entry.get("cancel")
+            if cancel is not None:
+                cancel.set()
             launched = entry.get("launched")
             entry["status"] = "stopped"
             entry["launched"] = None
@@ -2476,6 +2558,14 @@ def create_app() -> FastAPI:
               launch_profile=_v1_launch, stop_profile=_v1_stop,
               profile_status=_v1_status, profile_view=_v1_profile_view,
               browser_launcher=_v1_browser_launcher)
+
+    # Hosted MCP server at /mcp (src/mcp_host.py): any MCP-capable AI
+    # connects with just this URL + its API key — no local script.
+    # Mounted after mount_api so the Bearer-bypass middleware (added by
+    # mount_api) already treats /mcp like /api/v1; the lifespan above
+    # runs its session manager.
+    from src.mcp_host import mount_mcp
+    mount_mcp(app)
 
     return app
 

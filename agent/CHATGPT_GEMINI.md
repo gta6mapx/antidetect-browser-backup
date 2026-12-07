@@ -76,7 +76,12 @@ Requires a ChatGPT plan with GPT creation.
 
 ## Step 3b — Gemini
 
-- **Gemini CLI** (and other MCP agents): use `agent/mcp_server.py`
+- **Hosted MCP (any MCP-capable client, incl. Gemini CLI):** the
+  dashboard serves MCP at `/mcp` on the tunnel address — connect with
+  the URL `https://<tunnel-address>/mcp` and the header
+  `Authorization: Bearer <key>`; nothing to install (see
+  `README.md`, "Hosted MCP — no install").
+- **Gemini CLI** (stdio MCP only): use `agent/mcp_server.py`
   exactly as in `README.md`, but set
   `ANTIDETECT_API_URL` to the **tunnel address** (or the Tailscale
   address when the CLI runs on a tailnet machine).

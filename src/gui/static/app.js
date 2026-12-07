@@ -357,7 +357,7 @@ function renderTable() {
       ipHtml = `<div class="ps-ip"><span class="ps-proxy"><span class="ps-proxy-ic">&#8646;</span>${esc(p.proxy_label)}</span><span class="ps-geo" data-host="${esc(host)}"></span></div>`;
     }
     const actionBtn = starting
-      ? `<button class="ps-btn ghost sm" disabled>${dl ? "Downloading…" : "Starting…"}</button>`
+      ? `<button class="ps-btn ghost sm" disabled>${dl ? "Downloading…" : "Starting…"}</button> <button class="ps-btn danger sm" data-act="stop">⏹ Close</button>`
       : running
         ? `<button class="ps-btn danger sm" data-act="stop">⏹ Close</button>`
         : `<button class="ps-btn primary sm" data-act="launch">🛡 Open</button>`;

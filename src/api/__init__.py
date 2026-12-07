@@ -7,8 +7,8 @@ Public surface
 --------------
 - :func:`mount_api` — mount the v1 router and the Bearer-bypass middleware
   on the GUI's FastAPI app. The GUI's own session auth stays the default;
-  only ``/api/v1/*`` requests carrying ``Authorization: Bearer <key>`` skip
-  the session check. Because the GUI's session middleware cannot be edited
+  only ``/api/v1/*`` (and ``/mcp``, the hosted MCP server) requests
+  carrying ``Authorization: Bearer <key>`` skip the session check. Because the GUI's session middleware cannot be edited
   from here, the bypass middleware verifies the key itself and then injects
   a short-lived dashboard session cookie for an existing admin user so the
   request reaches the router. The v1 router enforces the key's scopes
@@ -26,7 +26,6 @@ import src._vendor  # noqa: F401  (first import: keep vendored path setup)
 
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.requests import Request as _StarletteRequest
 
 from src.api import keys, v1, webhooks
 
@@ -104,10 +103,21 @@ async def _bearer_bypass_middleware(request, call_next):
     (3) Valid keys are stashed on ``request.state.api_key`` and a session
     cookie for an existing admin user is injected into the request headers
     so the GUI's session middleware passes the request to the router.
+
+    ``/mcp`` (the hosted MCP server, ``src/mcp_host.py``) is treated the
+    same way, with one difference: MCP clients have no dashboard-session
+    fallback, so a missing Bearer header is answered 401 here instead of
+    falling through to the session middleware's login redirect.
     """
     path = request.url.path
     auth = request.headers.get("authorization", "")
-    if not (path.startswith("/api/v1/") and auth.lower().startswith("bearer ")):
+    is_mcp = path == "/mcp" or path.startswith("/mcp/")
+    if is_mcp and not auth.lower().startswith("bearer "):
+        return JSONResponse(
+            {"error": "API key required (Authorization: Bearer <key>)"},
+            status_code=401)
+    if not ((path.startswith("/api/v1/") or is_mcp)
+            and auth.lower().startswith("bearer ")):
         return await call_next(request)
 
     token = auth[7:].strip()
@@ -132,13 +142,17 @@ async def _bearer_bypass_middleware(request, call_next):
     cookie_val = "%s=%s" % (COOKIE_NAME, session)
     if existing_cookie:
         cookie_val += "; " + existing_cookie
-    scope = dict(request.scope)
-    raw_headers = [(k, v) for k, v in scope.get("headers", [])
+    # Mutate the ORIGINAL scope's headers in place. Starlette's
+    # BaseHTTPMiddleware.call_next forwards the scope the middleware was
+    # entered with, so building a copied scope (the old approach)
+    # silently dropped the injected cookie — the session middleware
+    # then rejected every Bearer request on the real app with
+    # 401/redirect. (request.state.api_key, set above, lives in the
+    # same scope dict and reaches the router either way.)
+    raw_headers = [(k, v) for k, v in request.scope.get("headers", [])
                    if k.lower() != b"cookie"]
     raw_headers.append((b"cookie", cookie_val.encode("latin-1")))
-    scope["headers"] = raw_headers
-    # Same scope dict -> request.state (api_key marker) is shared.
-    request = _StarletteRequest(scope, request.receive)
+    request.scope["headers"] = raw_headers
     return await call_next(request)
 
 
