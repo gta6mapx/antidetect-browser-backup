@@ -937,6 +937,43 @@
         <button class="ps-x" data-close aria-label="Close">&#10005;</button>
       </div>
       <div class="ps-form">
+        <!-- ================= AI Access panel ================= -->
+        <div class="ps-bulk-result" id="ai-access-panel" style="margin-bottom:16px">
+          <h4 style="margin:0 0 6px;font-size:14px">AI Access — give any AI control</h4>
+          <p style="margin:0 0 8px">Any AI (Claude, ChatGPT, Gemini, Cursor, or an agent on this PC) can run this
+          browser for you: create, edit and launch profiles, then drive them — open pages, click,
+          type, read and publish. Connect one in 3 steps:</p>
+          <ol style="margin:0 0 8px;padding-left:18px">
+            <li><b>Create a key below</b> — tick <b>read, write, launch, drive</b> and name the key after the AI
+              (e.g. <span class="ps-mono">claude</span>). The key is shown only once, so copy it right away.</li>
+            <li><b>Give the AI the address + the key</b> — the MCP address (best) or the REST API address below.</li>
+            <li><b>Done</b> — the AI can now work in your profiles like a person at the keyboard.</li>
+          </ol>
+          <p class="ps-hint" style="margin:0 0 10px">Keep keys safe: one key per AI, never paste a key into a chat,
+          and revoke a key in the list below when that AI is done — its access stops at once.</p>
+          <div class="ps-flabel">MCP address (for AI tools — best)</div>
+          <div style="display:flex;gap:8px;align-items:flex-start;margin-bottom:8px">
+            <pre class="ps-mono" id="ai-mcp-url" style="white-space:pre-wrap;word-break:break-all;flex:1;margin:0"></pre>
+            <button type="button" class="ps-btn ghost sm" id="btn-copy-mcp-url">Copy</button>
+          </div>
+          <div class="ps-flabel">REST API address</div>
+          <div style="display:flex;gap:8px;align-items:flex-start;margin-bottom:10px">
+            <pre class="ps-mono" id="ai-api-url" style="white-space:pre-wrap;word-break:break-all;flex:1;margin:0"></pre>
+            <button type="button" class="ps-btn ghost sm" id="btn-copy-api-url">Copy</button>
+          </div>
+          <div class="ps-flabel">Claude Code — run in a terminal</div>
+          <pre class="ps-mono" id="ai-snippet-claude" style="white-space:pre-wrap;word-break:break-all;margin:0 0 4px"></pre>
+          <button type="button" class="ps-btn ghost sm" id="btn-copy-ai-claude" style="margin-bottom:10px">Copy</button>
+          <div class="ps-flabel">Other MCP apps — config JSON</div>
+          <pre class="ps-mono" id="ai-snippet-json" style="white-space:pre-wrap;word-break:break-all;margin:0 0 4px"></pre>
+          <button type="button" class="ps-btn ghost sm" id="btn-copy-ai-json" style="margin-bottom:10px">Copy</button>
+          <p class="ps-hint" style="margin:0 0 8px">In both snippets, replace &lt;KEY&gt; with the key you created.
+          ChatGPT / Gemini-style tools can instead use the REST API address above with the OpenAPI file
+          <span class="ps-mono">agent/openapi.json</span> from the project folder. An agent running on this PC
+          can also use the local script <span class="ps-mono">agent/mcp_server.py</span>.</p>
+          <p style="margin:0"><b>What the AI can do:</b> create, edit, delete and launch profiles; drive a
+          profile — open a page, click, type / fill forms, press keys, wait, read the page, take a screenshot.</p>
+        </div>
         <h4 style="margin:0 0 8px">API keys <span class="ps-hint">(admin only)</span></h4>
         <div id="api-key-once" class="ps-bulk-result" hidden></div>
         <form id="form-api-key" class="ps-form" style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap">

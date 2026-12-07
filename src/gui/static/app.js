@@ -3298,6 +3298,7 @@ if ($("nav-api")) $("nav-api").addEventListener("click", async () => {
   const me = await requireAuth().catch(() => null);
   if (me && me.role !== "admin") { toast("API management needs the admin role", "error"); return; }
   renderApiSnippet();
+  renderAiAccess();
   await Promise.all([renderApiKeys(), renderWebhooks()]);
   openModal("modal-api");
 });
@@ -3317,6 +3318,31 @@ if ($("btn-copy-snippet")) $("btn-copy-snippet").addEventListener("click", () =>
   navigator.clipboard.writeText($("api-snippet").textContent);
   toast("Snippet copied", "success");
 });
+
+/* AI Access panel: addresses + copy-ready snippets, built from the
+   address the dashboard was opened with (127.0.0.1 locally, or the
+   Tailscale Serve address remotely) so they are always correct. */
+function renderAiAccess() {
+  const origin = window.location.origin;
+  const mcpUrl = origin + "/mcp";
+  if ($("ai-mcp-url")) $("ai-mcp-url").textContent = mcpUrl;
+  if ($("ai-api-url")) $("ai-api-url").textContent = origin + "/api/v1";
+  if ($("ai-snippet-claude")) $("ai-snippet-claude").textContent =
+    `claude mcp add --transport http antidetect ${mcpUrl} --header "Authorization: Bearer <KEY>"`;
+  if ($("ai-snippet-json")) $("ai-snippet-json").textContent =
+    JSON.stringify({ mcpServers: { antidetect: { url: mcpUrl, headers: { Authorization: "Bearer <KEY>" } } } }, null, 2);
+}
+function wireAiCopy(btnId, elId, label) {
+  const b = $(btnId);
+  if (b) b.addEventListener("click", () => {
+    navigator.clipboard.writeText($(elId).textContent);
+    toast(label + " copied", "success");
+  });
+}
+wireAiCopy("btn-copy-mcp-url", "ai-mcp-url", "MCP address");
+wireAiCopy("btn-copy-api-url", "ai-api-url", "API address");
+wireAiCopy("btn-copy-ai-claude", "ai-snippet-claude", "Claude Code command");
+wireAiCopy("btn-copy-ai-json", "ai-snippet-json", "MCP config");
 
 async function renderApiKeys() {
   const wrap = $("api-key-list");
