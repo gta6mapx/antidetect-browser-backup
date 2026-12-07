@@ -31,7 +31,7 @@ echo  Pehli dafa setup: ab browser mein GitHub login khulega.
 echo  Login karo aur Authorize dabao. Bas 1 dafa karna hai.
 echo.
 if exist "%TEMP%\adrepo" rmdir /s /q "%TEMP%\adrepo"
-git clone https://github.com/protectvibe14/antidetect-browser.git "%TEMP%\adrepo"
+git clone https://github.com/gta6mapx/antidetect-browser-backup.git "%TEMP%\adrepo"
 if %ERRORLEVEL%==0 goto CLONE_OK
 echo.
 echo  ERROR: Clone fail hua. Internet / GitHub login check karo.

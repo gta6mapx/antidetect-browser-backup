@@ -592,7 +592,7 @@ if ($("edit-px-test")) $("edit-px-test").addEventListener("click", async () => {
   resEl.textContent = "Testing…";
   resEl.style.color = "var(--dim)";
   try {
-    let ok, latency;
+    let ok, latency, exitIp, errMsg, typeUpdated;
     if (custom) {
       const host = $("edit-px-host").value.trim();
       const port = parseInt($("edit-px-port").value, 10);
@@ -604,7 +604,13 @@ if ($("edit-px-test")) $("edit-px-test").addEventListener("click", async () => {
       const r = await api.testCustomProxy(
         $("edit-px-type").value || "http", host, port,
         $("edit-px-user").value.trim(), $("edit-px-pass").value);
-      ok = r.ok; latency = r.latency_ms;
+      ok = r.ok; latency = r.latency_ms; exitIp = r.exit_ip; errMsg = r.error;
+      if (r.detected_type) {
+        // The endpoint works as a different protocol — reflect it in the
+        // form so saving keeps the working type.
+        $("edit-px-type").value = r.detected_type;
+        typeUpdated = r.detected_type;
+      }
     } else {
       const name = $("edit-proxy").value;
       if (!name) {
@@ -613,13 +619,16 @@ if ($("edit-px-test")) $("edit-px-test").addEventListener("click", async () => {
         return;
       }
       const r = await api.testProxy(name);
-      ok = r.ok; latency = r.latency_ms;
+      ok = r.ok; latency = r.latency_ms; exitIp = r.exit_ip; errMsg = r.error;
+      typeUpdated = r.type_updated;
     }
     if (ok) {
-      resEl.textContent = `✓ OK${latency != null ? ` (${latency}ms)` : ""}`;
+      resEl.textContent = `✓ OK${latency != null ? ` (${latency}ms)` : ""}` +
+        (exitIp ? ` · ${exitIp}` : "") +
+        (typeUpdated ? ` · type fixed to ${String(typeUpdated).toUpperCase()}` : "");
       resEl.style.color = "#30d158";
     } else {
-      resEl.textContent = "✗ Failed";
+      resEl.textContent = "✗ Failed" + (errMsg ? `: ${errMsg}` : "");
       resEl.style.color = "#ff453a";
     }
   } catch (err) {

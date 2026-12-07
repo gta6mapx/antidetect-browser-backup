@@ -404,7 +404,12 @@ class ProxyManager:
                 return {"ok": True, "latency_ms": latency,
                         "exit_ip": exit_ip, "error": None, **d}
             if _tcp_ok():
-                return {"ok": True, "latency_ms": latency, "exit_ip": None,
+                # TCP connects but the proxy protocol failed: the proxy
+                # cannot carry traffic, so it is NOT ok. (Previously this
+                # returned ok=True, which made dead proxies show green
+                # everywhere — sticky-pool health, proxy tests — while
+                # the browser could not load a single page through them.)
+                return {"ok": False, "latency_ms": latency, "exit_ip": None,
                         "error": "TCP ok, HTTP failed: %s" % str(err)[:120],
                         **d}
             return {"ok": False, "latency_ms": None, "exit_ip": None,
@@ -510,14 +515,28 @@ class ProxyManager:
         port = proxy.get("port", 0)
         username = proxy.get("username", "")
         password = proxy.get("password", "")
-        ptype = (proxy.get("ptype") or "http").lower()
+        ptype = (proxy.get("type") or "http").lower()
 
         # Delegate to check_endpoint — the single correct implementation
         # (PySocks for SOCKS4/5, urllib for HTTP). The old inline urllib
         # code here could never speak SOCKS, so every SOCKS proxy showed
         # "TCP ok, HTTP failed" in the Proxies section.
         auth = f"{username}:{password}" if username else ""
-        return self.check_endpoint(host, port, ptype, timeout=10, auth=auth)
+        result = self.check_endpoint(host, port, ptype, timeout=10,
+                                     auth=auth)
+        # Self-heal a wrong stored type: if the endpoint only worked as a
+        # different protocol (check_endpoint auto-detects), save that type
+        # so the browser — which uses the stored type — can actually
+        # browse through it. Without this the test said "works as SOCKS5"
+        # while every launch kept failing as HTTP.
+        detected = (result.get("detected_type") or "").lower()
+        if result.get("ok") and detected and detected != ptype:
+            try:
+                self.update(name, ptype=detected)
+                result["type_updated"] = detected
+            except Exception:
+                pass
+        return result
 
     def update(self, name, **fields) -> dict:
         """Update a proxy's fields (host, port, username, password, ptype).

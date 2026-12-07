@@ -1604,26 +1604,28 @@ def create_app() -> FastAPI:
         """Test a custom proxy (host/port) without saving it.
 
         Body: {"type", "host", "port", "username", "password"}.
-        Returns {"ok", "latency_ms"}.
+        Returns the check_endpoint result {"ok", "latency_ms", "exit_ip",
+        "error", "detected_type"}.
+
+        This used to be a bare TCP connect, which reported green for
+        endpoints that accept connections but cannot proxy any traffic —
+        the profile editor showed "✓ OK" for dead proxies. It now runs
+        the real protocol test like every other proxy check.
         """
-        import socket
-        import time
-        host = (payload or {}).get("host", "").strip()
+        payload = payload or {}
+        host = (payload.get("host") or "").strip()
         try:
-            port = int((payload or {}).get("port", 0))
+            port = int(payload.get("port", 0))
         except (ValueError, TypeError):
             port = 0
         if not host or not (1 <= port <= 65535):
             raise HTTPException(400, "valid host and port required")
-        start = time.monotonic()
-        try:
-            sock = socket.create_connection((host, port), timeout=5)
-            sock.close()
-            ok = True
-        except Exception:
-            ok = False
-        latency = int((time.monotonic() - start) * 1000) if ok else None
-        return {"ok": ok, "latency_ms": latency}
+        ptype = (payload.get("type") or "http").strip().lower()
+        username = (payload.get("username") or "").strip()
+        password = payload.get("password") or ""
+        auth = f"{username}:{password}" if username else ""
+        return _proxy_manager.check_endpoint(host, port, ptype,
+                                             timeout=10, auth=auth)
 
     @app.post("/api/proxies/fetch-free")
     def fetch_free_proxies(request: Request, payload: dict = None):
