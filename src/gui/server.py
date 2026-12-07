@@ -1023,6 +1023,17 @@ def create_app() -> FastAPI:
             raise
         except Exception:
             pass
+        # Refuse if an agent drive session owns this profile's browser.
+        try:
+            from src.api.v1 import drive_session_active
+            if drive_session_active(name):
+                raise HTTPException(
+                    409, "profile '%s' is under agent control (drive "
+                         "session); close the drive session first" % name)
+        except HTTPException:
+            raise
+        except Exception:
+            pass
         with _running_lock:
             entry = _running.get(name)
             # True duplicate protection: block only while a launch is
@@ -2446,10 +2457,25 @@ def create_app() -> FastAPI:
         except KeyError:
             return None
 
+    def _v1_browser_launcher(persona):
+        """Launch a browser for an agent drive session (src/drive.py).
+
+        Runs on the drive session's own thread; auto-downloads the
+        browser binary first, like the dashboard launch worker.
+        """
+        engine = _engine_for(persona)
+        if not engine.binary_present():
+            if not engine.ensure_binary():
+                raise RuntimeError(
+                    "browser binary download failed; check your internet "
+                    "connection and try again")
+        return engine.launch_profile(persona, headless=False)
+
     from src.api import mount_api
     mount_api(app, lambda: _profile_manager,
               launch_profile=_v1_launch, stop_profile=_v1_stop,
-              profile_status=_v1_status, profile_view=_v1_profile_view)
+              profile_status=_v1_status, profile_view=_v1_profile_view,
+              browser_launcher=_v1_browser_launcher)
 
     return app
 

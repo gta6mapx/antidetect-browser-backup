@@ -41,16 +41,19 @@ from src import paths as _paths
 SCOPE_READ = "profiles:read"
 SCOPE_WRITE = "profiles:write"
 SCOPE_LAUNCH = "profiles:launch"
+SCOPE_DRIVE = "profiles:drive"
 SCOPE_ADMIN = "admin"
 
 #: Scopes a dashboard admin may grant to a key (``admin`` itself is never
 #: granted to external keys — it exists so the router can distinguish).
-GRANTABLE_SCOPES = (SCOPE_READ, SCOPE_WRITE, SCOPE_LAUNCH)
+GRANTABLE_SCOPES = (SCOPE_READ, SCOPE_WRITE, SCOPE_LAUNCH, SCOPE_DRIVE)
 
 #: Scope implication map: holding the key implies every value scope.
 _SCOPE_IMPLICATIONS = {
     SCOPE_WRITE: {SCOPE_READ},
-    SCOPE_ADMIN: {SCOPE_READ, SCOPE_WRITE, SCOPE_LAUNCH},
+    SCOPE_LAUNCH: {SCOPE_READ},
+    SCOPE_DRIVE: {SCOPE_READ, SCOPE_LAUNCH},
+    SCOPE_ADMIN: {SCOPE_READ, SCOPE_WRITE, SCOPE_LAUNCH, SCOPE_DRIVE},
 }
 
 

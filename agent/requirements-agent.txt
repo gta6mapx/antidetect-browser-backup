@@ -1,0 +1,3 @@
+# Agent access — MCP server dependencies (kept separate from the app:
+# the dashboard itself does not need these).
+mcp<2

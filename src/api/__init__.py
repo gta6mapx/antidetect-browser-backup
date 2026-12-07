@@ -144,7 +144,8 @@ async def _bearer_bypass_middleware(request, call_next):
 
 def mount_api(app, profile_manager_getter, *,
               launch_profile=None, stop_profile=None,
-              profile_status=None, profile_view=None):
+              profile_status=None, profile_view=None,
+              browser_launcher=None):
     """Mount the external API on a FastAPI app.
 
     Args:
@@ -168,6 +169,7 @@ def mount_api(app, profile_manager_getter, *,
         stop_profile=stop_profile,
         profile_status=profile_status,
         profile_view=profile_view,
+        browser_launcher=browser_launcher,
     ))
     # NOTE: FastAPI >= 0.142 changed include_router() to a lazy
     # _IncludedRouter that does not resolve routes (all /api/v1/* 404).

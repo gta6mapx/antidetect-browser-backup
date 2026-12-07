@@ -19,6 +19,10 @@ Routes (Bearer-auth, scoped):
     POST   /api/v1/profiles/{name}/launch         profiles:launch
     POST   /api/v1/profiles/{name}/stop           profiles:launch
     GET    /api/v1/profiles/{name}/status         profiles:read
+    POST   /api/v1/profiles/{name}/drive/open     profiles:drive
+    POST   /api/v1/profiles/{name}/drive/cmd      profiles:drive
+    GET    /api/v1/profiles/{name}/drive/status   profiles:read
+    POST   /api/v1/profiles/{name}/drive/close    profiles:drive
 
 Routes (dashboard admin session):
     GET    /api/v1/keys, POST /api/v1/keys, DELETE /api/v1/keys/{id}
@@ -66,12 +70,16 @@ class ApiContext:
 
     def __init__(self, profile_manager_getter,
                  launch_profile=None, stop_profile=None,
-                 profile_status=None, profile_view=None):
+                 profile_status=None, profile_view=None,
+                 browser_launcher=None):
         self.profile_manager_getter = profile_manager_getter
         self.launch_profile = launch_profile
         self.stop_profile = stop_profile
         self.profile_status = profile_status
         self.profile_view = profile_view
+        # fn(persona) -> LaunchedProfile for agent drive sessions
+        # (src/drive.py); wired by mount_api from the server's engines.
+        self.browser_launcher = browser_launcher
 
     @property
     def profile_manager(self):
@@ -341,6 +349,115 @@ def v1_profile_status(name: str,
     except KeyError:
         raise HTTPException(404, "no profile named '%s'" % name)
     return {"profile": name, "status": _status_of(name)}
+
+
+# ---------------------------------------------------------------------------
+# Agent drive sessions (Bearer-auth, profiles:drive)
+# ---------------------------------------------------------------------------
+
+class DriveCommandBody(BaseModel):
+    """Body for POST /api/v1/profiles/{name}/drive/cmd (see src/drive.py)."""
+
+    action: str
+    url: str | None = None
+    selector: str | None = None
+    text: str | None = None
+    key: str | None = None
+    script: str | None = None
+    ms: int | None = None
+    delay_ms: int | None = None
+    timeout_ms: int | None = None
+    full_page: bool | None = None
+
+
+def get_drive_registry():
+    """The shared DriveRegistry (lazily built, kept in ``_stores``)."""
+    registry = _stores.get("drive")
+    if registry is None:
+        from src.drive import DriveRegistry
+        registry = DriveRegistry()
+        _stores["drive"] = registry
+    return registry
+
+
+def drive_session_active(name: str) -> bool:
+    """True when an agent drive session owns this profile's browser.
+
+    Used by the dashboard's own launch endpoint so a profile is never
+    launched twice (dashboard + agent) on the same profile directory.
+    """
+    registry = _stores.get("drive")
+    return registry is not None and registry.is_active(name)
+
+
+def _drive_persona(name: str) -> dict:
+    manager = _CTX.profile_manager
+    if manager is None:
+        raise HTTPException(500, "profile manager not configured")
+    try:
+        return manager.get(name)
+    except KeyError:
+        raise HTTPException(404, "no profile named '%s'" % name)
+
+
+@router.post("/profiles/{name}/drive/open")
+def v1_drive_open(name: str,
+                  api_key=Depends(require_bearer(_keys.SCOPE_DRIVE))):
+    """Open an agent drive session: launch the browser under agent control.
+
+    Blocks (409) when the dashboard already has this profile running or a
+    drive session is already active — one browser per profile directory.
+    """
+    from src.drive import DriveError
+    persona = _drive_persona(name)
+    if _CTX.browser_launcher is None:
+        raise HTTPException(
+            503, "agent drive is not wired in this build")
+    if _status_of(name) in ("running", "starting", "downloading"):
+        raise HTTPException(
+            409, "profile '%s' is already running in the dashboard; "
+                 "stop it before opening a drive session" % name)
+    try:
+        session = get_drive_registry().open(persona, _CTX.browser_launcher)
+    except DriveError as exc:
+        raise HTTPException(409, str(exc))
+    return {"profile": name, "drive": "active",
+            "url": session.execute({"action": "content"}).get("url")}
+
+
+@router.post("/profiles/{name}/drive/cmd")
+def v1_drive_cmd(name: str, body: DriveCommandBody,
+                 api_key=Depends(require_bearer(_keys.SCOPE_DRIVE))):
+    """Run one drive command (goto/click/fill/type/eval/screenshot/...)."""
+    from src.drive import DriveError
+    _drive_persona(name)
+    cmd = {k: v for k, v in body.model_dump().items() if v is not None}
+    try:
+        result = get_drive_registry().get(name).execute(cmd)
+    except DriveError as exc:
+        raise HTTPException(409, str(exc))
+    if not result.get("ok"):
+        raise HTTPException(422, result.get("error") or "command failed")
+    return {"profile": name, **result}
+
+
+@router.get("/profiles/{name}/drive/status")
+def v1_drive_status(name: str,
+                    api_key=Depends(require_bearer(_keys.SCOPE_READ))):
+    """Whether an agent drive session is active for this profile."""
+    _drive_persona(name)
+    return {"profile": name,
+            "drive": "active" if drive_session_active(name) else "none",
+            "sessions": get_drive_registry().names()}
+
+
+@router.post("/profiles/{name}/drive/close")
+def v1_drive_close(name: str,
+                   api_key=Depends(require_bearer(_keys.SCOPE_DRIVE))):
+    """Close the drive session and its browser."""
+    _drive_persona(name)
+    get_drive_registry().close(name)
+    return {"profile": name, "drive": "closed"}
 
 
 # ---------------------------------------------------------------------------
