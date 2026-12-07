@@ -1580,8 +1580,9 @@ html[data-theme="light"] ::selection { background: rgba(26,115,232,.20); color: 
 }
 .ps-table tbody tr.selected td:first-child,
 .ps-table tbody tr[aria-selected="true"] td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
-/* Progressive disclosure: actions slide in on row hover */
-.ps-table tbody tr .ps-actions { opacity: 0; transform: translateX(10px); transition: opacity .18s var(--ix-ease-out), transform .18s var(--ix-ease-out); }
+/* Row actions are always fully visible (the Open button must not hide
+   behind hover — touch devices and quick scanning depend on it). */
+.ps-table tbody tr .ps-actions { opacity: 1; transform: none; transition: opacity .18s var(--ix-ease-out), transform .18s var(--ix-ease-out); }
 .ps-table tbody tr:hover .ps-actions,
 .ps-table tbody tr:focus-within .ps-actions { opacity: 1; transform: none; }
 /* Keep actions visible when menu is open (class .open set by JS on toggle) */
@@ -1870,11 +1871,11 @@ input[type="checkbox"]:disabled { opacity: .45; cursor: not-allowed; transform: 
 html[data-theme="light"] .ps-table tbody tr:hover {
   background: #eef4ff;
 }
-/* Action buttons fade in on row hover (AdsPower does this) */
+/* Action buttons always visible (see the interaction layer note). */
 .ps-table tbody tr .ps-actions {
-  opacity: 0.45;
+  opacity: 1;
   transition: opacity 0.18s ease, transform 0.18s ease;
-  transform: translateX(4px);
+  transform: translateX(0);
 }
 .ps-table tbody tr:hover .ps-actions,
 .ps-table tbody tr:focus-within .ps-actions {
@@ -1898,6 +1899,7 @@ html[data-theme="light"] .ps-table tbody tr:hover {
 }
 .ps-pager-btns { display: flex; align-items: center; gap: 8px; }
 .ps-pager-page { min-width: 90px; text-align: center; }
+.ps-pager-size { display: flex; align-items: center; gap: 6px; }
 
 /* VIP Analytics dashboard */
 .ps-an-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px; margin-bottom: 16px; }

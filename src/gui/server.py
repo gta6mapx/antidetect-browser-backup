@@ -660,9 +660,21 @@ def create_app() -> FastAPI:
     # -- profiles ---------------------------------------------------------
     @app.get("/api/profiles")
     def list_profiles(page: int = 1, page_size: int = 100, search: str = "",
-                      group: str = ""):
-        """List profiles with pagination and search (for 1000+ profiles)."""
+                      group: str = "", tag: str = ""):
+        """List profiles with pagination and search (for 1000+ profiles).
+
+        ``tag`` filters by client_tag; the magic value ``__untagged__``
+        selects profiles with no tag. The response always carries
+        ``tag_counts`` — {client_tag: count} across ALL profiles, with
+        ``__untagged__`` for tagless ones — so the sidebar can render
+        truthful tag counts without loading every page.
+        """
         all_profiles = _profile_manager.list()
+        # Tag counts across ALL profiles (before any filtering).
+        tag_counts = {}
+        for p in all_profiles:
+            key = p.get("client_tag") or "__untagged__"
+            tag_counts[key] = tag_counts.get(key, 0) + 1
         # Filter by search term (name).
         if search:
             search_lower = search.lower()
@@ -672,6 +684,14 @@ def create_app() -> FastAPI:
         if group:
             all_profiles = [p for p in all_profiles
                             if p.get("group_name") == group]
+        # Filter by client tag.
+        if tag:
+            if tag == "__untagged__":
+                all_profiles = [p for p in all_profiles
+                                if not p.get("client_tag")]
+            else:
+                all_profiles = [p for p in all_profiles
+                                if p.get("client_tag") == tag]
         total = len(all_profiles)
         # Paginate.
         page = max(1, page)
@@ -685,6 +705,7 @@ def create_app() -> FastAPI:
             "page": page,
             "page_size": page_size,
             "total_pages": (total + page_size - 1) // page_size,
+            "tag_counts": tag_counts,
         }
 
     @app.post("/api/profiles", status_code=201)

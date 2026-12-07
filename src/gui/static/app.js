@@ -48,6 +48,7 @@ const api = {
       page_size: String(opts.page_size || 100),
       search: opts.search || "",
       group: opts.group === "__ungrouped__" ? "" : (opts.group || ""),
+      tag: opts.tag || "",
     }).toString();
     return req("GET", "/api/profiles?" + q);
   },
@@ -215,10 +216,12 @@ const state = {
   group: "",            // "" = All groups; "__ungrouped__" = no group; else group name
   proxiesLoaded: false,
   syncSessionId: null,  // active sync session, if any
-  selected: new Set(),  // bulk-selected profile names
+  selected: new Set(),  // bulk-selected profile names (persist across pages)
   page: 1,               // current server-side page
+  page_size: 100,        // server page size (pager select: 50/100/200)
   total: 0,              // total profiles matching server filters
   total_pages: 1,
+  tag_counts: {},        // server counts across ALL profiles {tag: n, __untagged__: n}
 };
 
 /* ---------------- DOM helpers ---------------- */
@@ -261,21 +264,20 @@ function scoreClass(score) {
 
 /* ---------------- Rendering ---------------- */
 function distinctTags() {
-  const counts = new Map();
-  for (const p of state.profiles) {
-    const key = p.client_tag || "__untagged__";
-    counts.set(key, (counts.get(key) || 0) + 1);
-  }
-  return [...counts.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  // Counts come from the server (state.tag_counts covers ALL profiles,
+  // not just the current page); keys are client_tags plus "__untagged__".
+  return Object.entries(state.tag_counts || {})
+    .sort((a, b) => a[0].localeCompare(b[0]));
 }
 
 function renderTags() {
   const list = $("tag-list");
   const tags = distinctTags();
+  const allCount = tags.reduce((sum, [, n]) => sum + n, 0);
   const allActive = state.tag === null ? " active" : "";
   let html = `<button class="ps-folder${allActive}" data-tag="">
     <span class="ps-tag-ic">&#9638;</span><span class="ps-folder-label">All profiles</span>
-    <span class="ps-count">${state.profiles.length}</span></button>`;
+    <span class="ps-count">${allCount}</span></button>`;
   for (const [key, n] of tags) {
     const label = key === "__untagged__" ? "Untagged" : key;
     const active = state.tag === key ? " active" : "";
@@ -288,7 +290,8 @@ function renderTags() {
     btn.addEventListener("click", () => {
       const v = btn.dataset.tag;
       state.tag = v === "" ? null : v;
-      renderAll();
+      state.page = 1;
+      refreshProfiles(); // tag filtering is server-side now
     });
   });
   const crumb = state.tag === null ? "All profiles"
@@ -314,11 +317,22 @@ function matches(p) {
 }
 
 function renderStats() {
-  $("stat-profiles").textContent = state.profiles.length;
+  $("stat-profiles").textContent = state.total;
   const running = state.profiles.filter(p => p.status === "running").length;
   $("stat-running").textContent = running;
   $("stat-proxies").textContent = state.proxies.length;
   $("stat-running-ic").style.color = running > 0 ? "" : "var(--dim)";
+}
+
+// Session cache for /api/geoip/{host} results (host -> response|null).
+const geoCache = new Map();
+
+function applyGeo(el, r) {
+  if (!r || !r.country_code) return;
+  // Flag emoji from country code.
+  const cc = r.country_code.toUpperCase();
+  const flag = String.fromCodePoint(...[...cc].map(c => 0x1F1E6 + c.charCodeAt(0) - 65));
+  el.textContent = `${flag} ${cc} - ${r.country || ""}`;
 }
 
 function statusCell(p) {
@@ -339,6 +353,7 @@ function renderTable() {
     body.innerHTML = `<tr><td colspan="9">${empty}</td></tr>`;
     const b = $("empty-new");
     if (b) b.addEventListener("click", () => openModal("modal-new"));
+    renderPagination();
     return;
   }
   body.innerHTML = rows.map((p, idx) => {
@@ -397,19 +412,17 @@ function renderTable() {
       renderBulkBar();
     });
   });
-  // Geo lookup for proxy IPs (AdsPower-style flags).
+  // Geo lookup for proxy IPs (AdsPower-style flags), cached per host
+  // for the whole session — the 5s refresh must not refetch these.
   body.querySelectorAll(".ps-geo[data-host]").forEach(async el => {
     const host = el.dataset.host;
     if (!host || !/^\d+\.\d+\.\d+\.\d+$/.test(host)) return;
+    if (geoCache.has(host)) { applyGeo(el, geoCache.get(host)); return; }
     try {
       const r = await req("GET", `/api/geoip/${host}`);
-      if (r.country_code) {
-        // Flag emoji from country code.
-        const cc = r.country_code.toUpperCase();
-        const flag = String.fromCodePoint(...[...cc].map(c => 0x1F1E6 + c.charCodeAt(0) - 65));
-        el.textContent = `${flag} ${cc} - ${r.country || ""}`;
-      }
-    } catch {}
+      geoCache.set(host, r);
+      applyGeo(el, r);
+    } catch { geoCache.set(host, null); }
   });
   renderBulkBar();
   renderPagination();
@@ -419,7 +432,7 @@ function renderTable() {
 function renderPagination() {
   let foot = $("profiles-pager");
   if (!foot) {
-    const wrap = document.querySelector(".ps-table-wrap");
+    const wrap = $("table-wrap");
     if (!wrap) return;
     foot = document.createElement("div");
     foot.id = "profiles-pager";
@@ -429,6 +442,11 @@ function renderPagination() {
   const total = state.total, tp = state.total_pages, pg = state.page;
   foot.innerHTML = `
     <span class="ps-pager-info">${total} profile${total === 1 ? "" : "s"}</span>
+    <label class="ps-pager-size">Per page
+      <select id="pg-size" class="ps-select">
+        ${[50, 100, 200].map(n => `<option value="${n}"${n === state.page_size ? " selected" : ""}>${n}</option>`).join("")}
+      </select>
+    </label>
     <span class="ps-pager-btns">
       <button class="ps-btn ghost sm" id="pg-prev" ${pg <= 1 ? "disabled" : ""}>‹ Prev</button>
       <span class="ps-pager-page">Page ${pg} / ${tp}</span>
@@ -437,6 +455,12 @@ function renderPagination() {
   const prev = $("pg-prev"), next = $("pg-next");
   if (prev) prev.addEventListener("click", () => { if (state.page > 1) { state.page--; refreshProfiles(); } });
   if (next) next.addEventListener("click", () => { if (state.page < state.total_pages) { state.page++; refreshProfiles(); } });
+  const sizeSel = $("pg-size");
+  if (sizeSel) sizeSel.addEventListener("change", () => {
+    state.page_size = parseInt(sizeSel.value, 10) || 100;
+    state.page = 1;
+    refreshProfiles();
+  });
 }
 
 /* ---------------- Bulk selection ---------------- */
@@ -454,9 +478,10 @@ function renderBulkBar() {
 }
 
 function selectedNames() {
-  // Only return names that still exist.
-  const existing = new Set(state.profiles.map(p => p.name));
-  return [...state.selected].filter(n => existing.has(n));
+  // The selection is a persistent set of names across pages, searches
+  // and tag filters; bulk actions act on the whole set. (Deletes prune
+  // their names from the set as they succeed.)
+  return [...state.selected];
 }
 
 async function bulkLaunch() {
@@ -1513,6 +1538,7 @@ async function onAction(name, act, evt) {
     } else if (act === "delete") {
       if (!confirm(`Delete profile "${name}"? This cannot be undone.`)) return;
       await api.deleteProfile(name);
+      state.selected.delete(name);
       toast(`Deleted "${name}".`, "success");
     } else if (act === "health") {
       openHealth(name);
@@ -1940,19 +1966,32 @@ if ($("scraper-save")) $("scraper-save").addEventListener("click", async () => {
 
 /* ---------------- Refresh loop ---------------- */
 let refreshing = false;
+
+// Cheap signature of the currently rendered page: if a refresh returns
+// the same total, tag counts and per-row name/status/tag/group, the
+// DOM is already truthful and re-rendering would only flicker.
+function profilesSignature() {
+  const rows = state.profiles.map(p => [
+    p.name, p.status || "", p.client_tag || "", p.group_name || "",
+  ].join("\u0001"));
+  return JSON.stringify([state.total, state.tag_counts, rows]);
+}
+
 async function refreshProfiles() {
   if (refreshing) return;
   refreshing = true;
   try {
     const data = await api.listProfiles({
       page: state.page,
-      page_size: 100,
+      page_size: state.page_size,
       search: state.query,
       group: state.group === "__ungrouped__" ? "" : state.group,
+      tag: state.tag || "",
     });
     state.profiles = data.profiles || [];
     state.total = data.total || 0;
     state.total_pages = data.total_pages || 1;
+    state.tag_counts = data.tag_counts || {};
     if (state.page > state.total_pages) state.page = Math.max(1, state.total_pages);
     setConn(true);
   } catch (e) {
@@ -1963,6 +2002,9 @@ async function refreshProfiles() {
     return;
   } finally { refreshing = false; }
   refreshProfiles._failed = false;
+  const sig = profilesSignature();
+  if (sig === refreshProfiles._sig) return; // nothing changed — skip re-render
+  refreshProfiles._sig = sig;
   renderAll(); // preserves search text + selected tag (both live in state)
 }
 
@@ -1993,7 +2035,16 @@ function setConn(up) {
   $("refresh-note").textContent = up ? "auto-refresh 5s" : "";
 }
 
-setInterval(refreshProfiles, 5000);
+function autoRefresh() {
+  // Pause while the owner is interacting: a re-render would destroy an
+  // open modal's form state or the open row menu.
+  if (document.querySelector(".ps-overlay:not([hidden])")) return;
+  const menu = $("row-menu");
+  if (menu && !menu.hidden) return;
+  refreshProfiles();
+}
+
+setInterval(autoRefresh, 5000);
 
 /* ---------------- Modals ---------------- */
 function openModal(id) {
