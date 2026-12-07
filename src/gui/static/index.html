@@ -31,19 +31,20 @@
 
       <nav class="ps-nav">
         <button class="ps-navitem active" id="nav-profiles"><span class="ps-nav-ic">&#9783;</span><span>Profiles</span></button>
-        <button class="ps-navitem" id="nav-trash"><span class="ps-nav-ic">&#128465;</span><span>Trash</span></button>
+        <button class="ps-navitem" id="nav-trash"><span class="ps-nav-ic">&#128465;</span><span>Trash</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
         <button class="ps-navitem" id="nav-analytics"><span class="ps-nav-ic">&#128202;</span><span>Analytics</span></button>
-        <button class="ps-navitem" id="nav-proxies"><span class="ps-nav-ic">&#128737;</span><span>Proxies</span></button>
+        <button class="ps-navitem" id="nav-proxies"><span class="ps-nav-ic">&#128737;</span><span>Proxies</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
         <div class="ps-nav-h">Automation</div>
-        <button class="ps-navitem" id="nav-sync"><span class="ps-nav-ic">&#8646;</span><span>Synchronizer</span></button>
-        <button class="ps-navitem" id="nav-rpa"><span class="ps-nav-ic">&#129302;</span><span>RPA</span></button>
+        <button class="ps-navitem" id="nav-sync"><span class="ps-nav-ic">&#8646;</span><span>Synchronizer</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
+        <button class="ps-navitem" id="nav-rpa"><span class="ps-nav-ic">&#129302;</span><span>RPA</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
         <div class="ps-nav-h">Team</div>
-        <button class="ps-navitem" id="nav-activity"><span class="ps-nav-ic">&#128221;</span><span>Activity</span></button>
+        <button class="ps-navitem" id="nav-activity"><span class="ps-nav-ic">&#128221;</span><span>Activity</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
         <div class="ps-nav-h">Tools</div>
         <button class="ps-navitem" id="nav-scraper"><span class="ps-nav-ic">&#127758;</span><span>Proxy Scraper</span></button>
-        <button class="ps-navitem" id="nav-bulk"><span class="ps-nav-ic">&#8681;</span><span>Bulk Import</span></button>
-        <button class="ps-navitem" id="nav-import"><span class="ps-nav-ic">&#8678;</span><span>Import</span></button>
-        <button class="ps-navitem" id="nav-api"><span class="ps-nav-ic">&#128273;</span><span>API</span></button>
+        <button class="ps-navitem" id="nav-bulk"><span class="ps-nav-ic">&#8681;</span><span>Bulk Import</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
+        <button class="ps-navitem" id="nav-import" title="Import profiles from an AdsPower / GoLogin export file"><span class="ps-nav-ic">&#8678;</span><span>Import (AdsPower)</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
+        <button class="ps-navitem" id="nav-api"><span class="ps-nav-ic">&#128273;</span><span>API</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
+        <button class="ps-navitem" id="nav-prefs"><span class="ps-nav-ic">&#9881;</span><span>Preferences</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
       </nav>
 
       <div class="ps-folders">
@@ -411,6 +412,8 @@
     <button type="button" data-menu="edit-fingerprint">🔀 Edit fingerprint</button>
     <button type="button" data-menu="cookies">🍪 Cookie robot</button>
     <button type="button" data-menu="cache">💾 Cache data</button>
+    <button type="button" data-menu="health">🩺 Health check</button>
+    <button type="button" data-menu="warmup">🔥 Warm-up</button>
     <div class="ps-dropdown-sep"></div>
     <button type="button" data-menu="delete" class="danger">🗑️ Delete</button>
   </div>
@@ -846,7 +849,7 @@
   <div id="modal-sync" class="ps-overlay center" hidden>
     <div class="ps-modal ps-pop">
       <div class="ps-drawer-h">
-        <div><div class="ps-eyebrow">Mirror</div><div class="ps-drawer-title">Action Sync</div></div>
+        <div><div class="ps-eyebrow">Automation</div><div class="ps-drawer-title">Synchronizer</div></div>
         <button class="ps-x" data-close aria-label="Close">&#10005;</button>
       </div>
       <form id="form-sync" class="ps-form">
@@ -893,6 +896,7 @@
         <button class="ps-x" data-close aria-label="Close">&#10005;</button>
       </div>
       <form id="form-migrate" class="ps-form">
+        <p class="ps-hint">Imports profiles from an AdsPower or GoLogin / Multilogin JSON export. (Bulk Import in the sidebar is different: it creates profiles from a CSV/JSON list.)</p>
         <div class="ps-field">
           <label class="ps-flabel" for="migrate-file">JSON export file</label>
           <input class="ps-in" id="migrate-file" type="file" accept=".json,application/json" required>
@@ -1016,44 +1020,6 @@
     </div>
   </div>
 
-  <!-- ================= Synchronizer modal ================= -->
-  <div id="modal-sync" class="ps-overlay center" hidden>
-    <div class="ps-modal ps-pop">
-      <div class="ps-drawer-h">
-        <div><div class="ps-eyebrow">Automation</div><div class="ps-drawer-title">Synchronizer</div></div>
-        <button class="ps-x" data-close aria-label="Close">&#10005;</button>
-      </div>
-      <div class="ps-form">
-        <p class="ps-hint">Mirror the master profile's actions onto follower profiles.</p>
-        <div id="sync-active" hidden>
-          <div class="ps-sync-status">
-            <span class="ps-tag">ACTIVE</span>
-            <span id="sync-status-text" class="dim"></span>
-          </div>
-          <div class="ps-modal-foot">
-            <button class="ps-btn danger" id="btn-sync-stop">Stop session</button>
-          </div>
-        </div>
-        <form id="form-sync-start">
-          <div class="ps-field">
-            <label class="ps-flabel" for="sync-master">Master profile</label>
-            <select class="ps-in" id="sync-master"></select>
-          </div>
-          <div class="ps-field">
-            <label class="ps-flabel">Follower profiles</label>
-            <div id="sync-followers" class="ps-checklist"></div>
-          </div>
-          <div class="ps-field ps-checkrow">
-            <label><input type="checkbox" id="sync-typing" checked> Sync typing</label>
-          </div>
-          <div class="ps-modal-foot">
-            <button type="submit" class="ps-btn primary">Start sync</button>
-          </div>
-        </form>
-      </div>
-    </div>
-  </div>
-
   <!-- ================= RPA modal ================= -->
   <div id="modal-rpa" class="ps-overlay center" hidden>
     <div class="ps-modal ps-pop ps-modal-lg">
@@ -1148,7 +1114,7 @@
         <div class="ps-tabs" id="proxy-tabs">
           <button class="ps-tab active" data-tab="list">Proxy list</button>
           <button class="ps-tab" data-tab="add">Add proxy</button>
-          <button class="ps-tab" data-tab="bulk">Bulk import</button>
+          <button class="ps-tab" data-tab="bulk" title="Add many proxies at once, one per line">Bulk add</button>
         </div>
         <div class="ps-tabpane active" data-pane="list">
           <div class="ps-modal-foot" style="margin-bottom:8px">
@@ -1241,8 +1207,8 @@
           <select class="ps-in" id="bulk-proxy"></select>
         </div>
         <div class="ps-field">
-          <label class="ps-flabel" for="bulk-tag">Client tag <span class="ps-flabel-hint">(leave empty to keep)</span></label>
-          <input class="ps-in" id="bulk-tag" type="text" placeholder="Keep unchanged">
+          <label class="ps-flabel" for="bulk-edit-tag">Client tag <span class="ps-flabel-hint">(leave empty to keep)</span></label>
+          <input class="ps-in" id="bulk-edit-tag" type="text" placeholder="Keep unchanged">
         </div>
         <div class="ps-modal-foot">
           <button type="button" class="ps-btn ghost" data-close>Cancel</button>

@@ -198,6 +198,7 @@ def _profile_view(persona):
         "os": persona.get("os"),
         "engine": persona.get("engine") or "camoufox",
         "client_tag": persona.get("client_tag"),
+        "platform_acct": persona.get("platform_acct"),
         "proxy_label": proxy_label,
         "status": status,
         "last_used": last_used,

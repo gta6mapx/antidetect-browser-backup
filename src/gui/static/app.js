@@ -110,13 +110,6 @@ const api = {
     "/api/profiles/" + encodeURIComponent(profile) + "/extensions/" +
     encodeURIComponent(ext) + "/toggle",
     JSON.stringify({ enabled })),
-  syncStart: (master, followers, typing) => req("POST", "/api/sync/start",
-    JSON.stringify({ master, followers, typing })),
-  syncStop: (session_id) => req("POST", "/api/sync/stop",
-    JSON.stringify({ session_id })),
-  syncStatus: (session_id) => req("GET",
-    "/api/sync/status" + (session_id ?
-      "?session_id=" + encodeURIComponent(session_id) : "")),
   rpaRecipes: () => req("GET", "/api/rpa/recipes")
     .then(d => d.recipes || d || []),
   rpaRun: (recipe_id, profile) => req("POST", "/api/rpa/run",
@@ -383,6 +376,9 @@ function renderTable() {
       ? `<span class="ps-tag group">${esc(p.group_name)}</span>`
       : `Ungrouped`;
     const remark = p.remark ? esc(p.remark) : "—";
+    const platform = p.platform_acct
+      ? esc(PLATFORM_NAMES[p.platform_acct] || p.platform_acct)
+      : "—";
     return `<tr data-name="${name}">
       <td><input type="checkbox" class="row-select" data-name="${name}"${state.selected.has(name) ? " checked" : ""}></td>
       <td class="dim">${idx + 1}</td>
@@ -391,7 +387,7 @@ function renderTable() {
       <td><div class="ps-name-row"><span class="ps-name">${name}</span>${running ? ' <span class="ps-dot-live"></span>' : ''}</div></td>
       <td>${ipHtml}</td>
       <td><span class="ps-mono dim">${esc(relTime(p.last_used))}</span></td>
-      <td>—</td>
+      <td>${platform}</td>
       <td>${tag}</td>
       <td class="dim">${remark}</td>
       <td><div class="ps-actions" style="justify-content:flex-end">
@@ -583,7 +579,7 @@ async function submitBulkEdit(e) {
   const names = selectedNames();
   const groupVal = $("bulk-group").value;
   const proxyVal = $("bulk-proxy").value;
-  const tagVal = $("bulk-tag").value.trim();
+  const tagVal = $("bulk-edit-tag").value.trim();
   const changeGroup = groupVal !== "__keep__";
   const changeProxy = proxyVal !== "__keep__";
   const changeTag = tagVal !== "";
@@ -1072,73 +1068,6 @@ async function onExtensionUpload(e) {
   } catch (err) { toast("Upload failed: " + (err.message || err), "error"); }
 }
 
-/* ---------------- Synchronizer UI ---------------- */
-if ($("nav-sync")) $("nav-sync").addEventListener("click", () => {
-  populateSyncForm();
-  openModal("modal-sync");
-});
-
-function populateSyncForm() {
-  const master = $("sync-master");
-  master.innerHTML = state.profiles.map(p =>
-    `<option value="${esc(p.name)}">${esc(p.name)}</option>`).join("");
-  const fw = $("sync-followers");
-  fw.innerHTML = state.profiles.map(p =>
-    `<label class="ps-checkitem"><input type="checkbox" value="${esc(p.name)}"> ${esc(p.name)}</label>`).join("");
-  // Uncheck the master when it changes.
-  master.addEventListener("change", () => {
-    fw.querySelectorAll("input").forEach(cb => {
-      cb.disabled = cb.value === master.value;
-      if (cb.disabled) cb.checked = false;
-    });
-  });
-  master.dispatchEvent(new Event("change"));
-  refreshSyncStatus();
-}
-
-async function refreshSyncStatus() {
-  const active = $("sync-active");
-  try {
-    const st = await api.syncStatus();
-    const sessions = st.sessions || (st.session_id ? [st] : []);
-    if (sessions.length > 0) {
-      const s = sessions[0];
-      state.syncSessionId = s.session_id;
-      $("sync-status-text").textContent =
-        `Master: ${s.master} → ${s.followers?.length || 0} followers`;
-      active.hidden = false;
-    } else {
-      state.syncSessionId = null;
-      active.hidden = true;
-    }
-  } catch (e) { active.hidden = true; }
-}
-
-async function onSyncStart(e) {
-  e.preventDefault();
-  const master = $("sync-master").value;
-  const followers = [...$("sync-followers").querySelectorAll("input:checked")]
-    .map(cb => cb.value);
-  if (!master) { toast("Pick a master profile", "error"); return; }
-  if (followers.length === 0) { toast("Pick at least one follower", "error"); return; }
-  try {
-    const r = await api.syncStart(master, followers, $("sync-typing").checked);
-    state.syncSessionId = r.session_id;
-    toast("Sync session started", "success");
-    refreshSyncStatus();
-  } catch (err) { toast("Start failed: " + (err.message || err), "error"); }
-}
-
-if ($("btn-sync-stop")) $("btn-sync-stop").addEventListener("click", async () => {
-  if (!state.syncSessionId) return;
-  try {
-    await api.syncStop(state.syncSessionId);
-    state.syncSessionId = null;
-    toast("Sync session stopped", "success");
-    refreshSyncStatus();
-  } catch (err) { toast("Stop failed: " + (err.message || err), "error"); }
-});
-
 /* ---------------- RPA UI ---------------- */
 if ($("nav-rpa")) $("nav-rpa").addEventListener("click", () => {
   // Attach workflow builder first (so button always works).
@@ -1624,6 +1553,8 @@ document.querySelectorAll('#row-menu [data-menu]').forEach(btn => {
       } catch (e) { toast(`Copy failed: ${e.message || e}`, "error"); }
     }
     else if (action === "cache") openCacheInfo(name);
+    else if (action === "health") openHealth(name);
+    else if (action === "warmup") openWarmup(name);
     else if (action === "delete") onAction(name, "delete");
   });
 });
@@ -2661,6 +2592,7 @@ if ($("nav-profiles")) $("nav-profiles").addEventListener("click", () => showVie
 if ($("nav-analytics")) $("nav-analytics").addEventListener("click", () => showView("analytics"));
 if ($("nav-scraper")) $("nav-scraper").addEventListener("click", () => showView("scraper"));
 if ($("nav-sync")) $("nav-sync").addEventListener("click", () => openSync());
+if ($("nav-prefs")) $("nav-prefs").addEventListener("click", () => openPrefs());
 if ($("nav-bulk")) $("nav-bulk").addEventListener("click", () => {
   $("bulk-result").hidden = true;
   $("bulk-result").innerHTML = "";
@@ -3328,8 +3260,6 @@ if ($("btn-rpa-create")) $("btn-rpa-create").addEventListener("click", async () 
   if (bef) bef.addEventListener("submit", submitBulkEdit);
   const eub = $("ext-upload-btn");
   if (eub) eub.addEventListener("click", onExtensionUpload);
-  const sf = $("form-sync-start");
-  if (sf) sf.addEventListener("submit", onSyncStart);
   const rf = $("form-rpa-run");
   if (rf) rf.addEventListener("submit", onRpaRun);
 })();
