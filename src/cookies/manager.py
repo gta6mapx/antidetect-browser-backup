@@ -206,12 +206,17 @@ def _launch_headless(persona):
     multi-GB download).
 
     Cookie I/O does not depend on the proxy (no site is ever visited), so
-    when the launch fails only because camoufox's optional ``geoip`` extra
-    is not installed — which happens for proxied profiles, since the
-    launcher sets ``geoip=True`` for them — we retry with the proxy
-    stripped from the persona copy. The cookie jar is identical either way;
-    ``geoip`` only affects spoofed locale/timezone signals, which are
-    irrelevant to reading/writing cookies.
+    when the launch fails only because of the proxy we retry with the
+    proxy stripped from the persona copy. The cookie jar is identical
+    either way. Two known cases:
+
+    - camoufox's optional ``geoip`` extra is not installed — which
+      happens for proxied profiles, since the launcher sets
+      ``geoip=True`` for them; ``geoip`` only affects spoofed
+      locale/timezone signals, irrelevant to reading/writing cookies.
+    - Chromium (Patchright) refuses authenticated SOCKS5 proxies
+      outright ("Browser does not support socks5 proxy
+      authentication") — a Chromium limitation, not a bad proxy.
     """
     from src.browser.launcher import (browser_binary_present, launch_profile)
     try:
@@ -225,7 +230,13 @@ def _launch_headless(persona):
     try:
         return launch_profile(persona, headless=True)
     except Exception as exc:
-        if "geoip" not in str(exc).lower() or not persona.get("proxy"):
+        msg = str(exc).lower()
+        proxy_caused = (
+            "geoip" in msg
+            or ("socks5" in msg and "authentication" in msg)
+            or "proxy authentication" in msg
+        )
+        if not proxy_caused or not persona.get("proxy"):
             raise
         stripped = dict(persona)
         stripped["proxy"] = None
