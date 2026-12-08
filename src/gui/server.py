@@ -2320,7 +2320,15 @@ def create_app() -> FastAPI:
                                             prefix="gui-cookies-")
             with os.fdopen(fd, "wb") as fh:
                 fh.write(data)
-            result = import_cookies(profile, tmp_path, clear=bool(clear))
+            # import_cookies launches a browser through the Playwright
+            # Sync API, which refuses to run on the event-loop thread
+            # ("Sync API inside the asyncio loop") -- offload the whole
+            # call to a worker thread, where no loop is running.
+            import asyncio
+            result = await asyncio.get_running_loop().run_in_executor(
+                None,
+                lambda: import_cookies(profile, tmp_path,
+                                       clear=bool(clear)))
         finally:
             if tmp_path:
                 try:
