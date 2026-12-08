@@ -5,7 +5,7 @@
 **PowerShell** kholo (Start menu → "PowerShell") aur ye **ek command** paste karke Enter dabao:
 
 ```powershell
-Invoke-WebRequest -Uri "https://github.com/protectvibe14/antidetect-browser/archive/refs/heads/main.zip" -OutFile "$env:USERPROFILE\antidetect.zip"; Expand-Archive -Path "$env:USERPROFILE\antidetect.zip" -DestinationPath "$env:USERPROFILE" -Force; cd "$env:USERPROFILE\antidetect-browser-main\pc"; .\setup.bat
+Invoke-WebRequest -Uri "https://github.com/gta6mapx/antidetect-browser-backup/archive/refs/heads/main.zip" -OutFile "$env:USERPROFILE\antidetect.zip"; Expand-Archive -Path "$env:USERPROFILE\antidetect.zip" -DestinationPath "$env:USERPROFILE" -Force; cd "$env:USERPROFILE\antidetect-browser-main\pc"; .\setup.bat
 ```
 
 Ye karega:

@@ -1643,14 +1643,6 @@ def create_app() -> FastAPI:
         """All profile->proxy sticky pins."""
         return _proxy_manager.sticky_pool.pins()
 
-    @app.get("/api/profiles/{name}/pinned-proxy")
-    def profile_pinned_proxy(name: str):
-        """Sticky proxy currently pinned to a profile (404 if none)."""
-        proxy = _proxy_manager.sticky_pool.get_pinned(name)
-        if proxy is None:
-            raise HTTPException(404, "no pinned proxy for profile '%s'" % name)
-        return proxy
-
     @app.post("/api/proxies/{name}/test")
     def test_proxy(name: str):
         """Test proxy reachability and measure latency."""
@@ -2175,7 +2167,7 @@ def create_app() -> FastAPI:
             import urllib.request, json as _json
             with urllib.request.urlopen(
                 urllib.request.Request(
-                    "https://api.github.com/repos/protectvibe14/antidetect-browser"
+                    "https://api.github.com/repos/gta6mapx/antidetect-browser-backup"
                     "/commits/main",
                     headers={"User-Agent": "antidetect-browser"}),
                 timeout=8,
@@ -2234,6 +2226,64 @@ def create_app() -> FastAPI:
         return {"created": result.get("created", 0),
                 "skipped": result.get("skipped", []),
                 "errors": result.get("errors", [])}
+
+    # -- migration: FULL session import from a live AdsPower app --------
+    @app.get("/api/migrate/adspower/profiles")
+    def migrate_adspower_profiles():
+        """List the profiles of the AdsPower app running on this PC.
+
+        Powers the "Live AdsPower (full session)" pane of the migrate
+        modal. 502 with a plain-language message when AdsPower is not
+        reachable (not open / Local API off).
+        """
+        from src.migrate.full_session import (
+            FullSessionError, list_adspower_profiles)
+        try:
+            profiles = list_adspower_profiles(
+                profile_manager=_profile_manager)
+        except FullSessionError as exc:
+            raise HTTPException(502, str(exc))
+        return {"profiles": profiles}
+
+    class FullSessionImportBody(BaseModel):
+        """Body for POST /api/migrate/adspower/full-session."""
+
+        profile_id: str | None = None
+        profile_no: str | None = None
+
+    @app.post("/api/migrate/adspower/full-session")
+    def migrate_adspower_full_session(request: Request,
+                                      body: FullSessionImportBody):
+        """Import one live AdsPower profile, logins + open tabs included.
+
+        Returns a counts-only summary. 409 when a profile with the same
+        name already exists here (imports never overwrite), 404 when
+        the id/no is unknown to AdsPower, 502 when AdsPower is
+        unreachable or a stage fails.
+        """
+        from src.migrate.full_session import (
+            AdsPowerProfileNotFoundError, FullSessionError,
+            ProfileExistsError, run_full_session_import)
+        ref = body.profile_id or body.profile_no
+        if not ref:
+            raise HTTPException(400, "profile_id is required")
+        try:
+            result = run_full_session_import(
+                ref, profile_manager=_profile_manager,
+                proxy_manager=_proxy_manager)
+        except ProfileExistsError as exc:
+            raise HTTPException(409, str(exc))
+        except AdsPowerProfileNotFoundError as exc:
+            raise HTTPException(404, str(exc))
+        except FullSessionError as exc:
+            raise HTTPException(502, str(exc))
+        _activity_log.record(
+            _actor(request), "profile.import_full_session",
+            result["profile"],
+            detail="%d tabs, %d cookies, %d sites"
+                   % (result["tabs"], result["cookies"],
+                      result["origins"]))
+        return result
 
     # -- cookies: import/export a profile's live cookie jar ---------------
     @app.post("/api/cookies/export")

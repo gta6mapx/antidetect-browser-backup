@@ -182,7 +182,8 @@ def _split_proxy(parsed: dict) -> Optional[dict]:
 
 
 def profile_from_export(d: dict, profile_manager: ProfileManager = None,
-                        proxy_manager: ProxyManager = None) -> tuple:
+                        proxy_manager: ProxyManager = None,
+                        engine: str = "camoufox") -> tuple:
     """Import one exported profile dict into our managers.
 
     Adapted from persona-studio's ``profile_from_export``: builds the persona
@@ -298,7 +299,7 @@ def profile_from_export(d: dict, profile_manager: ProfileManager = None,
             issues.append("proxy not registered in ProxyManager: %s" % exc)
 
     persona = pm.create(name, os_name, proxy_dict, client_tag=client_tag,
-                        **overrides)
+                        engine=engine, **overrides)
     return persona, issues
 
 

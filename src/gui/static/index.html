@@ -34,6 +34,7 @@
         <button class="ps-navitem" id="nav-rpa"><span class="ps-nav-ic">&#129302;</span><span>RPA</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
         <div class="ps-nav-h">Team</div>
         <button class="ps-navitem" id="nav-activity"><span class="ps-nav-ic">&#128221;</span><span>Activity</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
+        <button class="ps-navitem" id="nav-users"><span class="ps-nav-ic">&#128101;</span><span>Users</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
         <div class="ps-nav-h">Tools</div>
         <button class="ps-navitem" id="nav-scraper"><span class="ps-nav-ic">&#127758;</span><span>Proxy Scraper</span></button>
         <button class="ps-navitem" id="nav-bulk"><span class="ps-nav-ic">&#8681;</span><span>Bulk Import</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
@@ -98,6 +99,8 @@
           <button class="ps-btn primary sm" id="bulk-launch">&#9654; Launch</button>
           <button class="ps-btn ghost sm" id="bulk-stop">&#9632; Stop</button>
           <button class="ps-btn ghost sm" id="bulk-edit">&#9998; Edit</button>
+          <button class="ps-btn ghost sm" id="bulk-move-group">&#128193; Move to group</button>
+          <button class="ps-btn ghost sm" id="bulk-session">&#128737; Session check</button>
           <button class="ps-btn ghost sm" id="bulk-export">&#8681; Export</button>
           <button class="ps-btn danger sm" id="bulk-delete">&#10005; Delete</button>
           <button class="ps-btn ghost sm" id="bulk-clear">Clear</button>
@@ -850,22 +853,51 @@
         <button class="ps-x" data-close aria-label="Close">&#10005;</button>
       </div>
       <form id="form-migrate" class="ps-form">
-        <p class="ps-hint">Imports profiles from an AdsPower or GoLogin / Multilogin JSON export. (Bulk Import in the sidebar is different: it creates profiles from a CSV/JSON list.)</p>
         <div class="ps-field">
-          <label class="ps-flabel" for="migrate-file">JSON export file</label>
-          <input class="ps-in" id="migrate-file" type="file" accept=".json,application/json" required>
+          <label class="ps-flabel">Import mode</label>
+          <div class="ps-seg" id="migrate-mode">
+            <button type="button" class="ps-seg-btn active" data-val="file">Export file (settings only)</button>
+            <button type="button" class="ps-seg-btn" data-val="live">Live AdsPower (full session)</button>
+          </div>
         </div>
-        <div class="ps-field">
-          <label class="ps-flabel" for="migrate-source">Source <span class="ps-flabel-hint">(both use the same tolerant field matching)</span></label>
-          <select class="ps-in" id="migrate-source">
-            <option value="adspower">AdsPower</option>
-            <option value="gologin">GoLogin / Multilogin</option>
-          </select>
+        <div id="migrate-pane-file">
+          <p class="ps-hint">Imports profiles from an AdsPower or GoLogin / Multilogin JSON export. (Bulk Import in the sidebar is different: it creates profiles from a CSV/JSON list.)</p>
+          <div class="ps-field">
+            <label class="ps-flabel" for="migrate-file">JSON export file</label>
+            <input class="ps-in" id="migrate-file" type="file" accept=".json,application/json" required>
+          </div>
+          <div class="ps-field">
+            <label class="ps-flabel" for="migrate-source">Source <span class="ps-flabel-hint">(both use the same tolerant field matching)</span></label>
+            <select class="ps-in" id="migrate-source">
+              <option value="adspower">AdsPower</option>
+              <option value="gologin">GoLogin / Multilogin</option>
+            </select>
+          </div>
+          <div id="migrate-result" class="ps-bulk-result" hidden></div>
         </div>
-        <div id="migrate-result" class="ps-bulk-result" hidden></div>
+        <div id="migrate-pane-live" hidden>
+          <p class="ps-hint">AdsPower must be open on this PC with Local API on. Logins and open tabs are copied; some sites may ask you to verify again.</p>
+          <div class="ps-field">
+            <label class="ps-flabel" for="migrate-live-key">AdsPower API key <span class="ps-flabel-hint">(only if you enabled API-key security in AdsPower; saved on this PC, never shown again)</span></label>
+            <input class="ps-in" id="migrate-live-key" type="password" autocomplete="off" placeholder="Leave empty if AdsPower does not ask for a key">
+          </div>
+          <div class="ps-field">
+            <label class="ps-flabel" for="migrate-live-profile">AdsPower profile</label>
+            <div class="ps-row">
+              <select class="ps-in" id="migrate-live-profile">
+                <option value="">— Connect to load profiles —</option>
+              </select>
+              <button type="button" class="ps-btn ghost" id="btn-migrate-connect">Connect</button>
+            </div>
+          </div>
+          <div id="migrate-live-result" class="ps-bulk-result" hidden></div>
+          <div class="ps-modal-foot">
+            <button type="button" class="ps-btn primary" id="btn-migrate-live-import">Import full session</button>
+          </div>
+        </div>
         <div class="ps-modal-foot">
           <button type="button" class="ps-btn ghost" data-close>Cancel</button>
-          <button type="submit" class="ps-btn primary">Import</button>
+          <button type="submit" class="ps-btn primary" id="btn-migrate-file-submit">Import</button>
         </div>
       </form>
     </div>
@@ -882,6 +914,46 @@
         <div id="activity-list" class="ps-groups-list"></div>
         <div class="ps-modal-foot">
           <button class="ps-btn ghost sm" id="btn-activity-clear">Clear log</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= Users modal ================= -->
+  <div id="modal-users" class="ps-overlay center" hidden>
+    <div class="ps-modal ps-pop ps-modal-lg">
+      <div class="ps-drawer-h">
+        <div><div class="ps-eyebrow">Team</div><div class="ps-drawer-title">Users</div></div>
+        <button class="ps-x" data-close aria-label="Close">&#10005;</button>
+      </div>
+      <div class="ps-form">
+        <div id="users-error" class="ps-bulk-result" hidden></div>
+        <div id="users-list" class="ps-groups-list"></div>
+        <form id="form-user-new" class="ps-form" style="margin-top:12px">
+          <div class="ps-grid2">
+            <div class="ps-field">
+              <label class="ps-flabel" for="user-new-name">Username</label>
+              <input class="ps-in" id="user-new-name" type="text" placeholder="e.g. ali" required maxlength="64" autocomplete="off">
+            </div>
+            <div class="ps-field">
+              <label class="ps-flabel" for="user-new-role">Role</label>
+              <select class="ps-in" id="user-new-role">
+                <option value="admin">Admin — full access, incl. users</option>
+                <option value="member" selected>Member — everything except users</option>
+                <option value="viewer">Viewer — read only</option>
+              </select>
+            </div>
+          </div>
+          <div class="ps-field">
+            <label class="ps-flabel" for="user-new-pass">Password</label>
+            <input class="ps-in" id="user-new-pass" type="password" placeholder="Password for the new user" required autocomplete="new-password">
+          </div>
+          <div class="ps-modal-foot">
+            <button type="submit" class="ps-btn primary">Create user</button>
+          </div>
+        </form>
+        <div class="ps-modal-foot">
+          <button type="button" class="ps-btn ghost" data-close>Close</button>
         </div>
       </div>
     </div>
@@ -1034,6 +1106,14 @@
               <button type="submit" class="ps-btn primary">Run recipe</button>
             </div>
           </form>
+          <div class="ps-field" style="margin-top:16px">
+            <label class="ps-flabel" for="rpa-inspect-url">Inspect a page <span class="ps-flabel-hint">(uses the profile + browser choice above; opens the page and lists its fields)</span></label>
+            <input class="ps-in" id="rpa-inspect-url" type="url" placeholder="https://example.com/form">
+            <div style="display:flex;gap:8px;margin-top:8px">
+              <button type="button" class="ps-btn ghost" id="btn-rpa-inspect">Inspect page</button>
+            </div>
+            <div id="rpa-inspect-result" class="ps-groups-list" style="margin-top:10px"></div>
+          </div>
         </div>
         <div class="ps-tabpane" data-pane="jobs">
           <div id="rpa-jobs-list" class="ps-groups-list"></div>
@@ -1186,6 +1266,28 @@
         <div class="ps-modal-foot">
           <button type="button" class="ps-btn ghost" data-close>Cancel</button>
           <button type="submit" class="ps-btn primary">Apply to selected</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ================= Bulk move-to-group modal ================= -->
+  <div id="modal-bulk-group" class="ps-overlay center" hidden>
+    <div class="ps-modal ps-pop">
+      <div class="ps-drawer-h">
+        <div><div class="ps-eyebrow">Bulk action</div><div class="ps-drawer-title">Move to group</div></div>
+        <button class="ps-x" data-close aria-label="Close">&#10005;</button>
+      </div>
+      <form id="form-bulk-group" class="ps-form">
+        <p class="ps-hint" id="bulk-group-count">0 profiles selected</p>
+        <div class="ps-field">
+          <label class="ps-flabel" for="bulk-group-target">Group</label>
+          <select class="ps-in" id="bulk-group-target"></select>
+        </div>
+        <div id="bulk-group-result" class="ps-bulk-result" hidden></div>
+        <div class="ps-modal-foot">
+          <button type="button" class="ps-btn ghost" data-close>Cancel</button>
+          <button type="submit" class="ps-btn primary">Move selected</button>
         </div>
       </form>
     </div>

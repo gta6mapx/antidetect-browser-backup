@@ -72,6 +72,14 @@ const api = {
   assignGroup: (profile, group) => req("POST",
     "/api/profiles/" + encodeURIComponent(profile) + "/group",
     JSON.stringify({ group_name: group })),
+  bulkAssignGroup: (names, group) => req("POST",
+    "/api/profiles/bulk-assign-group",
+    JSON.stringify({ names, group_name: group })),
+  sessionStatus: (name) => req("GET",
+    "/api/profiles/" + encodeURIComponent(name) + "/session-status"),
+  sessionStatusBulk: (names) => req("POST",
+    "/api/profiles/session-status-bulk", JSON.stringify({ names }))
+    .then(d => d.statuses || {}),
   createProxy: (p) => req("POST", "/api/proxies", JSON.stringify(p)),
   updateProxy: (name, p) => req("PUT", "/api/proxies/" + encodeURIComponent(name), JSON.stringify(p)),
   deleteProxy: (name) => req("DELETE", "/api/proxies/" + encodeURIComponent(name)),
@@ -111,6 +119,14 @@ const api = {
     JSON.stringify({ enabled })),
   activity: () => req("GET", "/api/activity").then(d => d.activity || []),
   clearActivity: () => req("DELETE", "/api/activity"),
+  listUsers: () => req("GET", "/api/users").then(d => d.users || []),
+  createUser: (username, password, role) => req("POST", "/api/users",
+    JSON.stringify({ username, password, role })),
+  deleteUser: (username) => req("DELETE",
+    "/api/users/" + encodeURIComponent(username)),
+  setUserRole: (username, role) => req("POST",
+    "/api/users/" + encodeURIComponent(username) + "/role",
+    JSON.stringify({ role })),
   exportProfiles: (names) => req("POST", "/api/profiles/export",
     JSON.stringify({ names })),
   importProfiles: (data) => req("POST", "/api/profiles/import",
@@ -127,6 +143,9 @@ const api = {
     if (source) fd.append("source", source);
     return req("POST", "/api/migrate/adspower", fd, { raw: true });
   },
+  migrateLiveProfiles: () => req("GET", "/api/migrate/adspower/profiles"),
+  migrateFullSession: (body) => req("POST", "/api/migrate/adspower/full-session",
+    JSON.stringify(body)),
   cookiesExport: (profile, fmt) =>
     req("POST", "/api/cookies/export", JSON.stringify({ profile, fmt })),
   cookiesImport: (file, profile, clear) => {
@@ -150,6 +169,7 @@ const api = {
   rpaJobStop: (id) => req("POST", "/api/rpa/jobs/" + encodeURIComponent(id) + "/stop"),
   rpaJobAnswer: (id, answer) =>
     req("POST", "/api/rpa/jobs/" + encodeURIComponent(id) + "/answer", JSON.stringify({ answer })),
+  rpaInspect: (body) => req("POST", "/api/rpa/inspect", JSON.stringify(body)),
 };
 
 /* ---------------- Theme (light/dark) ---------------- */
@@ -643,6 +663,90 @@ async function submitBulkEdit(e) {
   await refreshProfiles();
 }
 
+/* ---------------- Bulk move-to-group (bulk-assign-group endpoint) -------- */
+function openBulkGroup() {
+  const names = selectedNames();
+  if (names.length === 0) return;
+  $("bulk-group-count").textContent = `${names.length} profiles selected`;
+  const sel = $("bulk-group-target");
+  sel.innerHTML = `<option value="">Ungrouped</option>` +
+    state.groups.map(g => `<option value="${esc(g.name)}">${esc(g.name)}</option>`).join("");
+  const box = $("bulk-group-result");
+  box.hidden = true;
+  box.innerHTML = "";
+  openModal("modal-bulk-group");
+}
+
+async function submitBulkGroup(e) {
+  e.preventDefault();
+  const names = selectedNames();
+  if (names.length === 0) return;
+  const group = $("bulk-group-target").value || null;
+  const box = $("bulk-group-result");
+  try {
+    const res = await api.bulkAssignGroup(names, group);
+    const errors = res.errors || {};
+    const failed = Object.keys(errors).length;
+    box.hidden = false;
+    box.innerHTML =
+      `<span class="ok">Moved: ${res.assigned || 0}</span>` +
+      (failed ? ` &middot; <span class="err">Failed: ${failed}</span>` +
+        `<ul>${Object.entries(errors).slice(0, 12).map(([n, m]) =>
+          `<li>${esc(n)}: ${esc(m)}</li>`).join("")}</ul>` : "");
+    toast(`Moved ${res.assigned || 0}/${names.length} profiles` +
+      (failed ? ` (${failed} failed)` : ""),
+      failed ? "info" : "success");
+    if (!failed) $("modal-bulk-group").hidden = true;
+    await refreshGroups();
+    await refreshProfiles();
+  } catch (err) {
+    box.hidden = false;
+    box.innerHTML = `<span class="err">Move failed: ${esc(err.message || err)}</span>`;
+    toast("Move failed: " + (err.message || err), "error");
+  }
+}
+
+/* ---------------- Session status (health modal surfaces) ---------------- */
+function sessionStatusRow(label, s) {
+  const st = (s && s.status) || "error";
+  const ok = st === "healthy";
+  const bits = [];
+  if (s && s.detail) bits.push(esc(s.detail));
+  if (s && s.cookie_kb != null) bits.push(`${s.cookie_kb} KB cookies`);
+  if (s && s.age_days != null) bits.push(`${s.age_days} days old`);
+  if (s && Array.isArray(s.google_session_cookies) &&
+      s.google_session_cookies.length)
+    bits.push(`Google cookies: ${s.google_session_cookies.map(esc).join(", ")}`);
+  return `<div class="ps-check ${ok ? "ok" : "fail"}">
+    <span class="ps-check-ic">${ok ? "&#10003;" : "!"}</span>
+    <div><div class="ps-check-name">${esc(label)} — ${esc(st)}</div>
+    ${bits.length ? `<div class="ps-check-detail">${bits.join(" · ")}</div>` : ""}
+    </div></div>`;
+}
+
+function renderSessionStatus(s) {
+  return `<div class="ps-health-sec">Session</div>
+    <div class="ps-check-list">${sessionStatusRow("Login session", s)}</div>`;
+}
+
+async function openBulkSessionStatus() {
+  const names = selectedNames();
+  if (names.length === 0) return;
+  $("health-title").textContent = `Session status — ${names.length} profiles`;
+  $("health-body").innerHTML = `<div class="ps-empty">Checking sessions&hellip;</div>`;
+  openModal("modal-health");
+  try {
+    const statuses = await api.sessionStatusBulk(names);
+    $("health-body").innerHTML =
+      `<div class="ps-check-list">${names.map(n =>
+        sessionStatusRow(n, statuses[n] || { status: "error",
+          detail: "No result returned" })).join("")}</div>`;
+  } catch (e) {
+    $("health-body").innerHTML =
+      `<div class="ps-empty">Session check failed: ${esc(e.message || e)}</div>`;
+  }
+}
+
 /* ---------------- Edit Proxy tab (AdsPower-style) ---------------- */
 /* (Segmented tab clicks handled by the document delegation listener below.) */
 
@@ -922,8 +1026,11 @@ async function initNewProfilePage() {
     };
     setPillVal("np-os", p.default_os);
     setPillVal("np-engine", p.default_engine);
-    if (p.default_startup_urls && $("np-startup-urls"))
-      $("np-startup-urls").value = p.default_startup_urls.replace(/;/g, "\n");
+    // Default startup URLs are stored ";" separated; the New Profile
+    // tabs field (#np-tabs) holds one URL per line — the exact format
+    // the submit path splits on. Prefill only when the field is empty.
+    if (p.default_startup_urls && $("np-tabs") && !$("np-tabs").value.trim())
+      $("np-tabs").value = p.default_startup_urls.replace(/;/g, "\n");
   } catch { /* non-fatal */ }
   // Pills: single-select.
   document.querySelectorAll("#view-new-profile .ps-pills").forEach(group => {
@@ -1421,6 +1528,98 @@ if ($("btn-activity-clear")) $("btn-activity-clear").addEventListener("click", a
     toast("Activity log cleared", "success");
     renderActivityList();
   } catch (err) { toast("Clear failed: " + (err.message || err), "error"); }
+});
+
+/* ---------------- Users UI (admin only on the server) ---------------- */
+if ($("nav-users")) $("nav-users").addEventListener("click", async () => {
+  const me = await requireAuth().catch(() => null);
+  if (me && me.role !== "admin") {
+    toast("User management needs the admin role", "error");
+    return;
+  }
+  await renderUsersList();
+  openModal("modal-users");
+});
+
+const USER_ROLES = ["admin", "member", "viewer"];
+
+async function renderUsersList() {
+  const wrap = $("users-list");
+  const errBox = $("users-error");
+  errBox.hidden = true;
+  errBox.innerHTML = "";
+  let users = [];
+  try {
+    users = await api.listUsers();
+  } catch (e) {
+    wrap.innerHTML = "";
+    errBox.hidden = false;
+    errBox.innerHTML = `<span class="err">Could not load users: ${esc(e.message || e)}</span>`;
+    toast("Could not load users: " + (e.message || e), "error");
+    return;
+  }
+  if (users.length === 0) {
+    wrap.innerHTML = `<div class="ps-empty">No users yet.</div>`;
+    return;
+  }
+  wrap.innerHTML = users.map(u => `
+    <div class="ps-group-row">
+      <span class="ps-mono">${esc(u.username)}</span>
+      <span class="dim">joined ${esc(relTime(u.created_at))}</span>
+      <span style="flex:1"></span>
+      <select class="ps-in" style="width:auto" data-user-role="${esc(u.username)}"
+        aria-label="Role for ${esc(u.username)}">
+        ${USER_ROLES.map(r => `<option value="${r}"${r === u.role ? " selected" : ""}>${r}</option>`).join("")}
+      </select>
+      <button class="ps-btn danger sm" data-user-del="${esc(u.username)}">Delete</button>
+    </div>`).join("");
+  wrap.querySelectorAll("[data-user-role]").forEach(sel => {
+    sel.addEventListener("change", async () => {
+      const username = sel.dataset.userRole;
+      try {
+        await api.setUserRole(username, sel.value);
+        toast(`Role for "${username}" is now ${sel.value}`, "success");
+      } catch (e) {
+        toast("Role change failed: " + (e.message || e), "error");
+      }
+      await renderUsersList();
+    });
+  });
+  wrap.querySelectorAll("[data-user-del]").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const username = btn.dataset.userDel;
+      if (!(await psConfirm({
+        title: `Delete user "${username}"?`,
+        body: "This account will no longer be able to sign in. This cannot be undone.",
+        confirmLabel: "Delete", danger: true,
+      }))) return;
+      try {
+        await api.deleteUser(username);
+        toast(`User "${username}" deleted`, "success");
+        await renderUsersList();
+      } catch (e) {
+        toast("Delete failed: " + (e.message || e), "error");
+      }
+    });
+  });
+}
+
+if ($("form-user-new")) $("form-user-new").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const nameEl = $("user-new-name");
+  const passEl = $("user-new-pass");
+  const username = nameEl.value.trim();
+  if (!username) { markInvalid(nameEl, "Username is required."); return; }
+  if (!passEl.value) { markInvalid(passEl, "Password is required."); return; }
+  try {
+    await api.createUser(username, passEl.value, $("user-new-role").value);
+    toast(`User "${username}" created`, "success");
+    e.target.reset();
+    $("user-new-role").value = "member";
+    await renderUsersList();
+  } catch (err) {
+    toast("Create failed: " + (err.message || err), "error");
+  }
 });
 
 function renderAll() {
@@ -2095,8 +2294,88 @@ if ($("form-bulk")) $("form-bulk").addEventListener("submit", async (e) => {
 });
 
 /* ---------------- Migrate import (AdsPower / GoLogin / Multilogin) ---------------- */
+let migrateMode = "file";
+
+function setMigrateMode(mode) {
+  migrateMode = mode;
+  document.querySelectorAll("#migrate-mode .ps-seg-btn").forEach(b =>
+    b.classList.toggle("active", b.dataset.val === mode));
+  $("migrate-pane-file").hidden = mode !== "file";
+  $("migrate-pane-live").hidden = mode !== "live";
+  $("btn-migrate-file-submit").hidden = mode !== "file";
+}
+
+if ($("migrate-mode")) $("migrate-mode").addEventListener("click", (e) => {
+  const btn = e.target.closest(".ps-seg-btn");
+  if (btn) setMigrateMode(btn.dataset.val);
+});
+
+async function connectLiveAdsPower() {
+  const box = $("migrate-live-result");
+  const sel = $("migrate-live-profile");
+  box.hidden = false;
+  box.innerHTML = "Connecting to AdsPower&hellip;";
+  // An API key typed here is saved to this PC's settings first (never
+  // echoed back); an empty field leaves any saved key untouched.
+  const key = $("migrate-live-key").value.trim();
+  try {
+    if (key) {
+      await api.savePreferences({ adspower_api_key: key });
+      $("migrate-live-key").value = "";
+    }
+    const res = await api.migrateLiveProfiles();
+    const profiles = res.profiles || [];
+    sel.innerHTML = profiles.length
+      ? profiles.map(p =>
+          `<option value="${esc(p.id || p.no)}">${esc(p.name)}` +
+          (p.group_name ? ` (${esc(p.group_name)})` : "") +
+          (p.running ? " — running" : "") + `</option>`).join("")
+      : `<option value="">No AdsPower profiles found</option>`;
+    box.innerHTML = profiles.length
+      ? `<span class="ok">Connected: ${profiles.length} AdsPower profile(s) found.</span>`
+      : `<span class="warn">Connected, but AdsPower has no profiles yet.</span>`;
+  } catch (err) {
+    sel.innerHTML = `<option value="">— Connect to load profiles —</option>`;
+    box.innerHTML = `<span class="err">${esc(err.message || err)}</span>`;
+  }
+}
+
+if ($("btn-migrate-connect")) $("btn-migrate-connect").addEventListener(
+  "click", connectLiveAdsPower);
+
+async function doLiveFullSessionImport() {
+  const sel = $("migrate-live-profile");
+  const box = $("migrate-live-result");
+  const ref = sel.value;
+  if (!ref) { toast("Connect and choose an AdsPower profile first.", "error"); return; }
+  const btn = $("btn-migrate-live-import");
+  btn.disabled = true;
+  box.hidden = false;
+  box.innerHTML = "Importing the full session&hellip; this can take a minute.";
+  try {
+    const res = await api.migrateFullSession({ profile_id: ref });
+    box.innerHTML =
+      `<span class="ok">Profile created: ${esc(res.profile)}</span> &middot; ` +
+      `Tabs: ${res.tabs || 0} &middot; Cookies: ${res.cookies || 0} &middot; ` +
+      `Sites data: ${res.origins || 0}` +
+      ((res.notes || []).length
+        ? `<ul>${res.notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul>` : "");
+    toast(`Full session imported: "${res.profile}".`, "success");
+    await refreshProfiles();
+  } catch (err) {
+    box.innerHTML = `<span class="err">Import failed: ${esc(err.message || err)}</span>`;
+    toast("Full session import failed: " + (err.message || err), "error");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+if ($("btn-migrate-live-import")) $("btn-migrate-live-import").addEventListener(
+  "click", doLiveFullSessionImport);
+
 if ($("form-migrate")) $("form-migrate").addEventListener("submit", async (e) => {
   e.preventDefault();
+  if (migrateMode === "live") { doLiveFullSessionImport(); return; }
   const file = $("migrate-file").files[0];
   if (!file) { toast("Choose a JSON export file first.", "error"); return; }
   const source = $("migrate-source").value;
@@ -2499,13 +2778,15 @@ async function openHealth(name) {
   $("health-title").textContent = name;
   $("health-body").innerHTML = `<div class="ps-empty">Loading health&hellip;</div>`;
   openModal("modal-health");
-  try {
-    const h = await api.health(name);
-    $("health-body").innerHTML = renderHealth(h);
-  } catch (e) {
-    $("health-body").innerHTML =
-      `<div class="ps-empty">Health check failed: ${esc(e.message || e)}</div>`;
-  }
+  const [hRes, sRes] = await Promise.allSettled(
+    [api.health(name), api.sessionStatus(name)]);
+  let html = "";
+  if (sRes.status === "fulfilled") html += renderSessionStatus(sRes.value);
+  else html += `<div class="ps-health-sec">Session</div>
+    <div class="ps-empty">Session status unavailable: ${esc(sRes.reason?.message || sRes.reason || "")}</div>`;
+  if (hRes.status === "fulfilled") html += renderHealth(hRes.value);
+  else html += `<div class="ps-empty">Health check failed: ${esc(hRes.reason?.message || hRes.reason || "")}</div>`;
+  $("health-body").innerHTML = html;
 }
 
 function renderHealth(h) {
@@ -3244,6 +3525,54 @@ if ($("nav-rpa")) $("nav-rpa").addEventListener("click", async () => {
   await rpaRefreshAll();
   rpaStartPoll();
 });
+/* ---------------- RPA page inspector (live page -> field list) -------- */
+if ($("btn-rpa-inspect")) $("btn-rpa-inspect").addEventListener("click", async () => {
+  const btn = $("btn-rpa-inspect");
+  const box = $("rpa-inspect-result");
+  const profile = $("rpa-profile").value;
+  const url = $("rpa-inspect-url").value.trim();
+  if (!profile) { toast("Pick a profile first.", "error"); return; }
+  if (!url) { markInvalid($("rpa-inspect-url"), "Enter a page URL to inspect."); return; }
+  btn.disabled = true;
+  btn.textContent = "Inspecting…";
+  box.innerHTML = `<div class="ps-empty">Opening the page on "${esc(profile)}"&hellip;</div>`;
+  try {
+    const r = await api.rpaInspect({
+      profile_name: profile, url,
+      headless: $("rpa-headless").value === "1",
+    });
+    const selOf = (el) => el.id ? "#" + el.id
+      : el.name ? `[name="${el.name}"]`
+      : el.placeholder ? `[placeholder="${el.placeholder}"]` : "(no selector)";
+    const row = (tag, main, sub) => `
+      <div class="ps-group-row">
+        <span class="ps-tag">${esc(tag)}</span>
+        <span class="ps-mono">${esc(main)}</span>
+        ${sub ? `<span class="dim">${esc(sub)}</span>` : ""}
+      </div>`;
+    const parts = [];
+    parts.push(row("URL", r.final_url || url,
+      `${(r.inputs || []).length} inputs · ${(r.selects || []).length} selects · ` +
+      `${(r.textareas || []).length} textareas · ${(r.buttons || []).length} buttons`));
+    (r.inputs || []).forEach(el =>
+      parts.push(row("input", selOf(el), el.type || "text")));
+    (r.selects || []).forEach(el =>
+      parts.push(row("select", selOf(el),
+        (el.options || []).map(o => o.text || o.value).join(", "))));
+    (r.textareas || []).forEach(el =>
+      parts.push(row("textarea", selOf(el), el.placeholder || "")));
+    (r.buttons || []).forEach(el =>
+      parts.push(row("button", el.text || "(no text)", el.type || "")));
+    box.innerHTML = parts.join("");
+    toast("Inspection done.", "success");
+  } catch (err) {
+    box.innerHTML = `<div class="ps-empty">Inspect failed: ${esc(err.message || err)}</div>`;
+    toast("Inspect failed: " + (err.message || err), "error");
+  }
+  btn.disabled = false;
+  btn.textContent = "Inspect page";
+});
+
 if ($("btn-rpa-refresh")) $("btn-rpa-refresh").addEventListener("click", rpaRefreshAll);
 if ($("btn-rpa-create")) $("btn-rpa-create").addEventListener("click", async () => {
   const raw = $("rpa-recipe-json").value.trim();
@@ -3290,6 +3619,8 @@ if ($("btn-rpa-create")) $("btn-rpa-create").addEventListener("click", async () 
   const bl = $("bulk-launch"); if (bl) bl.addEventListener("click", bulkLaunch);
   const bs = $("bulk-stop"); if (bs) bs.addEventListener("click", bulkStop);
   const be = $("bulk-edit"); if (be) be.addEventListener("click", openBulkEdit);
+  const bg = $("bulk-move-group"); if (bg) bg.addEventListener("click", openBulkGroup);
+  const bss = $("bulk-session"); if (bss) bss.addEventListener("click", openBulkSessionStatus);
   const bx = $("bulk-export"); if (bx) bx.addEventListener("click", bulkExport);
   const bd = $("bulk-delete"); if (bd) bd.addEventListener("click", bulkDelete);
   const bc = $("bulk-clear");
@@ -3299,6 +3630,8 @@ if ($("btn-rpa-create")) $("btn-rpa-create").addEventListener("click", async () 
   });
   const bef = $("form-bulk-edit");
   if (bef) bef.addEventListener("submit", submitBulkEdit);
+  const bgf = $("form-bulk-group");
+  if (bgf) bgf.addEventListener("submit", submitBulkGroup);
   const eub = $("ext-upload-btn");
   if (eub) eub.addEventListener("click", onExtensionUpload);
   const rf = $("form-rpa-run");

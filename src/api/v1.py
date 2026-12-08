@@ -25,6 +25,8 @@ Routes (Bearer-auth, scoped):
     POST   /api/v1/profiles/{name}/drive/cmd      profiles:drive
     GET    /api/v1/profiles/{name}/drive/status   profiles:read
     POST   /api/v1/profiles/{name}/drive/close    profiles:drive
+    GET    /api/v1/migrate/adspower/profiles      profiles:read
+    POST   /api/v1/migrate/adspower/full-session  profiles:write
 
 Routes (dashboard admin session):
     GET    /api/v1/keys, POST /api/v1/keys, DELETE /api/v1/keys/{id}
@@ -675,6 +677,67 @@ def v1_drive_close(name: str,
     _drive_persona(name)
     get_drive_registry().close(name)
     return {"profile": name, "drive": "closed"}
+
+
+# ---------------------------------------------------------------------------
+# Full Session Import from a live AdsPower app (shared service:
+# src.migrate.full_session — the same code the dashboard uses)
+# ---------------------------------------------------------------------------
+
+class FullSessionImportBody(BaseModel):
+    """Body for POST /api/v1/migrate/adspower/full-session."""
+
+    profile_id: str | None = None
+    profile_no: str | None = None
+
+
+@router.get("/migrate/adspower/profiles")
+def v1_list_adspower_profiles(
+        api_key=Depends(require_bearer(_keys.SCOPE_READ))):
+    """List the AdsPower profiles on this PC (id/no, name, group,
+    running) so an agent can pick one for a full-session import.
+    502 when AdsPower is unreachable on the dashboard's PC."""
+    from src.migrate.full_session import (
+        FullSessionError, list_adspower_profiles)
+    manager = _CTX.profile_manager
+    if manager is None:
+        raise HTTPException(500, "profile manager not configured")
+    try:
+        profiles = list_adspower_profiles(profile_manager=manager)
+    except FullSessionError as exc:
+        raise HTTPException(502, str(exc))
+    return {"profiles": profiles}
+
+
+@router.post("/migrate/adspower/full-session")
+def v1_full_session_import(
+        body: FullSessionImportBody,
+        api_key=Depends(require_bearer(_keys.SCOPE_WRITE))):
+    """Import one live AdsPower profile — logins and open tabs
+    included — as a new profile here. Counts-only result; 409 when
+    the name already exists (never overwritten), 404 for an unknown
+    AdsPower id/no, 502 when AdsPower is unreachable or a stage
+    fails."""
+    from src.migrate.full_session import (
+        AdsPowerProfileNotFoundError, FullSessionError,
+        ProfileExistsError, run_full_session_import)
+    from src.proxy.manager import ProxyManager
+    manager = _CTX.profile_manager
+    if manager is None:
+        raise HTTPException(500, "profile manager not configured")
+    ref = body.profile_id or body.profile_no
+    if not ref:
+        raise HTTPException(400, "profile_id is required")
+    try:
+        result = run_full_session_import(
+            ref, profile_manager=manager, proxy_manager=ProxyManager())
+    except ProfileExistsError as exc:
+        raise HTTPException(409, str(exc))
+    except AdsPowerProfileNotFoundError as exc:
+        raise HTTPException(404, str(exc))
+    except FullSessionError as exc:
+        raise HTTPException(502, str(exc))
+    return result
 
 
 # ---------------------------------------------------------------------------

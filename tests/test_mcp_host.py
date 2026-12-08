@@ -31,6 +31,7 @@ from mcp.client.streamable_http import streamablehttp_client
 EXPECTED_TOOLS = {
     "list_profiles", "create_profile", "edit_profile", "delete_profile",
     "launch_profile", "stop_profile", "profile_status",
+    "list_adspower_profiles", "import_adspower_full_session",
     "drive_open", "drive_close", "drive_goto", "drive_click",
     "drive_fill", "drive_type", "drive_press", "drive_wait_for",
     "drive_content", "drive_screenshot", "drive_eval",
@@ -205,6 +206,33 @@ def test_mcp_readonly_key_cannot_write(dashboard):
         assert "scope" in _text(res)
 
     _run_client(dashboard, key, flow)
+
+
+def test_mcp_adspower_tools(dashboard):
+    """The full-session tools are registered, scope-checked, and —
+    with no AdsPower app in the test environment — surface the
+    plain-language unreachable error instead of a stack trace."""
+    key = _issue_key("mcp-ads", _ALL_SCOPES)
+    ro_key = _issue_key("mcp-ads-ro", ["profiles:read"])
+
+    async def flow(session):
+        res = await session.call_tool("list_adspower_profiles", {})
+        assert res.isError
+        assert "AdsPower" in _text(res)
+        res = await session.call_tool(
+            "import_adspower_full_session", {"profile_id": "x1"})
+        assert res.isError
+        assert "AdsPower" in _text(res)
+
+    _run_client(dashboard, key, flow)
+
+    async def ro_flow(session):
+        res = await session.call_tool(
+            "import_adspower_full_session", {"profile_id": "x1"})
+        assert res.isError
+        assert "scope" in _text(res)
+
+    _run_client(dashboard, ro_key, ro_flow)
 
 
 # ---------------------------------------------------------------------------

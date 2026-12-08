@@ -226,6 +226,34 @@ def build_mcp_server() -> FastMCP:
         """Launch status of one profile (starting/running/stopped/...)."""
         return await _run(_keys.SCOPE_READ, _v1.v1_profile_status, name)
 
+    # -- full session import (live AdsPower on the dashboard's PC) ------
+
+    @server.tool()
+    async def list_adspower_profiles() -> str:
+        """List the profiles in the AdsPower app running on the
+        dashboard's PC (id, profile number, name, group, running) —
+        the candidates for import_adspower_full_session. Fails with a
+        plain-language error when AdsPower is not open there or its
+        Local API is off."""
+        return await _run(_keys.SCOPE_READ,
+                          _v1.v1_list_adspower_profiles)
+
+    @server.tool()
+    async def import_adspower_full_session(profile_id: str = "",
+                                           profile_no: str = "") -> str:
+        """Import one live AdsPower profile into this app WITH its
+        logins and open tabs (full session migration, Chromium engine).
+        Pass profile_id (or profile_no) from list_adspower_profiles.
+        Creates a NEW profile here — it refuses when the name already
+        exists and never overwrites. The result is counts only (tabs /
+        cookies / sites) — session values are never returned. Some
+        sites may still ask the user to verify again afterwards."""
+        body = _v1.FullSessionImportBody(
+            profile_id=profile_id or None,
+            profile_no=profile_no or None)
+        return await _run(_keys.SCOPE_WRITE,
+                          _v1.v1_full_session_import, body)
+
     # -- drive sessions -------------------------------------------------
 
     @server.tool()
