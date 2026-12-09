@@ -5,15 +5,24 @@ Regression (reported by the user, Dec 9 2026): launch a profile, log
 in, then close the browser window with its own X button — the
 dashboard kept showing the profile as "running" and the user had to
 Stop it in the dashboard as well. The launch worker now starts a
-watcher thread (:func:`src.gui.server._watch_browser_exit`) that polls
-the launched browser's context; once Playwright reports it closed,
-the watcher runs the same bookkeeping as a dashboard Stop.
+watcher thread (:func:`src.gui.server._watch_browser_exit`); once the
+browser is gone, the watcher runs the same bookkeeping as a
+dashboard Stop.
+
+The fakes model what a REAL browser does when its window closes,
+verified live against a real Camoufox launch (Dec 9, 2026):
+``context.pages`` returns an EMPTY list (it does not raise), and
+``page.is_closed()`` returns True. The first watcher version probed
+only for a raised "...closed..." error, passed these tests with a
+raising fake, and never fired on the user's PC — the fakes now match
+reality so that cannot happen again.
 
 Covered:
 (a) window closed while running -> status flips to "stopped",
     launched handle cleared and closed, relaunch gate reset,
-(b) browser alive -> watcher changes nothing, and a later manual
-    Stop still wins (watcher exits silently),
+(b) browser alive -> watcher changes nothing, transient driver
+    errors do not flip it either, and a later manual Stop still
+    wins (watcher exits silently),
 (c) a superseded entry (newer launch) is never touched.
 
 Runnable with pytest: ``.venv/bin/python -m pytest tests/test_window_close_sync.py``
@@ -31,27 +40,41 @@ import pytest
 
 
 # ---------------------------------------------------------------------------
-# Fakes
+# Fakes (model the REAL post-close behaviour: empty pages, no raise)
 # ---------------------------------------------------------------------------
 
+class FakePage:
+    def __init__(self, browser):
+        self._browser = browser
+
+    def is_closed(self):
+        return not self._browser.alive
+
+
 class FakeBrowser:
-    """Persistent-context stand-in: .pages works while "alive" and
-    raises the Playwright closed error once the window is gone."""
+    """Persistent-context stand-in. While "alive", .pages holds one
+    page; once the window is closed, .pages is EMPTY (like the real
+    driver) and the page reports closed. Can also simulate transient
+    driver errors that must NOT be read as a close."""
 
     def __init__(self):
         self.alive = True
+        self.flaky_errors = 0  # next N .pages reads raise a hiccup
 
     @property
     def pages(self):
+        if self.flaky_errors > 0:
+            self.flaky_errors -= 1
+            raise RuntimeError("driver hiccup, please retry")
         if not self.alive:
-            raise RuntimeError(
-                "Target page, context or browser has been closed")
-        return [object()]
+            return []
+        return [FakePage(self)]
 
 
 class FakeLaunched:
     def __init__(self):
         self.browser = FakeBrowser()
+        self.page = FakePage(self.browser)
         self.closed = False
 
     def close(self):
@@ -100,7 +123,7 @@ def gui(tmp_path, monkeypatch):
     return srv, endpoints
 
 
-def _wait_for(predicate, timeout=12.0):
+def _wait_for(predicate, timeout=15.0):
     deadline = time.time() + timeout
     while time.time() < deadline:
         if predicate():
@@ -127,7 +150,8 @@ def test_window_close_flips_dashboard_to_stopped(gui, monkeypatch):
     srv, _ = gui
     engine = _launch_running(gui, monkeypatch, "p-close")
 
-    # The user closes the browser window directly.
+    # The user closes the browser window directly: pages go empty and
+    # the page reports closed, exactly like the real driver.
     engine.launched.browser.alive = False
 
     assert _wait_for(lambda: srv._v1_status("p-close") == "stopped")
@@ -139,15 +163,17 @@ def test_window_close_flips_dashboard_to_stopped(gui, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# (b) Alive browser untouched; manual stop still wins
+# (b) Alive browser untouched; transient errors ignored; manual stop wins
 # ---------------------------------------------------------------------------
 
 def test_alive_browser_stays_running_and_manual_stop_wins(gui, monkeypatch):
     srv, endpoints = gui
     engine = _launch_running(gui, monkeypatch, "p-alive")
 
-    # Let the watcher poll at least twice with the browser alive.
-    time.sleep(4.5)
+    # Transient driver errors must not be read as a window close.
+    engine.launched.browser.flaky_errors = 2
+    # Let the watcher poll several times with the browser alive.
+    time.sleep(6.5)
     assert srv._v1_status("p-alive") == "running"
     assert not engine.launched.closed
 

@@ -344,15 +344,18 @@ def _launch_worker(name, persona):
 def _watch_browser_exit(name, entry, launched):
     """Flip a "running" profile to "stopped" when its browser dies.
 
-    Polls the launched browser's context from a daemon thread: once the
-    user closes the browser window, every Playwright call on the dead
-    context raises a "...closed..." error, which is the signal to run
-    the same bookkeeping as a dashboard Stop (status, launched handle,
-    relaunch gate, webhook). Exits silently when the entry was stopped
-    manually, superseded by a newer launch, or removed — the watcher
-    only ever touches the entry it was started for, and only while it
-    still says "running".
+    Polls the launched browser from a daemon thread. A real browser
+    that the user closed does NOT raise on ``context.pages`` — it
+    returns an empty list (verified live against a real Camoufox
+    launch), so the exit signals are: the launch page reports
+    ``is_closed()``, the context's page list stays empty for two
+    consecutive polls, or a probe raises a "...closed..."/target
+    error. Anything else is treated as a transient driver hiccup.
+    Exits silently when the entry was stopped manually, superseded by
+    a newer launch, or removed — the watcher only ever touches the
+    entry it was started for, and only while it still says "running".
     """
+    empty_polls = 0
     while True:
         time.sleep(2.0)
         with _running_lock:
@@ -360,7 +363,14 @@ def _watch_browser_exit(name, entry, launched):
                     or entry.get("status") != "running":
                 return
         try:
-            _ = launched.browser.pages
+            if launched.page.is_closed():
+                break
+            if launched.browser.pages:
+                empty_polls = 0
+            else:
+                empty_polls += 1
+                if empty_polls >= 2:
+                    break
         except Exception as exc:
             message = str(exc).lower()
             if "closed" in message or "target" in message:
