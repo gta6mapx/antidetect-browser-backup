@@ -2667,9 +2667,19 @@ def create_app() -> FastAPI:
                 raise KeyError(name)
             raise ValueError(exc.detail)
 
-    def _v1_profile_view(name):
+    def _v1_profile_view(name_or_persona):
+        """Adapter for v1's ``profile_view`` hook.
+
+        v1 calls the hook with the persona dict (see ``src/api/v1._view``),
+        not with a name — the old implementation treated the argument as
+        a name and looked it up, which always failed on a dict and made
+        every v1 GET /profiles/{name} fall back to the minimal view
+        without the proxy. Accept both shapes.
+        """
+        if isinstance(name_or_persona, dict):
+            return name_or_persona
         try:
-            return _profile_manager.get(name)
+            return _profile_manager.get(name_or_persona)
         except KeyError:
             return None
 
