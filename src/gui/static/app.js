@@ -2554,6 +2554,27 @@ function fillEditForm(prof) {
   $("edit-px-pass").value = "";
   $("edit-px-name").value = "";
   $("edit-px-result").textContent = "";
+  // Show the profile's CURRENT proxy. A custom proxy lives only in
+  // these fields (it has no saved-list name), so without this fill the
+  // dialog wrongly suggests the profile has no proxy at all.
+  const curPx = fp.proxy || {};
+  if (curPx.host) {
+    $("edit-px-type").value = curPx.type || "";
+    $("edit-px-host").value = curPx.host || "";
+    $("edit-px-port").value = curPx.port || "";
+    $("edit-px-user").value = curPx.username || "";
+    $("edit-px-pass").value = curPx.password || "";
+    $("edit-px-name").value = curPx.name || "";
+    if ($("edit-px-ipchecker")) $("edit-px-ipchecker").value = curPx.ip_checker || "";
+    if ($("edit-px-changeurl")) $("edit-px-changeurl").value = curPx.change_ip_url || "";
+  } else if (curPx.name) {
+    // Saved proxy: show the Saved tab so the dropdown selection (set
+    // by loadProxyOptions above) is what the user actually sees.
+    document.querySelectorAll("#edit-proxy-mode .ps-seg-btn").forEach(b =>
+      b.classList.toggle("active", b.dataset.val === "saved"));
+    $("edit-proxy-saved").hidden = false;
+    $("edit-proxy-custom").hidden = true;
+  }
   // fingerprint
   $("edit-tz").value = fp.timezone || "";
   $("edit-locale").value = fp.locale || "";

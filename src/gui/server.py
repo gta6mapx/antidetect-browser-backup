@@ -332,6 +332,60 @@ def _launch_worker(name, persona):
             launched.close()
         except Exception:
             pass
+        return
+    # Watch for the user closing the browser window directly: nothing
+    # else observes the browser after this worker exits, so without a
+    # watcher the dashboard would show "running" forever and force a
+    # manual Stop for a browser that is already gone.
+    threading.Thread(target=_watch_browser_exit, args=(name, entry, launched),
+                     daemon=True).start()
+
+
+def _watch_browser_exit(name, entry, launched):
+    """Flip a "running" profile to "stopped" when its browser dies.
+
+    Polls the launched browser's context from a daemon thread: once the
+    user closes the browser window, every Playwright call on the dead
+    context raises a "...closed..." error, which is the signal to run
+    the same bookkeeping as a dashboard Stop (status, launched handle,
+    relaunch gate, webhook). Exits silently when the entry was stopped
+    manually, superseded by a newer launch, or removed — the watcher
+    only ever touches the entry it was started for, and only while it
+    still says "running".
+    """
+    while True:
+        time.sleep(2.0)
+        with _running_lock:
+            if _running.get(name) is not entry \
+                    or entry.get("status") != "running":
+                return
+        try:
+            _ = launched.browser.pages
+        except Exception as exc:
+            message = str(exc).lower()
+            if "closed" in message or "target" in message:
+                break
+            # Transient driver hiccup: keep watching.
+    with _running_lock:
+        if _running.get(name) is not entry \
+                or entry.get("status") != "running":
+            return
+        entry["status"] = "stopped"
+        entry["launched"] = None
+        entry["last_launch_at"] = 0  # Allow immediate relaunch.
+    try:
+        launched.close()
+    except Exception:
+        pass
+    try:
+        _activity_log.record("system", "profile.window_closed", name)
+    except Exception:
+        pass
+    try:
+        from src.api import on_profile_stopped
+        on_profile_stopped(name)
+    except Exception:
+        pass
 
 
 def _close_all_running():
