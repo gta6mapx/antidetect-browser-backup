@@ -12,6 +12,7 @@ pytest>=8.0
 pyyaml
 requests
 PySocks  # BSD — SOCKS4/5 proxy support (proxy health checks)
+pproxy>=2.7.9  # MIT — local relay so Playwright can launch browsers with authenticated SOCKS proxies (src/proxy/relay.py)
 maxminddb  # Apache-2.0 — enables camoufox[geoip] (proxy exit-IP geolocation)
 # python_ghost_cursor (MIT) is OPTIONAL — install manually if wanted:
 #   pip install python_ghost_cursor

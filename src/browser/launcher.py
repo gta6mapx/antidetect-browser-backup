@@ -474,6 +474,7 @@ class LaunchedProfile:
         self._browser = browser
         self._page = page
         self._closed = False
+        self._relay = None  # LocalProxyRelay, set by launch_profile
         self._user_data_dir = getattr(camoufox, "_user_data_dir", None)
 
     @property
@@ -500,6 +501,13 @@ class LaunchedProfile:
         # Camoufox.__exit__ closes the context/browser and stops the
         # Playwright session, preventing event-loop leaks in this thread.
         self._camoufox.__exit__(None, None, None)
+        # Stop the local authenticated-SOCKS relay, if one was started.
+        if self._relay is not None:
+            try:
+                self._relay.stop()
+            except Exception:
+                pass
+            self._relay = None
         # Clean cache to save disk space (keeps logins intact).
         try:
             _clean_profile_cache(self._user_data_dir)
@@ -651,6 +659,16 @@ def launch_profile(persona: dict, headless: bool = False) -> LaunchedProfile:
                                 "username": "***" if kwargs["proxy"].get("username") else None}
     print("[LAUNCH] kwargs=%s" % json.dumps(safe_kwargs, default=str)[:500])
 
+    # Authenticated SOCKS proxies cannot go to Playwright directly (it
+    # rejects socks+auth for every browser): start the local relay and
+    # point the browser at the credential-free loopback proxy instead.
+    relay = None
+    from src.proxy.relay import needs_relay, relay_for
+    if needs_relay(persona.get("proxy")):
+        local_proxy, relay = relay_for(persona["proxy"])
+        kwargs.update(_build_proxy_kwargs(local_proxy))
+        print("[LAUNCH] authenticated socks proxy relayed via "
+              "127.0.0.1:%s" % relay.port)
     camoufox = Camoufox(**kwargs)
     # List Firefox processes BEFORE launch (to detect stale ones).
     try:
@@ -663,7 +681,12 @@ def launch_profile(persona: dict, headless: bool = False) -> LaunchedProfile:
                   ("found" if "camoufox.exe" in out2.lower() else "none"))
     except Exception:
         pass
-    browser = camoufox.__enter__()
+    try:
+        browser = camoufox.__enter__()
+    except Exception:
+        if relay is not None:
+            relay.stop()
+        raise
     # List Firefox processes AFTER launch.
     try:
         if os.name == "nt":
@@ -754,8 +777,11 @@ def launch_profile(persona: dict, headless: bool = False) -> LaunchedProfile:
             print("[SEARCH] monitor setup failed: %s" % e)
     except Exception:
         camoufox.__exit__(None, None, None)
+        if relay is not None:
+            relay.stop()
         raise
     lp = LaunchedProfile(camoufox, browser, page)
+    lp._relay = relay
     lp._user_data_dir = kwargs["user_data_dir"]
     return lp
 
@@ -773,6 +799,7 @@ class SharedBrowser:
         self._browser = browser
         self._page = page
         self._closed = False
+        self._relay = None  # LocalProxyRelay, set by launch_profile_on
 
     @property
     def page(self):
@@ -794,6 +821,12 @@ class SharedBrowser:
                 fn()
             except Exception:
                 pass
+        if self._relay is not None:
+            try:
+                self._relay.stop()
+            except Exception:
+                pass
+            self._relay = None
 
     def __enter__(self):
         return self
@@ -826,7 +859,18 @@ def launch_profile_on(playwright, persona: dict, headless: bool = False) -> Shar
 
     kwargs = build_launch_kwargs(persona, headless=headless)
     os.makedirs(kwargs["user_data_dir"], exist_ok=True)
-    browser = NewBrowser(playwright, **kwargs)
+    # Same authenticated-SOCKS relay as launch_profile (see there).
+    relay = None
+    from src.proxy.relay import needs_relay, relay_for
+    if needs_relay(persona.get("proxy")):
+        local_proxy, relay = relay_for(persona["proxy"])
+        kwargs.update(_build_proxy_kwargs(local_proxy))
+    try:
+        browser = NewBrowser(playwright, **kwargs)
+    except Exception:
+        if relay is not None:
+            relay.stop()
+        raise
     try:
         existing = browser.pages
         if existing:
@@ -843,5 +887,9 @@ def launch_profile_on(playwright, persona: dict, headless: bool = False) -> Shar
             browser.close()
         except Exception:
             pass
+        if relay is not None:
+            relay.stop()
         raise
-    return SharedBrowser(browser, page)
+    shared = SharedBrowser(browser, page)
+    shared._relay = relay
+    return shared

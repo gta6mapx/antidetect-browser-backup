@@ -409,6 +409,7 @@ class LaunchedPatchrightProfile:
         self._context = context
         self._page = page
         self._closed = False
+        self._relay = None  # LocalProxyRelay, set by PatchrightEngine
 
     @property
     def page(self):
@@ -437,6 +438,13 @@ class LaunchedPatchrightProfile:
             self._playwright.stop()
         except Exception:
             pass
+        # Stop the local authenticated-SOCKS relay, if one was started.
+        if self._relay is not None:
+            try:
+                self._relay.stop()
+            except Exception:
+                pass
+            self._relay = None
 
     def __enter__(self):
         return self
@@ -499,7 +507,20 @@ class PatchrightEngine(Engine):
         from patchright.sync_api import sync_playwright
 
         _ensure_node()
-        kwargs = build_context_kwargs(profile, headless=headless)
+        # Authenticated SOCKS proxies cannot go to Playwright directly
+        # (it rejects socks+auth for every browser): relay locally and
+        # hand the browser the credential-free loopback proxy instead.
+        relay = None
+        from src.proxy.relay import needs_relay, relay_for
+        if needs_relay(profile.get("proxy")):
+            local_proxy, relay = relay_for(profile["proxy"])
+            profile = dict(profile, proxy=local_proxy)
+        try:
+            kwargs = build_context_kwargs(profile, headless=headless)
+        except Exception:
+            if relay is not None:
+                relay.stop()
+            raise
         user_data_dir = kwargs.pop("user_data_dir")
         os.makedirs(user_data_dir, exist_ok=True)
 
@@ -513,6 +534,8 @@ class PatchrightEngine(Engine):
                 playwright.stop()
             except Exception:
                 pass
+            if relay is not None:
+                relay.stop()
             raise
         # Platform is not a context option, and patchright's add_init_script
         # is a no-op in this build: use best-effort page-level injection.
@@ -566,6 +589,8 @@ class PatchrightEngine(Engine):
                 playwright.stop()
             except Exception:
                 pass
+            if relay is not None:
+                relay.stop()
             raise
         # tf-playwright-stealth (MIT): extra anti-detection init scripts
         # for the Patchright/Chromium engine (Camoufox has its own).
@@ -574,7 +599,9 @@ class PatchrightEngine(Engine):
             stealth_sync(page)
         except Exception:
             pass
-        return LaunchedPatchrightProfile(playwright, context, page)
+        launched = LaunchedPatchrightProfile(playwright, context, page)
+        launched._relay = relay
+        return launched
 
     def installed_version(self):
         """``(major, full)`` of the installed Patchright Chromium, or None."""
