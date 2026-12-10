@@ -196,6 +196,8 @@ async function requireAuth() {
   // Redirect to /login when there is no valid session.
   try {
     const me = await req("GET", "/api/me");
+    const buildEl = document.getElementById("build-ver");
+    if (buildEl) buildEl.textContent = "build " + (me.build || "unknown");
     const chip = document.getElementById("user-chip");
     if (chip && me.username) {
       document.getElementById("user-name").textContent = me.username;

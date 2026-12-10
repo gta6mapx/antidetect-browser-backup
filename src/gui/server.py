@@ -14,7 +14,9 @@ which starts uvicorn on ``127.0.0.1:8765``.
 
 import datetime
 import os
+import queue
 import secrets
+import shutil
 import string
 import threading
 import time
@@ -27,6 +29,7 @@ from pydantic import BaseModel
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from src.build_info import get_build_commit
 from src.bulk.importer import bulk_import
 from src.health.checker import HealthChecker
 from src import paths as _paths
@@ -76,9 +79,18 @@ def _actor(request) -> str:
 #                            between startup stages),
 #                  "done": threading.Event (set when the launch worker
 #                          leaves the launch call),
+#                  "cmds": queue.Queue (commands for the session-owner
+#                          loop in _launch_worker, e.g. "stop"; the
+#                          owner thread is the only thread that may
+#                          touch the launched browser after launch),
 #                  "starting_since": float|None}
 _running = {}
 _running_lock = threading.Lock()
+
+# Session-owner loop timing (seconds). Module-level so tests can shrink
+# them instead of sleeping in real time.
+WATCH_POLL_TIMEOUT_S = 2.0
+WATCH_REPROBE_DELAY_S = 0.5
 
 # A launch stuck in "starting" longer than this (seconds) is declared
 # failed by the launch watchdog: a profile must never sit in "starting"
@@ -204,6 +216,226 @@ def _profile_view(persona):
         "last_used": last_used,
         "error": error,
     }
+
+
+# ---------------------------------------------------------------------------
+# Public (secret-free) profile view — Phase 3 credential-leak fix
+# ---------------------------------------------------------------------------
+# Persona keys that carry stored secrets and must never appear in a
+# public view (v1 REST / hosted MCP / viewer-role GUI detail / export):
+# the proxy password (handled separately, see _sanitize_proxy) and any
+# stored-cookie payload (``cookie_json`` is the persona's cookie column;
+# the others are stripped defensively wherever they might nest).
+_PERSONA_SECRET_KEYS = frozenset({
+    "cookie_json", "cookies", "cookie", "storage_state",
+    "session_storage", "local_storage",
+})
+
+# Proxy keys a public view may expose — mirrors what the GUI's shaped
+# views already expose (/api/proxies list: name/host/port/type; the
+# profile views add the username, never the password).
+_PROXY_PUBLIC_KEYS = ("name", "type", "host", "port", "username")
+
+
+def _sanitize_proxy(proxy):
+    """Whitelist-shape a proxy dict for public output: host/port/type/
+    username/name only — the password (and any other credential
+    material, e.g. a change-IP URL) is dropped. None in -> None out."""
+    if not isinstance(proxy, dict):
+        return None
+    clean = {k: proxy[k] for k in _PROXY_PUBLIC_KEYS
+             if proxy.get(k) is not None}
+    return clean or None
+
+
+def _strip_persona_secrets(value):
+    """Deep-copy ``value`` dropping every secret-bearing key at any
+    depth: ``password`` keys, stored-cookie payload fields
+    (:data:`_PERSONA_SECRET_KEYS`), and proxy dicts are whitelist-shaped
+    via :func:`_sanitize_proxy` wherever a ``proxy`` key appears."""
+    if isinstance(value, dict):
+        out = {}
+        for key, val in value.items():
+            if key == "password" or key in _PERSONA_SECRET_KEYS:
+                continue
+            if key == "proxy":
+                out[key] = _sanitize_proxy(val)
+            else:
+                out[key] = _strip_persona_secrets(val)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_strip_persona_secrets(v) for v in value]
+    return value
+
+
+def _public_profile_view(persona):
+    """The ONE shaped public view for a persona (v1 REST + hosted MCP).
+
+    Everything the persona carries EXCEPT secrets: no proxy password
+    (the proxy is whitelist-shaped), no ``cookie_json`` or other
+    stored-cookie payload at any depth. The GUI list view's summary
+    fields (``proxy_label``/``status``/``last_used``/``error``) are
+    overlaid so v1 consumers get the same status surface.
+    """
+    view = _strip_persona_secrets(persona)
+    base = _profile_view(persona)
+    view["proxy"] = _sanitize_proxy(persona.get("proxy"))
+    view["proxy_label"] = base["proxy_label"]
+    view["status"] = base["status"]
+    view["last_used"] = base["last_used"]
+    view["error"] = base["error"]
+    return view
+
+
+# ---------------------------------------------------------------------------
+# Flat-persona schema helpers — Phase 4 (audit §C items 5, 8, 9)
+# ---------------------------------------------------------------------------
+# Personas are FLAT dicts (see src/profiles/manager.py): every fingerprint
+# field (``user_agent``, ``platform``, ``screen``, ``canvas_seed``, ...)
+# and the ``proxy`` dict live at the TOP level. A stored persona has no
+# nested ``fingerprint`` sub-dict — code reading
+# ``persona["fingerprint"]["proxy"]`` or ``persona.get("fingerprint")``
+# silently sees nothing. The accessors below are the ONE place that knows
+# the real shape; the copy / import / proxy-delete paths use them.
+
+#: Persona keys backed by dedicated DB columns (see manager._row_to_persona).
+#: ``ProfileManager.update()`` would bury them in ``fingerprint_json``,
+#: where the column value wins on the next read — so they are written via
+#: direct column updates (the convention the PUT profile handler uses).
+_PERSONA_COLUMN_KEYS = ("platform_acct", "remark", "startup_urls",
+                       "group_name", "cookie_json")
+
+#: Keys never carried over by copy/import field cloning: identity and
+#: ``ProfileManager.create()`` parameters (passed explicitly by the
+#: caller), the proxy (attached separately), column-backed keys (applied
+#: separately via :func:`_apply_persona_columns`), trash state, the
+#: legacy nested-``fingerprint`` artefact, and stored secrets/sessions
+#: (see :data:`_PERSONA_SECRET_KEYS`).
+_PERSONA_CLONE_SKIP = frozenset({
+    "name", "os", "proxy", "client_tag", "template", "engine",
+    "generator", "deleted_at", "fingerprint",
+    *_PERSONA_COLUMN_KEYS, *_PERSONA_SECRET_KEYS,
+})
+
+
+def _persona_proxy(persona):
+    """Return the persona's proxy dict, or None.
+
+    The proxy lives at the persona TOP level. A legacy nested
+    ``fingerprint.proxy`` (never written by this app's own personas or
+    exports, but present in some foreign files) is honoured as a
+    fallback so old imports still resolve.
+    """
+    if not isinstance(persona, dict):
+        return None
+    proxy = persona.get("proxy")
+    if isinstance(proxy, dict) and proxy:
+        return proxy
+    fp = persona.get("fingerprint")
+    if isinstance(fp, dict):
+        nested = fp.get("proxy")
+        if isinstance(nested, dict) and nested:
+            return nested
+    return None
+
+
+def _persona_proxy_name(persona):
+    """Name of the proxy a persona uses (None when direct/unnamed)."""
+    proxy = _persona_proxy(persona)
+    return proxy.get("name") if proxy else None
+
+
+def _persona_flat_fields(persona):
+    """The clonable flat fingerprint/settings fields of a persona:
+    every top-level key except identity/create() params, the proxy,
+    column-backed keys and secrets (see :data:`_PERSONA_CLONE_SKIP`).
+    Used as ``**overrides`` for ``ProfileManager.create`` by the copy
+    and import paths."""
+    if not isinstance(persona, dict):
+        return {}
+    return {k: v for k, v in persona.items()
+            if k not in _PERSONA_CLONE_SKIP}
+
+
+def _apply_persona_columns(name, source, include_cookies=False):
+    """Copy column-backed keys from ``source`` onto profile ``name``.
+
+    Mirrors the PUT handler's direct column updates. ``cookie_json``
+    (the stored session) is only copied when ``include_cookies`` —
+    profile COPY passes False (a clone must not inherit the source's
+    logged-in session); backup IMPORT passes True.
+    """
+    import json as _json
+    cols = {}
+    for key in ("platform_acct", "remark", "group_name"):
+        if source.get(key) is not None:
+            cols[key] = source[key]
+    if source.get("startup_urls"):
+        cols["startup_urls"] = _json.dumps(list(source["startup_urls"]))
+    if include_cookies and source.get("cookie_json"):
+        cols["cookie_json"] = source["cookie_json"]
+    if not cols:
+        return
+    with _profile_manager._connect() as conn:
+        for key, value in cols.items():
+            conn.execute(
+                "UPDATE profiles SET %s = ? WHERE name = ?" % key,
+                (value, name))
+
+
+def _resolve_import_proxy(item, profile_name):
+    """Rebuild the proxy for an imported profile dict.
+
+    Reads the TOP-LEVEL ``proxy`` of the export shape (with the legacy
+    nested fallback). A usable proxy (host + valid port) is registered
+    in the proxy manager — under its exported name when it has one,
+    else ``import-<profile>`` (the AdsPower import pattern) — and the
+    stored dict is returned for ``ProfileManager.create``. Passwords
+    are absent from current exports by design, so a re-registered
+    proxy has none until the user re-enters it; when the named proxy
+    already exists locally, the stored definition (with any saved
+    password) wins. Returns None for a direct profile.
+    """
+    proxy = _persona_proxy(item)
+    if not proxy:
+        return None
+    host = (proxy.get("host") or "").strip()
+    try:
+        port = int(proxy.get("port") or 0)
+    except (TypeError, ValueError):
+        port = 0
+    if not host or not (1 <= port <= 65535):
+        return None
+    ptype = (proxy.get("type") or "http").strip().lower()
+    if ptype not in ("http", "https", "socks5", "socks4"):
+        ptype = "http"
+    pname = (proxy.get("name") or "").strip() or ("import-%s" % profile_name)
+    try:
+        return _proxy_manager.get(pname)
+    except KeyError:
+        pass
+    try:
+        _proxy_manager.add(pname, host, port,
+                           username=proxy.get("username") or None,
+                           password=proxy.get("password") or None,
+                           ptype=ptype)
+    except ValueError:
+        pass  # name taken in a race — fall through to the stored dict
+    try:
+        return _proxy_manager.get(pname)
+    except KeyError:
+        return {"name": pname, "type": ptype, "host": host, "port": port,
+                "username": proxy.get("username") or None,
+                "password": proxy.get("password") or None}
+
+
+def _request_role(request):
+    """Role string for a request (``""`` when unknown), following the
+    pattern used by the other role checks in this module."""
+    user = getattr(getattr(request, "state", None), "user", None)
+    if isinstance(user, dict):
+        return user.get("role") or ""
+    return getattr(user, "role", "") or ""
 
 
 def _engine_for(persona):
@@ -333,69 +565,127 @@ def _launch_worker(name, persona):
         except Exception:
             pass
         return
-    # Watch for the user closing the browser window directly: nothing
-    # else observes the browser after this worker exits, so without a
-    # watcher the dashboard would show "running" forever and force a
-    # manual Stop for a browser that is already gone.
-    threading.Thread(target=_watch_browser_exit, args=(name, entry, launched),
-                     daemon=True).start()
+    # This worker thread OWNS the Playwright session: it must stay
+    # alive as the session owner (the src/drive.py pattern). The old
+    # design spawned a watcher thread and exited — the watcher's probes
+    # read locally cached values that only refresh when the OWNER
+    # thread pumps the driver, so a real X-close was never seen, and
+    # active probes from the watcher thread died on a greenlet
+    # thread-affinity error that was silently classified transient.
+    _session_owner_loop(name, entry, launched)
 
 
-def _watch_browser_exit(name, entry, launched):
-    """Flip a "running" profile to "stopped" when its browser dies.
+def _session_owner_loop(name, entry, launched):
+    """Session-owner loop: run ON the launch worker thread until the
+    browser dies, a stop command arrives, or the entry is detached.
 
-    Polls the launched browser from a daemon thread. A real browser
-    that the user closed does NOT raise on ``context.pages`` — it
-    returns an empty list (verified live against a real Camoufox
-    launch), so the exit signals are: the launch page reports
-    ``is_closed()``, the context's page list stays empty for two
-    consecutive polls, or a probe raises a "...closed..."/target
-    error. Anything else is treated as a transient driver hiccup.
-    Exits silently when the entry was stopped manually, superseded by
-    a newer launch, or removed — the watcher only ever touches the
-    entry it was started for, and only while it still says "running".
+    Each poll first waits on ``entry["cmds"]`` (a manual Stop enqueues
+    "stop"; the stop endpoint already did the registry bookkeeping, so
+    this loop only closes the browser — on THIS thread — and returns).
+    On timeout it runs an ACTIVE probe on this owner thread:
+    ``launched.browser.cookies()`` is a real driver round-trip that
+    pumps the event loop so cached values (``browser.pages``) refresh.
+
+    Window-closed signal = context/process gone: cookies() raising on
+    two consecutive probes, or ``browser.pages`` empty for two
+    consecutive probes. It NEVER keys on the launch page alone
+    (Patchright always has 2 pages; closing only the launch page must
+    not flip the status), and ``page.is_closed()`` is not used at all.
+
+    Probe errors are logged (first error of the session, and the first
+    occurrence of each distinct message) — no silent swallowing.
     """
+    cmds = entry.get("cmds")
     empty_polls = 0
+    seen_errors = set()
+
+    def _log_probe_error(exc):
+        message = "%s: %s" % (type(exc).__name__, exc)
+        if message not in seen_errors:
+            seen_errors.add(message)
+            print("[WATCH] profile '%s': probe error: %s"
+                  % (name, message), flush=True)
+
+    def _close_on_owner_thread():
+        try:
+            launched.close()
+        except Exception:
+            pass
+
     while True:
-        time.sleep(2.0)
+        # --- wait for a command, or time out into a probe -----------
+        if cmds is not None:
+            try:
+                cmd = cmds.get(timeout=WATCH_POLL_TIMEOUT_S)
+            except queue.Empty:
+                cmd = None
+            if cmd == "stop":
+                # Manual stop: bookkeeping already done by the stop
+                # endpoint. Just close on this (owner) thread.
+                _close_on_owner_thread()
+                return
+        else:
+            time.sleep(WATCH_POLL_TIMEOUT_S)
+        # --- detached / superseded / stopped without a command? ----
+        with _running_lock:
+            if _running.get(name) is not entry \
+                    or entry.get("status") != "running":
+                detached = True
+            else:
+                detached = False
+        if detached:
+            _close_on_owner_thread()
+            return
+        # --- active probe on the owner thread -----------------------
+        gone = False
+        try:
+            launched.browser.cookies()
+        except Exception as exc:
+            _log_probe_error(exc)
+            # One immediate re-probe: a single transient failure must
+            # not flip the status; a persistent one means the
+            # context/process is gone.
+            time.sleep(WATCH_REPROBE_DELAY_S)
+            try:
+                launched.browser.cookies()
+            except Exception as exc2:
+                _log_probe_error(exc2)
+                gone = True
+        if not gone:
+            try:
+                pages = launched.browser.pages
+            except Exception as exc:
+                _log_probe_error(exc)
+                pages = None
+            if pages:
+                empty_polls = 0
+            elif pages is not None:
+                empty_polls += 1
+                if empty_polls >= 2:
+                    gone = True
+        if not gone:
+            continue
+        # --- window-closed path -------------------------------------
         with _running_lock:
             if _running.get(name) is not entry \
                     or entry.get("status") != "running":
                 return
+            entry["status"] = "stopped"
+            entry["launched"] = None
+            entry["last_launch_at"] = 0  # Allow immediate relaunch.
+        print("[WATCH] profile '%s': browser window closed; "
+              "marking stopped" % name, flush=True)
         try:
-            if launched.page.is_closed():
-                break
-            if launched.browser.pages:
-                empty_polls = 0
-            else:
-                empty_polls += 1
-                if empty_polls >= 2:
-                    break
-        except Exception as exc:
-            message = str(exc).lower()
-            if "closed" in message or "target" in message:
-                break
-            # Transient driver hiccup: keep watching.
-    with _running_lock:
-        if _running.get(name) is not entry \
-                or entry.get("status") != "running":
-            return
-        entry["status"] = "stopped"
-        entry["launched"] = None
-        entry["last_launch_at"] = 0  # Allow immediate relaunch.
-    try:
-        launched.close()
-    except Exception:
-        pass
-    try:
-        _activity_log.record("system", "profile.window_closed", name)
-    except Exception:
-        pass
-    try:
-        from src.api import on_profile_stopped
-        on_profile_stopped(name)
-    except Exception:
-        pass
+            _activity_log.record("system", "profile.window_closed", name)
+        except Exception:
+            pass
+        try:
+            from src.api import on_profile_stopped
+            on_profile_stopped(name)
+        except Exception:
+            pass
+        _close_on_owner_thread()
+        return
 
 
 def _close_all_running():
@@ -405,14 +695,36 @@ def _close_all_running():
         _running.clear()
     for entry in entries:
         launched = entry.get("launched") if entry else None
-        if launched is not None:
-            try:
-                launched.close()
-            except Exception:
-                pass
         if entry is not None:
             entry["status"] = "stopped"
             entry["launched"] = None
+        cmds = entry.get("cmds") if entry else None
+        if cmds is not None:
+            # The session-owner loop closes the browser on its own
+            # thread; a cross-thread close() is the broken pattern.
+            try:
+                cmds.put("stop")
+            except Exception:
+                pass
+        else:
+            if launched is not None:
+                try:
+                    launched.close()
+                except Exception:
+                    pass
+    # Drive sessions own their browsers on their own threads too;
+    # close them so no browser/relay is orphaned on shutdown
+    # (audit bug #10).
+    try:
+        from src.api.v1 import get_drive_registry
+        registry = get_drive_registry()
+        for drive_name in list(registry.names()):
+            try:
+                registry.close(drive_name)
+            except Exception:
+                pass
+    except Exception:
+        pass
     # Sync sessions own their browsers on their own threads; stop them too.
     try:
         for session in _sync_manager.status().get("sessions", []):
@@ -645,9 +957,16 @@ def create_app() -> FastAPI:
 
     @app.get("/api/me")
     def me(request: Request):
-        """Current session's user (used by the dashboard boot check)."""
+        """Current session's user (used by the dashboard boot check).
+
+        Also carries the running build commit so the sidebar footer can
+        show which code this process is actually serving — the check
+        that kills the "update hua lekin purana code chal raha hai"
+        confusion after an update/restart mix-up.
+        """
         user = request.state.user
-        return {"username": user["username"], "role": user["role"]}
+        return {"username": user["username"], "role": user["role"],
+                "build": get_build_commit()}
 
     # -- user management (admin only; enforced by the auth middleware) ----
     @app.get("/api/users")
@@ -807,50 +1126,57 @@ def create_app() -> FastAPI:
             engine = normalize_engine_name(body.engine or "camoufox")
         except ValueError as exc:
             raise HTTPException(400, str(exc))
-        # Copy mode: clone fingerprint/settings from source profile.
-        copy_fp = None
-        copy_data = {}
+        # Copy mode: clone the source profile's FLAT persona faithfully
+        # (Phase 4, audit §C item 5). Personas carry no nested
+        # "fingerprint"/"platform"/"tags"/"group" keys — the fingerprint
+        # fields and the proxy live at the top level, the group is the
+        # ``group_name`` column and the platform account is
+        # ``platform_acct``. The old code read the nested shape, silently
+        # cloned nothing, and passed a dict positionally into
+        # ``update(name, **fields)`` -> TypeError -> 500 AFTER creation
+        # whenever the source had a remark.
+        src_prof = None
         if body.copy_from:
             try:
                 src_prof = _profile_manager.get(body.copy_from)
-                # Full clone: fingerprint, proxy, platform, tags, etc.
-                # Use safe conversion — source fields may not be dicts.
-                def _as_dict(v):
-                    return dict(v) if isinstance(v, dict) else {}
-                def _as_list(v):
-                    return list(v) if isinstance(v, (list, tuple)) else []
-                copy_data = {
-                    "fingerprint": _as_dict(src_prof.get("fingerprint")),
-                    "proxy": src_prof.get("proxy"),
-                    "platform": _as_dict(src_prof.get("platform")),
-                    "tags": _as_list(src_prof.get("tags")),
-                    "remark": src_prof.get("remark") or "",
-                    "group": src_prof.get("group") or "",
-                }
             except KeyError:
                 raise HTTPException(404, "source profile '%s' not found" % body.copy_from)
         try:
-            # Use source proxy if not explicitly provided.
-            if not proxy and copy_data.get("proxy"):
-                proxy = copy_data["proxy"]
-            persona = _profile_manager.create(
-                name, os=body.os, proxy=proxy,
-                client_tag=body.client_tag, engine=engine)
-            if copy_data:
-                updates = {}
-                if copy_data.get("fingerprint"):
-                    updates["fingerprint"] = copy_data["fingerprint"]
-                if copy_data.get("platform"):
-                    updates["platform"] = copy_data["platform"]
-                if copy_data.get("tags"):
-                    updates["tags"] = copy_data["tags"]
-                if copy_data.get("remark"):
-                    updates["remark"] = copy_data["remark"]
-                if copy_data.get("group"):
-                    updates["group"] = copy_data["group"]
-                if updates:
-                    _profile_manager.update(name, updates)
-                    persona = _profile_manager.get(name)
+            if src_prof is not None:
+                # A clone takes the source's os/engine/client_tag/
+                # template and proxy unless the request explicitly
+                # overrides them (proxy_name above wins over the
+                # source's proxy; engine/os fall back to the source).
+                if not proxy:
+                    proxy = _persona_proxy(src_prof)
+                persona = _profile_manager.create(
+                    name,
+                    os=src_prof.get("os") or body.os,
+                    proxy=proxy,
+                    client_tag=(body.client_tag
+                                if body.client_tag is not None
+                                else src_prof.get("client_tag")),
+                    template=src_prof.get("template"),
+                    engine=(engine if body.engine is not None
+                            else (src_prof.get("engine") or engine)),
+                    **_persona_flat_fields(src_prof))
+                try:
+                    # Column-backed keys (platform_acct, remark,
+                    # startup_urls, group_name). cookie_json is NOT
+                    # copied: a clone must not inherit the source's
+                    # stored logged-in session.
+                    _apply_persona_columns(name, src_prof)
+                except Exception as exc:
+                    # Atomic-ish: never leave a half-created copy.
+                    _profile_manager.delete(name, permanent=True)
+                    raise HTTPException(
+                        500, "copy from '%s' failed: %s"
+                        % (body.copy_from, exc))
+                persona = _profile_manager.get(name)
+            else:
+                persona = _profile_manager.create(
+                    name, os=body.os, proxy=proxy,
+                    client_tag=body.client_tag, engine=engine)
         except ValueError as exc:
             # Race-safe: re-check existence to distinguish a duplicate
             # (409) from a bad argument (400).
@@ -863,8 +1189,16 @@ def create_app() -> FastAPI:
         return {"profile": _profile_view(persona)}
 
     @app.get("/api/profiles/{name}")
-    def get_profile(name: str):
-        """Return the full persona for one profile (edit dialog)."""
+    def get_profile(name: str, request: Request = None):
+        """Return one profile's detail (edit dialog).
+
+        Roles that can edit (admin/member) get the FULL detail — the
+        Edit dialog legitimately pre-fills the current proxy, password
+        included. The read-only ``viewer`` role gets the shaped view:
+        the proxy is whitelist-shaped (no password) and ``cookie_json``
+        is omitted entirely (Phase 3 credential-leak fix).
+        """
+        viewer = _request_role(request) == "viewer"
         try:
             persona = _profile_manager.get(name)
         except KeyError:
@@ -921,7 +1255,14 @@ def create_app() -> FastAPI:
         view["platform_acct"] = persona.get("platform_acct")
         view["startup_urls"] = persona.get("startup_urls", [])
         view["remark"] = persona.get("remark")
-        view["cookie_json"] = persona.get("cookie_json")
+        if viewer:
+            # Shaped view for the read-only role: no proxy password
+            # anywhere (the fingerprint's proxy is whitelist-shaped)
+            # and no stored-cookie payload at all.
+            view["fingerprint"]["proxy"] = _sanitize_proxy(
+                persona.get("proxy"))
+        else:
+            view["cookie_json"] = persona.get("cookie_json")
         return {"profile": view}
 
     @app.put("/api/profiles/{name}")
@@ -1215,6 +1556,7 @@ def create_app() -> FastAPI:
                               "last_launch_at": time.time(),
                               "cancel": threading.Event(),
                               "done": threading.Event(),
+                              "cmds": queue.Queue(),
                               "starting_since": None}
         threading.Thread(target=_launch_worker, args=(name, persona),
                          daemon=True).start()
@@ -1240,11 +1582,21 @@ def create_app() -> FastAPI:
             cancel = entry.get("cancel")
             if cancel is not None:
                 cancel.set()
+            was_running = entry["status"] == "running"
+            cmds = entry.get("cmds")
             launched = entry.get("launched")
             entry["status"] = "stopped"
             entry["launched"] = None
             entry["last_launch_at"] = 0  # Allow immediate relaunch after stop.
-        if launched is not None:
+        if was_running and cmds is not None:
+            # The session-owner loop owns the browser: tell it to close
+            # the browser on ITS thread. Closing from this HTTP thread
+            # is the broken foreign-thread pattern.
+            try:
+                cmds.put("stop")
+            except Exception:
+                pass
+        elif launched is not None:
             try:
                 launched.close()
             except Exception:
@@ -1654,11 +2006,11 @@ def create_app() -> FastAPI:
     @app.delete("/api/proxies/{name}")
     def delete_proxy(name: str):
         """Delete a proxy definition."""
-        # Refuse if any profile currently uses this proxy.
+        # Refuse if any profile currently uses this proxy. The proxy
+        # lives at the persona TOP level (Phase 4, audit §C item 9) —
+        # the old nested fingerprint.proxy check never fired.
         for persona in _profile_manager.list():
-            fp = persona.get("fingerprint") or {}
-            px = fp.get("proxy") or {}
-            if px.get("name") == name:
+            if _persona_proxy_name(persona) == name:
                 raise HTTPException(
                     409, "proxy '%s' is in use by profile '%s'"
                     % (name, persona["name"]))
@@ -1676,10 +2028,9 @@ def create_app() -> FastAPI:
         deleted, skipped = [], []
         in_use = {}
         for persona in _profile_manager.list():
-            fp = persona.get("fingerprint") or {}
-            px = fp.get("proxy") or {}
-            if px.get("name"):
-                in_use[px["name"]] = persona["name"]
+            pname = _persona_proxy_name(persona)
+            if pname:
+                in_use[pname] = persona["name"]
         for name in names:
             name = str(name)
             if name in in_use:
@@ -2119,10 +2470,19 @@ def create_app() -> FastAPI:
                     profiles.append(_profile_manager.get(n))
                 except KeyError:
                     pass
-        # Strip sensitive fields.
+        # Strip sensitive fields. The proxy lives at the persona TOP
+        # level (the old code stripped only fingerprint.proxy, which is
+        # never populated — a no-op that leaked the password into the
+        # exported file). Strip BOTH locations so either shape is safe;
+        # everything else (host/port/type/username included) is kept
+        # for re-import.
         clean = []
         for p in profiles:
             pc = dict(p)
+            top_px = pc.get("proxy")
+            if isinstance(top_px, dict):
+                pc["proxy"] = {k: v for k, v in top_px.items()
+                                if k != "password"}
             fp = dict(pc.get("fingerprint") or {})
             px = fp.get("proxy")
             if isinstance(px, dict):
@@ -2157,19 +2517,40 @@ def create_app() -> FastAPI:
                 continue
             except KeyError:
                 pass
+            made = False
             try:
-                fp = item.get("fingerprint") or {}
-                proxy = fp.get("proxy")
-                proxy_name = proxy.get("name") if isinstance(proxy, dict) else None
+                # Phase 4 (audit §C item 8): the proxy lives at the
+                # export's TOP level, and create() expects a proxy DICT
+                # — the old code read fingerprint.proxy (never
+                # populated) and passed a name string, so imported
+                # profiles silently lost their proxy. The flat
+                # fingerprint fields are carried over as overrides too,
+                # so an export -> import round trip is faithful.
+                proxy = _resolve_import_proxy(item, name)
+                if item.get("group_name"):
+                    try:
+                        _profile_manager.create_group(item["group_name"])
+                    except ValueError:
+                        pass  # group already exists
                 _profile_manager.create(
                     name,
                     os=item.get("os", "windows"),
-                    proxy=proxy_name,
+                    proxy=proxy,
                     client_tag=item.get("client_tag"),
+                    template=item.get("template"),
                     engine=item.get("engine", "camoufox"),
+                    **_persona_flat_fields(item),
                 )
+                made = True
+                # Column-backed keys (platform_acct, remark,
+                # startup_urls, group_name) + the stored session: this
+                # is a backup restore, so cookie_json comes back too.
+                _apply_persona_columns(name, item, include_cookies=True)
                 created.append(name)
-            except (ValueError, KeyError):
+            except (ValueError, KeyError, TypeError):
+                if made:
+                    # Don't leave a half-imported profile behind.
+                    _profile_manager.delete(name, permanent=True)
                 skipped.append(name)
         _activity_log.record(_actor(request), "profile.import",
                              detail="%d created" % len(created))
@@ -2678,20 +3059,31 @@ def create_app() -> FastAPI:
             raise ValueError(exc.detail)
 
     def _v1_profile_view(name_or_persona):
-        """Adapter for v1's ``profile_view`` hook.
+        """Adapter for v1's ``profile_view`` hook: the shaped PUBLIC view.
 
         v1 calls the hook with the persona dict (see ``src/api/v1._view``),
-        not with a name — the old implementation treated the argument as
-        a name and looked it up, which always failed on a dict and made
-        every v1 GET /profiles/{name} fall back to the minimal view
-        without the proxy. Accept both shapes.
+        not with a name — the old adapter treated the argument as a name
+        and looked it up, which always failed on a dict and made every
+        v1 GET /profiles/{name} fall back to the minimal view without
+        the proxy. Accept both shapes (a name is resolved through the
+        profile manager first).
+
+        The result is ALWAYS :func:`_public_profile_view` — never the
+        raw persona: v1 list/get (and therefore the hosted MCP tools,
+        which delegate to the v1 handlers) must not receive the proxy
+        password or ``cookie_json`` on a mere ``profiles:read`` key
+        (Phase 3 credential-leak fix). Internal flows that need the
+        real persona (launch, drive open, PATCH handling) fetch it
+        from the profile manager, never from this view.
         """
         if isinstance(name_or_persona, dict):
-            return name_or_persona
-        try:
-            return _profile_manager.get(name_or_persona)
-        except KeyError:
-            return None
+            persona = name_or_persona
+        else:
+            try:
+                persona = _profile_manager.get(name_or_persona)
+            except KeyError:
+                return None
+        return _public_profile_view(persona)
 
     def _v1_browser_launcher(persona):
         """Launch a browser for an agent drive session (src/drive.py).

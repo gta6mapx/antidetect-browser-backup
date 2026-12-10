@@ -8,6 +8,31 @@ REM ============================================================
 setlocal
 cd /d "%~dp0\.."
 
+REM --- Dashboard chal raha ho to pehle LOUD chetaavni ---
+REM Update ke baad bhi purana process port 8765 par baitha
+REM PURANA code hi serve karta rahega, jab tak dashboard band
+REM karke dobara start na ho. Yahi "fix nahi howa" ki jad hai.
+netstat -ano | findstr /C:":8765" | findstr /C:"LISTENING" >nul 2>&1
+if errorlevel 1 goto DASHBOARD_NOT_RUNNING
+echo.
+echo  ============================================================
+echo   WARNING: Dashboard ABHI CHAL RAHA HAI - port 8765 busy
+echo  ============================================================
+echo.
+echo  Update download ho jayega, lekin jo dashboard pehle se
+echo  khula hai woh PURANA code hi dikhata rahega.
+echo.
+echo  Behtar tareeqa: pehle dashboard band karo - us window
+echo  mein Ctrl+C dabao - phir update chalao.
+echo.
+echo  Agar phir bhi aage barhna hai to koi key dabao;
+echo  update ke BAAD dashboard lazmi band karke pc\run.bat
+echo  se dobara start karna, warna naya fix nazar NAHI aayega.
+echo.
+pause
+
+:DASHBOARD_NOT_RUNNING
+
 where git >nul 2>&1
 if %ERRORLEVEL%==0 goto GIT_OK
 goto GIT_MISSING

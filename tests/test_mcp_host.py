@@ -191,6 +191,38 @@ def test_mcp_tools_and_profile_flow(dashboard):
     _run_client(dashboard, key, flow)
 
 
+def test_mcp_list_profiles_leaks_no_secrets(dashboard):
+    """Phase 3: the hosted MCP list_profiles tool delegates to the v1
+    handlers, so it must return the same shaped public view — proxy
+    host/port present, proxy password and cookie_json nowhere in the
+    returned text, even for a read-only key."""
+    import src.gui.server as srv
+    srv._profile_manager.create(
+        "mcp-secret", os="windows",
+        proxy={"type": "socks5", "host": "203.0.113.30", "port": 1082,
+               "username": "mcpuser", "password": "mcp-pw-secret"})
+    with srv._profile_manager._connect() as conn:
+        conn.execute(
+            "UPDATE profiles SET cookie_json = ? WHERE name = ?",
+            ('[{"name": "s", "value": "mcp-cookie-secret"}]', "mcp-secret"))
+    key = _issue_key("mcp-ro-secrets", ["profiles:read"])
+
+    async def flow(session):
+        res = await session.call_tool("list_profiles", {})
+        assert not res.isError
+        text = _text(res)
+        assert "mcp-pw-secret" not in text
+        assert "mcp-cookie-secret" not in text
+        assert "cookie_json" not in text
+        assert "password" not in text
+        profiles = json.loads(text)["profiles"]
+        by_name = {p["name"]: p for p in profiles}
+        assert by_name["mcp-secret"]["proxy"]["host"] == "203.0.113.30"
+        assert by_name["mcp-secret"]["proxy"]["port"] == 1082
+
+    _run_client(dashboard, key, flow)
+
+
 def test_mcp_readonly_key_cannot_write(dashboard):
     key = _issue_key("mcp-ro", ["profiles:read"])
 

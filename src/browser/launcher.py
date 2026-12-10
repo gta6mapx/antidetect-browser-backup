@@ -494,6 +494,14 @@ class LaunchedProfile:
         if self._closed:
             return
         self._closed = True
+        # Persist open tabs (tabs.json) BEFORE tearing anything down,
+        # so the next launch can restore them. Best-effort: the helper
+        # swallows all failures, close() must never break.
+        try:
+            from src.browser.tabs import snapshot_tabs
+            snapshot_tabs(self._browser, self._user_data_dir)
+        except Exception:
+            pass
         try:
             self._page.close()
         except Exception:
@@ -783,6 +791,19 @@ def launch_profile(persona: dict, headless: bool = False) -> LaunchedProfile:
     lp = LaunchedProfile(camoufox, browser, page)
     lp._relay = relay
     lp._user_data_dir = kwargs["user_data_dir"]
+    # Open the profile's startup URLs, then restore the tabs saved by
+    # the previous session's close() (tabs.json). The helper swallows
+    # per-URL navigation errors — a dead URL never fails the launch —
+    # and with nothing to open it makes no navigation calls at all.
+    try:
+        from src.browser.tabs import open_startup_and_saved_tabs
+        first_page = open_startup_and_saved_tabs(
+            browser, page, persona.get("startup_urls"),
+            user_data_dir=kwargs["user_data_dir"])
+        if first_page is not None:
+            lp._page = first_page
+    except Exception as exc:
+        print("[LAUNCH] startup tabs failed: %s" % exc)
     return lp
 
 

@@ -397,19 +397,23 @@ class LaunchedPatchrightProfile:
     ``BrowserContext``; ``close()`` also stops the patchright session.
     """
 
-    def __init__(self, playwright, context, page):
+    def __init__(self, playwright, context, page, user_data_dir=None):
         """Wrap an already-started patchright session and context.
 
         Args:
             playwright: The ``sync_playwright().start()`` instance.
             context: The persistent ``BrowserContext``.
             page: A fresh ``Page`` from that context.
+            user_data_dir: The profile's user-data dir (used to persist
+                open tabs to ``tabs.json`` on close). Optional for
+                backwards compatibility with existing constructions.
         """
         self._playwright = playwright
         self._context = context
         self._page = page
         self._closed = False
         self._relay = None  # LocalProxyRelay, set by PatchrightEngine
+        self._user_data_dir = user_data_dir
 
     @property
     def page(self):
@@ -429,6 +433,14 @@ class LaunchedPatchrightProfile:
         if self._closed:
             return
         self._closed = True
+        # Persist open tabs (tabs.json) BEFORE tearing anything down,
+        # so the next launch can restore them. Best-effort: the helper
+        # swallows all failures, close() must never break.
+        try:
+            from src.browser.tabs import snapshot_tabs
+            snapshot_tabs(self._context, self._user_data_dir)
+        except Exception:
+            pass
         for fn in (self._page.close, self._context.close):
             try:
                 fn()
@@ -599,8 +611,24 @@ class PatchrightEngine(Engine):
             stealth_sync(page)
         except Exception:
             pass
-        launched = LaunchedPatchrightProfile(playwright, context, page)
+        launched = LaunchedPatchrightProfile(
+            playwright, context, page, user_data_dir=user_data_dir)
         launched._relay = relay
+        # Open the profile's startup URLs, then restore the tabs saved
+        # by the previous session's close() (tabs.json). The helper
+        # reuses existing blank pages first (this launch leaves an
+        # extra initial blank page in the context), swallows per-URL
+        # navigation errors — a dead URL never fails the launch — and
+        # with nothing to open it makes no navigation calls at all.
+        try:
+            from src.browser.tabs import open_startup_and_saved_tabs
+            first_page = open_startup_and_saved_tabs(
+                context, page, profile.get("startup_urls"),
+                user_data_dir=user_data_dir)
+            if first_page is not None:
+                launched._page = first_page
+        except Exception as exc:
+            print("[TABS] startup tabs failed: %s" % exc)
         return launched
 
     def installed_version(self):

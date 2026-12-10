@@ -207,10 +207,45 @@ class WebhookCreateBody(BaseModel):
 # Helpers
 # ---------------------------------------------------------------------------
 
+# Persona keys that carry stored secrets; a public v1 view must never
+# contain them at any depth (mirrors src/gui/server.py's shaping — the
+# server's ``profile_view`` hook already returns the shaped public
+# view, this is defence-in-depth so no hook can leak them either).
+_VIEW_SECRET_KEYS = frozenset({
+    "cookie_json", "cookies", "cookie", "storage_state",
+    "session_storage", "local_storage",
+})
+_PROXY_PUBLIC_KEYS = ("name", "type", "host", "port", "username")
+
+
+def _sanitize_view(value):
+    """Deep-copy ``value`` dropping secret-bearing keys at any depth:
+    ``password`` keys and stored-cookie payload fields; proxy dicts are
+    whitelist-shaped (name/type/host/port/username — never password)."""
+    if isinstance(value, dict):
+        out = {}
+        for key, val in value.items():
+            if key == "password" or key in _VIEW_SECRET_KEYS:
+                continue
+            if key == "proxy":
+                if isinstance(val, dict):
+                    clean = {k: val[k] for k in _PROXY_PUBLIC_KEYS
+                             if val.get(k) is not None}
+                    out[key] = clean or None
+                else:
+                    out[key] = None
+            else:
+                out[key] = _sanitize_view(val)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_view(v) for v in value]
+    return value
+
+
 def _view(persona: dict) -> dict:
     if _CTX.profile_view is not None:
         try:
-            return _CTX.profile_view(persona)
+            return _sanitize_view(_CTX.profile_view(persona))
         except Exception:
             pass
     return {
@@ -665,9 +700,10 @@ def v1_drive_status(name: str,
                     api_key=Depends(require_bearer(_keys.SCOPE_READ))):
     """Whether an agent drive session is active for this profile."""
     _drive_persona(name)
+    # Only THIS profile's own session info — the old response listed
+    # every active drive-session name to any read key (audit item 23).
     return {"profile": name,
-            "drive": "active" if drive_session_active(name) else "none",
-            "sessions": get_drive_registry().names()}
+            "drive": "active" if drive_session_active(name) else "none"}
 
 
 @router.post("/profiles/{name}/drive/close")
