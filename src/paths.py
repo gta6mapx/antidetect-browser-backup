@@ -19,6 +19,7 @@ rely on this; do NOT cache the result at module import time).
 """
 
 import os
+import re
 
 #: Name of the environment variable overriding the data home.
 ENV_VAR = "ANTIDETECT_HOME"
@@ -107,8 +108,69 @@ def profiles_dir(create: bool = False) -> str:
 
 
 def profile_dir(name: str) -> str:
-    """Session dir for one profile (does not create it; caller sanitizes)."""
+    """Session dir for one profile (does not create it).
+
+    Deliberately does NOT validate: pre-existing (grandfathered)
+    profiles with legacy names must stay reachable for launch/delete.
+    New names are gated by :func:`validate_profile_name` at every
+    creation/restore entry point (Phase 1 / C2).
+    """
     return os.path.join(profiles_dir(), name)
+
+
+#: Windows reserved device names (case-insensitive, with or without an
+#: extension: "CON", "con.txt" and "COM1" all alias a device on NTFS).
+_WINDOWS_DEVICE_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {"COM%d" % i for i in range(0, 10)}
+    | {"LPT%d" % i for i in range(0, 10)})
+
+#: Characters that can never appear in a profile name: path separators
+#: (traversal), the Windows-forbidden set, and control characters.
+_PROFILE_NAME_FORBIDDEN = re.compile(r'[/\\:*?"<>|\x00-\x1f\x7f]')
+
+#: UI maxlength for the name field; keep the server contract identical.
+PROFILE_NAME_MAX_LEN = 100
+
+
+def validate_profile_name(name) -> str:
+    """Validate a NEW profile name; return it unchanged or raise.
+
+    A profile name is a path component (``profiles/<name>/`` session
+    dir + extensions), so it must be safe on Windows/NTFS as well as
+    POSIX (Phase 1 / C2). Rejected: non-strings, empty/whitespace-only,
+    ``.``/``..``, path separators and ``..`` traversal, the Windows
+    forbidden set ``\\ / : * ? " < > |``, control characters, leading
+    or trailing spaces, trailing dots (NTFS strips them, aliasing
+    another dir), Windows device names (CON/PRN/AUX/NUL/COM0-9/LPT0-9,
+    with or without extension), and names over
+    :data:`PROFILE_NAME_MAX_LEN` characters. Internal spaces and
+    non-ASCII letters stay valid ("gta6 germany" is a real profile).
+    Case-variant collisions with existing profiles are checked by the
+    profile manager, which owns the existing-name set.
+    """
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("profile name must be a non-empty string")
+    if len(name) > PROFILE_NAME_MAX_LEN:
+        raise ValueError(
+            "profile name is too long (max %d characters)"
+            % PROFILE_NAME_MAX_LEN)
+    if name != name.strip():
+        raise ValueError(
+            "profile name must not start or end with a space")
+    if name.endswith("."):
+        raise ValueError("profile name must not end with a dot")
+    if name in (".", "..") or ".." in name.replace("\\", "/").split("/"):
+        raise ValueError("profile name must not contain '..'")
+    if _PROFILE_NAME_FORBIDDEN.search(name):
+        raise ValueError(
+            "profile name must not contain path separators or any of "
+            '\\ / : * ? " < > |')
+    stem = name.split(".", 1)[0].strip().upper()
+    if stem in _WINDOWS_DEVICE_NAMES:
+        raise ValueError(
+            "profile name %r is a reserved Windows device name" % name)
+    return name
 
 
 def backups_dir(create: bool = False) -> str:

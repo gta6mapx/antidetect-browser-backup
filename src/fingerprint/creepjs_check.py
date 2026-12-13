@@ -1,4 +1,6 @@
-"""CreepJS lie-detection check for anti-detect profiles.
+"""Standalone CLI diagnostic (not wired into the dashboard; kept for manual fingerprint checks, E18).
+
+CreepJS lie-detection check for anti-detect profiles.
 
 Upstream: https://github.com/abrahamjuliot/creepjs
 License: MIT License, Copyright (c) 2021 abrahamjuliot
@@ -49,7 +51,8 @@ CREEPJS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "creepjs"
 #: JS predicate: true once CreepJS has finished computing and exposed results.
 #: Note: the full lie data lives on ``window.Fingerprint`` (the fp object);
 #: ``window.Creep`` is a reduced visitor-matching subset without a lies section.
-_RESULTS_READY_JS = "() => !!window.Fingerprint"
+_RESULTS_READY_JS = ("() => !!window.Fingerprint && "
+                     "!!window.Fingerprint.lies")
 
 #: Extract only the lie-detection section (the full Creep/Fingerprint objects
 #: embed base64 canvas captures and are megabytes in size).
@@ -195,6 +198,13 @@ def _launch_chromium(
     Falls back to an explicitly resolved full-Chromium binary when the
     default headless-shell executable is missing. Returns (pw, browser, via).
     """
+    # Vendored patchright driver/node may be absent (M12 crash);
+    # fall back to system node like the engine does.
+    import shutil
+    if not os.environ.get("PLAYWRIGHT_NODEJS_PATH"):
+        node = shutil.which("node")
+        if node:
+            os.environ["PLAYWRIGHT_NODEJS_PATH"] = node
     try:
         pw = sync_playwright().start()
     except Exception as e:  # noqa: BLE001
@@ -231,7 +241,12 @@ def fetch_creepjs_results(
     navigation_timeout_ms: int = 30000,
     results_timeout_ms: int = 90000,
     user_agent: Optional[str] = None,
+    persona: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
+    """Load CreepJS; with ``persona`` the consolidated identity
+    injection is installed first (M12: the diagnostic used to
+    measure a vanilla browser, never the profile). Without a
+    persona the result is labelled scope='vanilla'."""
     """Load the CreepJS page at ``url`` in Chromium and return the raw
     lie-detection section (``totalLies``, ``liesData``, hashes).
 
@@ -251,10 +266,22 @@ def fetch_creepjs_results(
             pw, browser, via = _launch_chromium(
                 sync_playwright, driver_name, headless
             )
-            context = browser.new_context(
-                **({"user_agent": user_agent} if user_agent else {})
-            )
+            ctx_kwargs: Dict[str, Any] = {}
+            if persona:
+                if persona.get("user_agent"):
+                    ctx_kwargs["user_agent"] = persona["user_agent"]
+                if persona.get("timezone"):
+                    ctx_kwargs["timezone_id"] = persona["timezone"]
+                if persona.get("viewport"):
+                    ctx_kwargs["viewport"] = persona["viewport"]
+            elif user_agent:
+                ctx_kwargs["user_agent"] = user_agent
+            context = browser.new_context(**ctx_kwargs)
             page = context.new_page()
+            if persona:
+                from src.fingerprint.injection import (
+                    install_consolidated_injection)
+                install_consolidated_injection(context, persona)
             try:
                 page.goto(
                     url,
@@ -279,6 +306,7 @@ def fetch_creepjs_results(
                 )
             data["driver"] = via
             data["url"] = url
+            data["scope"] = "persona" if persona else "vanilla"
             return data
         except CreepJSCheckError as e:
             errors.append(str(e))
@@ -325,6 +353,7 @@ def parse_creepjs_results(data: Dict[str, Any]) -> Dict[str, Any]:
         "has_fingerprint": bool(data.get("hasFingerprint")),
         "driver": data.get("driver"),
         "url": data.get("url"),
+        "scope": data.get("scope", "vanilla"),
     }
 
 
@@ -334,6 +363,7 @@ def check_creepjs(
     results_timeout_ms: int = 90000,
     user_agent: Optional[str] = None,
     port: int = 0,
+    persona: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Serve the vendored CreepJS build locally, run Chromium at it, and
     return the lie-score summary dict (see :func:`parse_creepjs_results`).
@@ -346,6 +376,7 @@ def check_creepjs(
             navigation_timeout_ms=navigation_timeout_ms,
             results_timeout_ms=results_timeout_ms,
             user_agent=user_agent,
+            persona=persona,
         )
     result = parse_creepjs_results(raw)
     result["elapsed_ms"] = int((time.monotonic() - started) * 1000)

@@ -34,7 +34,12 @@ def test_edit_form_fills_custom_proxy_fields():
     for field in ("type", "host", "port", "user", "pass", "name"):
         needle = '$("edit-px-%s").value = curPx.' % field
         assert needle in js, "edit form never fills %s from the proxy" % field
-    assert "curPx.username" in js and "curPx.password" in js
+    assert "curPx.username" in js
+    # SECURITY.md role model: only admin receives the stored proxy
+    # password; member/viewer get pw_set instead. The fill must
+    # therefore tolerate a missing password (empty field), never
+    # assume the secret is present for every role.
+    assert 'curPx.password || ""' in js
 
 
 def test_edit_form_shows_saved_tab_for_named_proxy():
@@ -48,6 +53,15 @@ def test_edit_form_shows_saved_tab_for_named_proxy():
 def test_server_sends_proxy_to_edit_dialog():
     srv = _read("src/gui/server.py")
     assert '"proxy": persona.get("proxy")' in srv
+
+
+def test_member_secret_model_matches_security_md():
+    # The shaped view (member/viewer) carries pw_set, not the secret;
+    # pinning curPx.password as always-present would lock in the
+    # SECURITY.md-violating behaviour. Behavioural proof lives in
+    # test_credential_leaks.py::test_gui_detail_admin_full_member_shaped.
+    security = _read("SECURITY.md")
+    assert "cannot read stored secrets" in security
 
 
 def test_edit_proxy_fields_exist_in_html():

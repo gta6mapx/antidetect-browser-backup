@@ -100,3 +100,7 @@ Requires a ChatGPT plan with GPT creation.
   the lock. Prefer the named-tunnel + `/api/v1/`-only WAF setup for
   anything beyond a quick test, and stop the tunnel when no outside
   AI needs access.
+
+> **Security (deep10 F1):** never expose the AdsPower-compat facade
+> through Serve/tunnel — it now refuses forwarded requests outright
+> (direct 127.0.0.1 on the PC only). Use the Bearer API/MCP remotely.

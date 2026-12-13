@@ -1,0 +1,5 @@
+fpgen is the Python package of scrapfly/fingerprint-generator,
+licensed Apache-2.0 — see LICENSE in this directory (copied
+2026-12-13 from vendor/upstream/fingerprint-generator-main.tar.gz;
+it was missing from the vendored copy before, and vendor/README.md
+previously pointed at a METADATA file that does not exist here).

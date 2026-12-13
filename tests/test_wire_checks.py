@@ -402,8 +402,9 @@ def test_dns_spy_ignores_other_threads():
         pass
     ev_go.set()
     t.join(timeout=5)
-    assert seen_holder[0] == [] or "127.0.0.1" not in seen_holder[0]
-    assert socket.getaddrinfo is not None
+    # The worker thread's spy must record NOTHING for a lookup made
+    # on the main thread (thread isolation is the whole point).
+    assert seen_holder[0] == []
 
 
 # ---------------------------------------------------------------------------

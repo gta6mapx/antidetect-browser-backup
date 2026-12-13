@@ -19,16 +19,29 @@ in this repo — they shape the implementation below):
 
 * ``storage_state()`` through a CDP connection returns the persistent
   context's COOKIES correctly, but its ``origins`` (localStorage) list
-  comes back EMPTY. localStorage is therefore harvested by evaluating
-  ``Object.entries(localStorage)`` on each open page instead.
-  Consequence: localStorage is captured only for origins that have an
-  open tab at extraction time.
+  comes back EMPTY — and ``storage_state(indexed_db=True)`` over CDP
+  returns no origins either, so IndexedDB is NOT captured from a live
+  AdsPower profile (both verified experimentally on this VM,
+  2026-12-12, against the vendored Patchright + Chromium: direct
+  persistent context returns localStorage+IndexedDB and
+  ``set_storage_state`` restores them across a relaunch; the CDP
+  handle returns cookies only). localStorage is therefore harvested by
+  evaluating ``Object.entries(localStorage)`` on each open page
+  instead. Consequence: localStorage is captured only for origins
+  that have an open tab at extraction time, and IndexedDB-only auth
+  state does not survive a live import. The extractor still asks for
+  ``indexed_db=True`` and merges whatever origins come back, so if a
+  future driver returns them over CDP they are carried automatically
+  (package v2).
 * A NON-persistent context (``browser.new_context()``) reports no
   cookies at all through the CDP handle. Extraction therefore assumes
   the source is a persistent profile context — true for AdsPower,
   whose profiles are persistent Chromium user-data dirs.
 * Page order over CDP follows target-discovery order, not the visual
   tab order; the package's tab list is unordered.
+* ``sessionStorage`` is never captured (storage state has no
+  representation for it); sites keeping auth only there need a
+  fresh login after import.
 
 Cookie values are session secrets: nothing here logs or prints them.
 """
@@ -73,6 +86,16 @@ def _harvest_local_storage(pages):
             for origin, items in sorted(by_origin.items())]
 
 
+def _merge_origins(cdp_origins, harvested):
+    """Merge CDP-returned origins with page-harvested localStorage.
+
+    Harvested localStorage wins per key (it is read live from the
+    page); IndexedDB payloads from the CDP state are preserved.
+    """
+    from src.cookies.manager import normalize_origins
+    return normalize_origins(list(cdp_origins or []) + list(harvested or []))
+
+
 def extract_session(cdp_endpoint, source="adspower", profile_name=None,
                     profile_os="windows", proxy=None, playwright=None) -> dict:
     """Extract a session package from the Chromium at ``cdp_endpoint``.
@@ -97,7 +120,7 @@ def extract_session(cdp_endpoint, source="adspower", profile_name=None,
         playwright = sync_playwright().start()
     try:
         browser = playwright.chromium.connect_over_cdp(cdp_endpoint)
-        tabs, cookies, all_pages = [], [], []
+        tabs, cookies, all_pages, cdp_origins = [], [], [], []
         for context in browser.contexts:
             for page in context.pages:
                 url = page.url
@@ -110,16 +133,41 @@ def extract_session(cdp_endpoint, source="adspower", profile_name=None,
                     title = ""
                 tabs.append({"url": url, "title": title or ""})
                 all_pages.append(page)
-            try:
+            state = None
+            for kwargs in ({"indexed_db": True}, {}):
+                try:
+                    state = context.storage_state(**kwargs)
+                    break
+                except Exception:
+                    continue
+            if state:
                 # Cookies DO come through storage_state() over CDP (for
-                # persistent contexts); its origins do not — those are
-                # harvested from the pages below instead.
-                cookies.extend(
-                    context.storage_state().get("cookies") or [])
-            except Exception:
-                pass
+                # persistent contexts); its origins do not (verified,
+                # incl. indexed_db=True) — localStorage is harvested
+                # from the pages below instead. Any origins that ever
+                # do come back are merged in, IndexedDB included.
+                cookies.extend(state.get("cookies") or [])
+                cdp_origins.extend(state.get("origins") or [])
+        # Dedupe across contexts (L9): same tab/cookie in two
+        # contexts was duplicated. sessionStorage is NOT captured
+        # (no storage-state representation) — documented in the
+        # module docstring; import notes flag missing origins.
+        _seen_tabs, _tabs = set(), []
+        for _t in tabs:
+            if _t["url"] not in _seen_tabs:
+                _seen_tabs.add(_t["url"])
+                _tabs.append(_t)
+        tabs = _tabs
+        _by_cookie = {}
+        for _c in cookies:
+            if isinstance(_c, dict):
+                _by_cookie[(_c.get("name"), _c.get("domain")
+                            or _c.get("url"), _c.get("path"))] = _c
+        cookies = list(_by_cookie.values())
         storage_state = {"cookies": cookies,
-                         "origins": _harvest_local_storage(all_pages)}
+                         "origins": _merge_origins(
+                             cdp_origins,
+                             _harvest_local_storage(all_pages))}
     finally:
         if own_driver:
             try:

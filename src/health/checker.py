@@ -24,22 +24,68 @@ _DETECTION_SITES = (
 # verdict -> weight used in the detection part of the score.
 _VERDICT_WEIGHTS = {
     "clean": 1.0,
-    "unknown": 0.5,
+    "unknown": 0.0,  # M6: unknown detection earns nothing
     "suspicious": 0.25,
     "bot": 0.0,
 }
-# Neutral detection part when no site produced a parseable verdict.
-_DETECTION_NEUTRAL = 15.0
+# Phase 3 / B13: no detection verdict = 0 detection points and an
+# explicit "unknown" basis — the old neutral 15/30 let a fully
+# failed health check score meaningfully.
+_DETECTION_NEUTRAL = 0.0
 
-_SKIP_REASON = ("camoufox browser binary not installed; "
-                "run setup_browser.py first")
+def _engine_for(persona):
+    """The persona's OWN engine (improvement #25).
+
+    Health's live legs used to hard-wire the Camoufox launcher, so a
+    Patchright profile was health-checked in Firefox. Dispatch on
+    ``persona["engine"]`` like every other surface.
+    """
+    from src.engines import get_engine
+    engine_name = "camoufox"
+    if isinstance(persona, dict):
+        engine_name = persona.get("engine") or "camoufox"
+    return get_engine(engine_name)
+
+
+def _acquire_health_lock(persona):
+    """Per-profile lock for a health probe launch (Lane F).
+
+    Returns the lock, or None when the persona has no name. Raises
+    ProfileLockedError when another surface holds the profile — a
+    health probe must never open a second browser on a live dir.
+    Acquired inside the probe worker thread so a probe that outlives
+    its join budget keeps holding the lock until it really closes.
+    """
+    name = persona.get("name") if isinstance(persona, dict) else None
+    if not name:
+        return None
+    from src.profiles.locks import acquire_profile_lock
+    return acquire_profile_lock(
+        name, owner="health",
+        engine=(persona.get("engine") or "camoufox"))
+
+
+def _skip_reason(engine_name):
+    return ("%s browser binary not installed; run setup_browser.py first"
+            % engine_name)
 
 
 def _extract_ipv4(text):
-    """Return the first syntactically valid IPv4 address in text, else None."""
+    """Return the first public IPv4 address in text, else None.
+
+    Phase 3 / B13: private/loopback/reserved addresses are skipped
+    (page chrome/examples), so the exit-IP claim is a public IP.
+    """
     for match in _IPv4_RE.finditer(text or ""):
-        if all(0 <= int(octet) <= 255 for octet in match.group(1).split(".")):
-            return match.group(1)
+        octets = [int(o) for o in match.group(1).split(".")]
+        if not all(0 <= o <= 255 for o in octets):
+            continue
+        a, b = octets[0], octets[1]
+        if a in (0, 10, 127) or (a == 172 and 16 <= b <= 31) \
+                or (a == 192 and b == 168) or (a == 169 and b == 254) \
+                or (a == 100 and 64 <= b <= 127) or a >= 224:
+            continue
+        return match.group(1)
     return None
 
 
@@ -58,6 +104,12 @@ class HealthChecker:
 
     network_budget_s = _NETWORK_BUDGET_S
     detection_budget_s = _DETECTION_BUDGET_S
+    # M14: one live probe per profile at a time. A worker that
+    # outlives its budget (launch hang) stays registered so repeat
+    # checks report exit_unconfirmed instead of piling up browsers
+    # on the same profile lock.
+    _inflight = {}
+    _inflight_lock = threading.Lock()
 
     def check(self, persona):
         """Run all health checks for a persona dict.
@@ -66,12 +118,12 @@ class HealthChecker:
 
         Score formula (0-100, 1 decimal):
             consistency_part = 60 * (passed / total consistency checks)
-            detection_part   = 30 * (average over attempted-and-parsed
-                               detection sites of: clean=1.0, unknown=0.5,
-                               suspicious=0.25, bot=0.0; sites skipped or
-                               errored are EXCLUDED from the average; if no
-                               site produced a parseable verdict,
-                               detection_part = 15.0 neutral)
+            detection_part   = 30 * (average over attempted detection
+                               sites of: clean=1.0, suspicious=0.25,
+                               bot=0.0, unknown=0.0; unknown earns NO
+                               points and is not "measured"; if no site
+                               produced a known verdict, detection_part
+                               = 0 and score_basis says unknown)
             network_part     = 10 if network status == 'ok' else 0
             score = round(consistency_part + detection_part + network_part,
                           1), floored at 0.
@@ -87,10 +139,16 @@ class HealthChecker:
             "failures": [r for r in results
                          if not (isinstance(r, dict) and r.get("passed"))],
         }
-        network = self._run_network_check(persona)
-        detection = self._run_detection_check(persona)
-        wire = self._run_wire_checks(persona)
+        network, detection = self._run_live_checks(persona)
+        wire = self._run_wire_checks_budgeted(persona)
         score = self._compute_score(consistency, network, detection)
+        known_legs = sum(
+            1 for k in ("creepjs", "pixelscan")
+            if isinstance(detection.get(k), dict)
+            and detection[k].get("status") == "ok"
+            and detection[k].get("verdict") in
+            ("clean", "suspicious", "bot"))
+        detection_known = known_legs == 2
         name = persona.get("name") if isinstance(persona, dict) else None
         return {
             "profile": name,
@@ -99,6 +157,15 @@ class HealthChecker:
             "detection": detection,
             "wire": wire,
             "score": score,
+            # Honest basis (B13): unknown detection is labelled, and
+            # contributes 0 — never a neutral gift.
+            "score_basis": {
+                "detection": ("measured" if detection_known else
+                              "partially measured (unknown legs "
+                              "score 0)" if known_legs else
+                              "unknown (0 points)"),
+                "network": network.get("status"),
+            },
         }
 
     @staticmethod
@@ -120,6 +187,24 @@ class HealthChecker:
         network_part = 10.0 if network.get("status") == "ok" else 0.0
         return round(max(0.0, consistency_part + detection_part
                          + network_part), 1)
+
+    @classmethod
+    def _run_wire_checks_budgeted(cls, persona, budget_s=12.0):
+        """Wire checks under a hard budget (M14): they used to run
+        sequentially after the live legs with no overall bound."""
+        outcome = {}
+        worker = threading.Thread(
+            target=lambda: outcome.__setitem__(
+                "wire", cls._run_wire_checks(persona)), daemon=True)
+        worker.start()
+        worker.join(timeout=budget_s)
+        if worker.is_alive():
+            return [{"check": "wire", "passed": False,
+                     "detail": "wire checks timed out after %ss "
+                               "(exit unconfirmed)" % budget_s}]
+        return outcome.get("wire") or [
+            {"check": "wire", "passed": False,
+             "detail": "wire checks produced no result"}]
 
     @staticmethod
     def _run_wire_checks(persona):
@@ -174,99 +259,201 @@ class HealthChecker:
                      "detail": "validator returned a non-list result"}]
         return results
 
-    def _run_network_check(self, persona):
-        """Best-effort headless launch + IP page visit. Never raises."""
-        try:
-            from src.browser.launcher import launch_profile, browser_binary_present
-        except Exception as exc:
-            return {"status": "skipped",
-                    "reason": ("launcher unavailable: %s" % exc)[:200]}
-        try:
-            if not browser_binary_present():
-                return {"status": "skipped",
-                        "reason": "camoufox browser binary not installed; "
-                                  "run setup_browser.py first"}
-        except Exception as exc:
-            return {"status": "skipped",
-                    "reason": ("binary check failed: %s" % exc)[:200]}
-        outcome = {}
-        worker = threading.Thread(
-            target=self._probe_browser,
-            args=(launch_profile, persona, outcome),
-            daemon=True,
-        )
-        worker.start()
-        worker.join(timeout=self.network_budget_s)
-        if worker.is_alive():
-            return {"status": "error",
-                    "reason": "network check timed out after %ss"
-                              % self.network_budget_s}
-        return outcome.get("result",
-                           {"status": "error",
-                            "reason": "network check produced no result"})
+    def _run_live_checks(self, persona):
+        """Network + detection legs in ONE headless launch (B13).
 
-    def _run_detection_check(self, persona):
-        """Best-effort detection-site visits + heuristic parsing. Never raises.
-
-        Returns {'creepjs': {...}, 'pixelscan': {...}} where each leg is
-        {'status': 'ok'|'skipped'|'error', 'verdict': ..., 'signals': [...]}
-        on success or {'status': ..., 'reason': ...} otherwise.
+        Previously three sequential launches, each abandonable on
+        budget timeout while still holding the profile lock/browser
+        (the next leg then failed on the lock). Now: one worker, one
+        lock, one browser; on budget timeout the owned process tree
+        is graduated-terminated and the worker joined with grace —
+        ``exit_unconfirmed`` is reported honestly if it survives.
+        Returns ``(network, detection)``.
         """
-        legs = {}
+        skipped_detection = {}
         try:
-            from src.browser.launcher import launch_profile, browser_binary_present
+            engine = _engine_for(persona)
         except Exception as exc:
             reason = ("launcher unavailable: %s" % exc)[:200]
             for name, _url, _parser in _DETECTION_SITES:
-                legs[name] = {"status": "skipped", "reason": reason}
-            return legs
+                skipped_detection[name] = {"status": "skipped",
+                                           "reason": reason}
+            return ({"status": "skipped", "reason": reason},
+                    skipped_detection)
         try:
-            binary_ok = browser_binary_present()
+            if not engine.binary_present():
+                reason = _skip_reason(engine.name)
+                for name, _url, _parser in _DETECTION_SITES:
+                    skipped_detection[name] = {"status": "skipped",
+                                               "reason": reason}
+                return ({"status": "skipped", "reason": reason},
+                        skipped_detection)
         except Exception as exc:
             reason = ("binary check failed: %s" % exc)[:200]
             for name, _url, _parser in _DETECTION_SITES:
-                legs[name] = {"status": "skipped", "reason": reason}
-            return legs
-        if not binary_ok:
-            for name, _url, _parser in _DETECTION_SITES:
-                legs[name] = {"status": "skipped", "reason": _SKIP_REASON}
-            return legs
-        for name, url, parser_name in _DETECTION_SITES:
-            legs[name] = self._run_detection_leg(
-                launch_profile, persona, url, parser_name)
-        return legs
-
-    def _run_detection_leg(self, launch_profile, persona, url, parser_name):
-        """Run one detection-site leg inside a hard thread budget. Never raises."""
+                skipped_detection[name] = {"status": "skipped",
+                                           "reason": reason}
+            return ({"status": "skipped", "reason": reason},
+                    skipped_detection)
         outcome = {}
+        budget = self.network_budget_s + self.detection_budget_s
+        profile_name = (persona.get("name")
+                        if isinstance(persona, dict) else None)
+        with HealthChecker._inflight_lock:
+            previous = HealthChecker._inflight.get(profile_name)
+            if profile_name and previous is not None \
+                    and previous.is_alive():
+                reason = ("previous live health check for this "
+                          "profile is still running (exit "
+                          "unconfirmed); not starting another")
+                detection = {name: {"status": "error",
+                                    "reason": reason}
+                             for name, _u, _p in _DETECTION_SITES}
+                return ({"status": "error", "reason": reason,
+                         "exit_unconfirmed": True}, detection)
+            worker = threading.Thread(
+                target=self._probe_live,
+                args=(engine.launch_profile, persona, outcome),
+                daemon=True)
+            if profile_name:
+                HealthChecker._inflight[profile_name] = worker
+        worker.start()
+        worker.join(timeout=budget)
+        if worker.is_alive():
+            # Kill/await the worker's browser tree instead of
+            # abandoning it holding the lock (B13).
+            exit_unconfirmed = True
+            tree = outcome.get("tree")
+            if tree is None and outcome.get("browser") is not None:
+                try:
+                    from src.profiles.lifecycle import (
+                        capture_process_tree)
+                    tree = capture_process_tree(outcome["browser"])
+                except Exception:
+                    tree = None
+            if tree is not None and not tree.uncertain:
+                try:
+                    tree.finish(grace_s=2.0)
+                except Exception:
+                    pass
+            worker.join(timeout=5.0)
+            exit_unconfirmed = worker.is_alive()
+            reason = ("live check timed out after %ss%s"
+                      % (budget,
+                         "; browser exit unconfirmed"
+                         if exit_unconfirmed else ""))
+            detection = {name: {"status": "error", "reason": reason}
+                         for name, _u, _p in _DETECTION_SITES}
+            return ({"status": "error", "reason": reason,
+                     "exit_unconfirmed": exit_unconfirmed},
+                    detection)
+        network = outcome.get("network") or {
+            "status": "error", "reason": "live check produced no result"}
+        detection = outcome.get("detection") or {
+            name: {"status": "error",
+                   "reason": "live check produced no result"}
+            for name, _u, _p in _DETECTION_SITES}
+        return network, detection
+
+    # Back-compat wrappers (single-leg callers/tests).
+    def _run_network_check(self, persona):
+        return self._run_live_checks(persona)[0]
+
+    def _run_detection_check(self, persona):
+        return self._run_live_checks(persona)[1]
+
+    @staticmethod
+    def _probe_live(launch_profile, persona, outcome):
+        """Worker: one launch, network leg then detection legs."""
+        browser = None
+        lock = None
         try:
             from src.health.detectors import parse_creepjs, parse_pixelscan
             parsers = {"parse_creepjs": parse_creepjs,
                        "parse_pixelscan": parse_pixelscan}
-            parser = parsers[parser_name]
+            lock = _acquire_health_lock(persona)
+            browser = launch_profile(persona, headless=True)
+            outcome["browser"] = browser
+            try:
+                from src.profiles.lifecycle import capture_process_tree
+                outcome["tree"] = capture_process_tree(browser)
+            except Exception:
+                outcome["tree"] = None
+            page = browser.page
+            # Network leg: ok REQUIRES a public exit IP (B13).
+            try:
+                page.goto(_IP_CHECK_URL, timeout=_GOTO_TIMEOUT_MS)
+                ip = _extract_ipv4(page.content())
+                if ip:
+                    outcome["network"] = {"status": "ok", "ip": ip,
+                                          "page_reached": True}
+                else:
+                    outcome["network"] = {
+                        "status": "error", "ip": None,
+                        "page_reached": True,
+                        "reason": "IP page loaded but no public "
+                                  "exit IP found"}
+            except Exception as exc:
+                outcome["network"] = {"status": "error",
+                                      "reason": str(exc)[:200]}
+            if getattr(browser, "relay_dead_reason", None):
+                outcome["network"] = {
+                    "status": "error",
+                    "reason": browser.relay_dead_reason}
+            outcome["network"]["proxy_status"] = getattr(
+                browser, "proxy_status", None)
+            # Detection legs on the same browser/page.
+            detection = {}
+            for name, url, parser_name in _DETECTION_SITES:
+                try:
+                    page.goto(url, timeout=_DETECTION_GOTO_TIMEOUT_MS)
+                    # M6: detection pages are JS-heavy; reading
+                    # immediately after goto parses to "unknown".
+                    # Settle (bounded, best-effort) before reading.
+                    try:
+                        page.wait_for_load_state(
+                            "networkidle", timeout=5000)
+                    except Exception:
+                        pass
+                    try:
+                        page.wait_for_timeout(2000)
+                    except Exception:
+                        pass
+                    parsed = parsers[parser_name](page.content())
+                    leg = {"status": "ok"}
+                    if isinstance(parsed, dict):
+                        leg["verdict"] = parsed.get("verdict", "unknown")
+                        leg["signals"] = parsed.get("signals", [])
+                    else:
+                        leg["verdict"] = "unknown"
+                        leg["signals"] = []
+                    detection[name] = leg
+                except Exception as exc:
+                    detection[name] = {"status": "error",
+                                       "reason": str(exc)[:200]}
+            outcome["detection"] = detection
         except Exception as exc:
-            return {"status": "error",
-                    "reason": ("detector unavailable: %s" % exc)[:200]}
-        worker = threading.Thread(
-            target=self._probe_detection_site,
-            args=(launch_profile, persona, url, parser, outcome),
-            daemon=True,
-        )
-        worker.start()
-        worker.join(timeout=self.detection_budget_s)
-        if worker.is_alive():
-            return {"status": "error",
-                    "reason": "detection check timed out after %ss"
-                              % self.detection_budget_s}
-        return outcome.get("result",
-                           {"status": "error",
-                            "reason": "detection check produced no result"})
+            outcome.setdefault("network", {
+                "status": "error", "reason": str(exc)[:200]})
+            outcome.setdefault("detection", {
+                name: {"status": "error", "reason": str(exc)[:200]}
+                for name, _u, _p in _DETECTION_SITES})
+        finally:
+            if browser is not None:
+                try:
+                    browser.close()
+                except Exception:
+                    pass
+            if lock is not None:
+                lock.release()
 
     @staticmethod
     def _probe_detection_site(launch_profile, persona, url, parser, outcome):
         """Worker body: launch headless, visit the site, parse content."""
         browser = None
+        lock = None
         try:
+            lock = _acquire_health_lock(persona)
             browser = launch_profile(persona, headless=True)
             page = browser.page
             page.goto(url, timeout=_DETECTION_GOTO_TIMEOUT_MS)
@@ -288,21 +475,26 @@ class HealthChecker:
                     browser.close()
                 except Exception:
                     pass
+            if lock is not None:
+                lock.release()
 
     @staticmethod
     def _probe_browser(launch_profile, persona, outcome):
         """Worker body: launch headless, visit the IP page, record the result."""
         browser = None
+        lock = None
         try:
+            lock = _acquire_health_lock(persona)
             browser = launch_profile(persona, headless=True)
             page = browser.page
             page.goto(_IP_CHECK_URL, timeout=_GOTO_TIMEOUT_MS)
             html = page.content()
-            outcome["result"] = {
-                "status": "ok",
-                "ip": _extract_ipv4(html),
-                "page_reached": True,
-            }
+            ip = _extract_ipv4(html)
+            outcome["result"] = (
+                {"status": "ok", "ip": ip, "page_reached": True}
+                if ip else
+                {"status": "error", "ip": None, "page_reached": True,
+                 "reason": "IP page loaded but no public exit IP found"})
         except Exception as exc:
             outcome["result"] = {"status": "error",
                                  "reason": str(exc)[:200]}
@@ -312,3 +504,5 @@ class HealthChecker:
                     browser.close()
                 except Exception:
                     pass
+            if lock is not None:
+                lock.release()

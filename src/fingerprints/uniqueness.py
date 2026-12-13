@@ -26,13 +26,19 @@ _SIGNAL_FIELDS = (
     "canvas_seed",
     "webgl_renderer",
     "viewport",
+    "screen",
     "fonts_sig",
     "timezone",
+    "locale",
+    "hardware",
 )
 
-# Upper bound on fonts kept in the comparable fonts signature; bounds memory
-# when personas carry very long font lists.
-_MAX_FONTS = 40
+#: Signals that must never repeat across profiles (M4). UA, timezone,
+#: viewport, screen and locale legitimately repeat -- same-OS personas
+#: share the installed-binary UA by design, so treating user_agent as
+#: must-be-unique made ensure_unique unsatisfiable. They are reported
+#: as weak collisions, never enforced.
+_STRONG_FIELDS = frozenset({"canvas_seed", "fonts_sig"})
 
 
 def _as_str(value: Any) -> Optional[str]:
@@ -65,15 +71,14 @@ def _normalize_viewport(viewport: Any) -> Optional[tuple]:
         return None
 
 
-def _normalize_fonts(fonts: Any) -> Optional[tuple]:
-    """Normalize a persona font list to a sorted tuple, capped at 40.
-
-    Sorting makes the signature order-independent; the cap bounds the
-    signature size. Returns None when the font list is missing or empty.
-    """
+def _normalize_fonts(fonts: Any) -> Optional[str]:
+    """Hash of the full sorted font list (M4: the 40-font cap made
+    distinct lists collide). Returns None when missing/empty."""
     if not isinstance(fonts, (list, tuple)) or not fonts:
         return None
-    return tuple(sorted(str(font) for font in fonts)[:_MAX_FONTS])
+    import hashlib
+    joined = "\n".join(sorted(str(font) for font in fonts))
+    return hashlib.sha256(joined.encode("utf-8")).hexdigest()[:32]
 
 
 def _signature(persona: dict) -> dict:
@@ -88,13 +93,21 @@ def _signature(persona: dict) -> dict:
         ``fonts_sig`` (sorted tuple of up to 40 font names) and ``timezone``
         (str). Any signal that is missing normalizes to None.
     """
+    screen = _normalize_viewport(persona.get("screen"))
+    hardware = None
+    if persona.get("hardware_concurrency") is not None:
+        hardware = (persona.get("hardware_concurrency"),
+                    persona.get("device_memory"))
     return {
         "user_agent": _as_str(persona.get("user_agent")),
         "canvas_seed": _as_str(persona.get("canvas_seed")),
         "webgl_renderer": _as_str(persona.get("webgl_renderer")),
         "viewport": _normalize_viewport(persona.get("viewport")),
+        "screen": screen,
         "fonts_sig": _normalize_fonts(persona.get("fonts")),
         "timezone": _as_str(persona.get("timezone")),
+        "locale": _as_str(persona.get("locale")),
+        "hardware": hardware,
     }
 
 
@@ -131,13 +144,25 @@ def find_collisions(persona: dict, existing: List[dict]) -> List[dict]:
         for field in _SIGNAL_FIELDS:
             my_value = mine.get(field)
             if my_value is None:
-                continue  # missing signal: cannot collide, skip
+                # Missing STRONG signal collides with another missing
+                # one (M4: two seedless personas never collided, so
+                # both presented the fallback identity).
+                if field in _STRONG_FIELDS \
+                        and theirs.get(field) is None:
+                    collisions.append({
+                        "field": field,
+                        "value": "<missing>",
+                        "with": other_name,
+                        "strong": True,
+                    })
+                continue
             if my_value == theirs.get(field):
                 collisions.append(
                     {
                         "field": field,
                         "value": str(my_value),
                         "with": other_name,
+                        "strong": field in _STRONG_FIELDS,
                     }
                 )
     return collisions
@@ -177,7 +202,11 @@ def ensure_unique(
     last_collisions: List[dict] = []
     for _ in range(max_attempts):
         persona = make_persona_fn()
-        collisions = find_collisions(persona, accepted + attempts)
+        # Only strong signals gate uniqueness (M4); weak repeats
+        # (UA/timezone/viewport/screen/locale/hardware) are normal
+        # for a fleet and reported by find_collisions, not enforced.
+        collisions = [c for c in find_collisions(
+            persona, accepted + attempts) if c.get("strong")]
         if not collisions:
             return persona
         attempts.append(persona)

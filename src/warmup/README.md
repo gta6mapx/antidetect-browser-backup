@@ -12,7 +12,7 @@ wire-compatible with upstream nazak-browser-studio:
 ```json
 {
   "id": "scen_youtube_viewer",
-  "name": "YouTube & Shorts Audience Warmup",
+  "name": "YouTube browsing",
   "description": "...",
   "niche": "tech",
   "steps": [
@@ -36,8 +36,8 @@ A JSON file in this shape can be loaded with
 | `google_search` | `query`, `search_url_template` (default Google `https://www.google.com/search?q={q}&hl=en`) | Builds the search URL from the template — re-point the template at localhost in tests. |
 | `human_scroll` | `duration_sec` (clamped 0.5–600), `direction` (`down`/`up`) | Repeated calls to `src.behavior.human.human_scroll` until the duration budget is spent, with occasional reader micro-pauses. |
 | `dwell` | `min_sec`, `max_sec` (both clamped 0.5–600) | Sleeps a random time in range. |
-| `watch_youtube` | `watch_seconds` (clamped ≤ 120), optional `url` | Navigates to `url` if given, then sleeps the watch time. |
-| `accept_cookie_dialog` | — | Runs the shared consent-clicker JS (selector list + accept/agree text match); harmless when no dialog is present. |
+| `watch_youtube` | `watch_seconds` (clamped ≤ 120), optional `url` | Navigates to `url` if given, finds a `<video>` (clicking the first watch link on a results page), plays it and verifies playback advances. No playable video = step failure. |
+| `accept_cookie_dialog` | — | Strict consent matching (exact labels only). Success = clicked, or verified no dialog present; a visible dialog with no matching button fails. |
 
 Unknown actions return `False`; step failures are recorded per-step, never
 raised.
@@ -48,10 +48,13 @@ The CLI and GUI use short aliases → scenario id:
 
 | Alias | Scenario |
 |---|---|
-| `youtube` | `scen_youtube_viewer` — YouTube & Shorts Audience Warmup |
-| `ecommerce` | `scen_ecom_trust` — E-Commerce & Google Ads Trust Booster |
-| `crypto` | `scen_crypto_web3` — Crypto & Web3 Investor Farming |
-| `finance` | `scen_finance_banking` — Finance & High-CPC Banking Footprint |
+| `youtube` | `scen_youtube_viewer` — YouTube browsing |
+| `ecommerce` | `scen_ecom_trust` — E-Commerce browsing |
+| `crypto` | `scen_crypto_web3` — Crypto browsing |
+| `finance` | `scen_finance_banking` — Finance browsing |
+
+Scenario names/descriptions promise browsing activity only — no trust,
+audience or advertising outcome is measured or promised.
 
 ## URL configurability
 
@@ -76,8 +79,11 @@ CLI: `python -m src.cli warmup my-profile --scenario youtube --headless`
 API: `POST /api/warmup/run` with `{"profile_name": "...", "scenario": "youtube"}` (runs in a background thread).
 
 History seeding (offline, no browser): `seed_profile_history("my-profile")`
-writes a Firefox `places.sqlite` with randomized visits over the past 1–14
-days into the profile's persistent dir.
+returns the number of distinct URLs seeded (int) and writes a Firefox
+`places.sqlite` (moz_places/moz_historyvisits/moz_origins) with visits
+spread over the past 14 days — never in the future — into the profile's
+persistent dir. It is fabricated history and is disclosed as such in
+run results.
 
 ## License attribution
 

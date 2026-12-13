@@ -46,7 +46,6 @@ from src.migrate.adspower_live import (
 from src.migrate.importers import _first, profile_from_export
 from src.migrate.session_extract import extract_session
 from src.migrate.session_import import apply_session_package
-from src.migrate.session_package import save_package
 from src.profiles.manager import ProfileManager
 from src.proxy.manager import ProxyManager
 
@@ -83,6 +82,24 @@ def _resolve_config(profile_manager, base_url, api_key):
         base_url = pm.get_setting(SETTING_BASE_URL) or None
     if api_key is None and pm is not None:
         api_key = pm.get_setting(SETTING_API_KEY) or None
+        if api_key:
+            # Phase 1 / D2+C3: the key is stored Fernet-encrypted
+            # ("enc:" prefix, like the backup password). A legacy
+            # plaintext value still works and is migrated to
+            # encrypted form on first read.
+            from src.security.crypto import (
+                decrypt_str, encrypt_str, is_encrypted)
+            if is_encrypted(api_key):
+                try:
+                    api_key = decrypt_str(api_key[len("enc:"):]) or None
+                except Exception:
+                    api_key = None
+            else:
+                try:
+                    pm.set_setting(SETTING_API_KEY,
+                                   "enc:" + encrypt_str(api_key))
+                except Exception:
+                    pass
     return base_url or DEFAULT_BASE_URL, api_key
 
 
@@ -124,7 +141,7 @@ def list_adspower_profiles(*, base_url=None, api_key=None,
     try:
         items = []
         page = 1
-        while page <= 20:  # hard cap: 2000 profiles is plenty for a picker
+        while page <= 100:  # 10k cap; a full page means keep paging
             batch = ads.list_profiles(page=page, page_size=100)
             items.extend(batch)
             if len(batch) < 100:
@@ -176,7 +193,9 @@ def _safe_notes(issues, summary, started_by_us, was_running):
     ``profile_from_export`` issues are human-readable by design, except
     one that embeds the proxy server string — that detail is scrubbed.
     """
-    notes = []
+    notes = ["IndexedDB auth state cannot be captured from a "
+             "running AdsPower profile; sites keeping auth only "
+             "there may ask for a fresh login."]
     for issue in issues or []:
         notes.append(_SAFE_NOTE_RE.sub("server='...'", str(issue)))
     made = summary.get("session_cookies_made_persistent") or 0
@@ -216,7 +235,7 @@ def run_full_session_import(profile_ref, *, base_url=None, api_key=None,
     item = None
     try:
         page = 1
-        while page <= 20 and item is None:
+        while page <= 100 and item is None:
             batch = ads.list_profiles(page=page, page_size=100)
             item = _find_item(batch, profile_ref)
             if len(batch) < 100:
@@ -229,12 +248,22 @@ def run_full_session_import(profile_ref, *, base_url=None, api_key=None,
             "AdsPower profile '%s' was not found. Refresh the AdsPower "
             "profile list and try again." % profile_ref)
     ads_id, _ads_no = _profile_ref(item)
-    name = _first(item, "name", "title", "profile_name",
-                  default="imported profile")
+    # Strip once, use everywhere (M7: " Foo " created Foo then
+    # applied to " Foo ").
+    name = str(_first(item, "name", "title", "profile_name",
+                      default="imported profile")).strip() \
+        or "imported profile"
+    item = dict(item)
+    item["name"] = name
 
     # -- 2: create OUR profile from its settings (never overwrite) -----
     try:
-        pm.get(name)
+        _existing = pm.get(name)
+        if _existing.get("deleted_at") is not None:
+            raise ProfileExistsError(
+                "A profile named '%s' is in trash here. Restore or "
+                "permanently delete it first — a full-session import "
+                "never overwrites or purges trash." % name)
         raise ProfileExistsError(
             "A profile named '%s' already exists here. Rename or "
             "delete it first — a full-session import never overwrites "
@@ -246,7 +275,7 @@ def run_full_session_import(profile_ref, *, base_url=None, api_key=None,
             item, profile_manager=pm, proxy_manager=pxm,
             engine="patchright")
     except ValueError as exc:
-        if "already exists" in str(exc):
+        if "already exists" in str(exc) or "in trash" in str(exc):
             raise ProfileExistsError(
                 "A profile named '%s' already exists here. Rename or "
                 "delete it first — a full-session import never "
@@ -255,8 +284,8 @@ def run_full_session_import(profile_ref, *, base_url=None, api_key=None,
                                % (name, exc))
 
     started_by_us = False
-    was_running = False
-    package_path = None
+    was_running = None  # tri-state: unknown != not running (M7)
+    start_endpoint = None
     try:
         # -- 3: make sure the AdsPower profile is running -------------
         try:
@@ -264,24 +293,25 @@ def run_full_session_import(profile_ref, *, base_url=None, api_key=None,
             was_running = (str(active.get("status") or "").lower()
                            == "active")
         except AdsPowerError:
-            was_running = False  # start below will surface real errors
+            was_running = None  # unknown: never stop it afterwards
         try:
             # Start also returns the endpoints of an already-running
             # profile, which is the only way to learn its debug port.
             start_data = ads.start_profile(ads_id)
         except AdsPowerError as exc:
             raise _wrap_ads_error(exc)
-        started_by_us = not was_running
+        started_by_us = was_running is False
         try:
             endpoint = ads.cdp_endpoint(start_data)
+            start_endpoint = endpoint
         except AdsPowerError as exc:
             raise FullSessionError(str(exc))
 
-        # -- 4: extract the live session into a package file ----------
+        # -- 4: extract the live session (memory only, M5: no
+        # plaintext package file left in migrations/ on crash) ----
         pkg = extract_session(endpoint, source="adspower",
                               profile_name=name,
                               profile_os=persona.get("os", "windows"))
-        package_path = save_package(pkg)
 
         # -- 5: apply the session into the created profile ------------
         summary = apply_session_package(pkg, profile_manager=pm,
@@ -300,15 +330,26 @@ def run_full_session_import(profile_ref, *, base_url=None, api_key=None,
     finally:
         # -- 6+7: stop AdsPower (only if we started it), drop package -
         if started_by_us:
+            # Re-check immediately before stop (M7): compare the
+            # debug endpoint — if it changed, the user restarted
+            # the profile themselves; never stop THEIR instance.
+            # Unknown endpoint/status also means do not stop.
             try:
-                ads.stop_profile(ads_id)
+                still = ads.active_profile(ads_id)
+                still_running = (str(still.get("status") or "")
+                                 .lower() == "active")
+                still_endpoint = None
+                if still.get("debug_port"):
+                    try:
+                        still_endpoint = ads.cdp_endpoint(still)
+                    except Exception:
+                        still_endpoint = None
+                if still_running and (
+                        still_endpoint is None
+                        or still_endpoint == start_endpoint):
+                    ads.stop_profile(ads_id)
             except Exception:
                 pass  # never mask the import's own outcome
-        if package_path:
-            try:
-                os.unlink(package_path)
-            except OSError:
-                pass
 
     return {
         "profile": name,

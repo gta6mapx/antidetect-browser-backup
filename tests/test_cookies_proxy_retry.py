@@ -93,7 +93,7 @@ def test_import_retries_without_proxy_on_socks5_auth_error(
     monkeypatch.setattr(launcher, "launch_profile", fake_launch)
     result = ck.import_cookies("proxied", cookie_file,
                                profile_manager=_stub_pm())
-    assert result == {"imported": 2}
+    assert result["imported"] == 2
     assert attempts == [True, False]  # proxied first, then stripped
     assert launched.browser.added is not None
     assert len(launched.browser.added) == 2

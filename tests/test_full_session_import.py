@@ -496,7 +496,11 @@ def test_v1_adspower_endpoints(v1_client, monkeypatch):
                                        "group_name": "", "running": False}])
     r = client.get("/api/v1/migrate/adspower/profiles")
     assert r.status_code == 401
+    # Listing another app's profiles is write-scope now (it reveals
+    # account names/ids to the key holder); read-only is refused.
     r = client.get("/api/v1/migrate/adspower/profiles", headers=read)
+    assert r.status_code == 403
+    r = client.get("/api/v1/migrate/adspower/profiles", headers=write)
     assert r.status_code == 200
     assert r.json()["profiles"][0]["name"] == "P"
 

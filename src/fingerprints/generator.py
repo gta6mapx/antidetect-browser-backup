@@ -48,7 +48,9 @@ from src.fingerprints.validator import (
 from src.proxy.geosync import COUNTRY_LOCALES, COUNTRY_TIMEZONES
 
 #: The exact persona contract keys, in a fixed order. generate_persona
-#: returns EXACTLY these 18 keys.
+#: returns EXACTLY these keys (incl. ``engine`` -- deep10 M2: without
+#: it validate() dispatched a Chromium persona to the Firefox checks
+#: and hard-failed it).
 PERSONA_KEYS = (
     "name",
     "os",
@@ -68,6 +70,7 @@ PERSONA_KEYS = (
     "color_depth",
     "proxy",
     "canvas_seed",
+    "engine",
 )
 
 _CHROME_HEIGHT = 80  # pixels reserved for browser chrome (viewport < screen)
@@ -176,13 +179,15 @@ _RESOLUTION_PREFERENCES: Dict[str, List[Tuple[Tuple[int, int], int]]] = {
         ((1440, 900), 3), ((1600, 900), 2), ((2560, 1440), 2),
         ((1280, 720), 2), ((1920, 1200), 2), ((1280, 800), 1),
         ((2560, 1600), 1), ((3840, 2160), 1), ((1024, 768), 1),
-        ((1512, 982), 1), ((1728, 1117), 1),
+        # Phase 2 / A5: 1512x982 / 1728x1117 are Apple-laptop
+        # resolutions; they no longer sample for Windows.
     ],
     "macos": [
         ((1512, 982), 4), ((1728, 1117), 3), ((2560, 1600), 3),
         ((1440, 900), 3), ((1920, 1080), 2), ((2560, 1440), 2),
         ((1280, 800), 2), ((1920, 1200), 2), ((3840, 2160), 1),
-        ((1536, 864), 1), ((1600, 900), 1),
+        # 1536x864 / 1600x900 are Windows scaled resolutions; they
+        # do not sample for macOS (M2).
     ],
     "linux": [
         ((1920, 1080), 5), ((1366, 768), 3), ((1600, 900), 2),
@@ -288,11 +293,98 @@ _WEBGL_POOLS: Dict[str, List[Tuple[str, str]]] = {
     ],
 }
 
-_HARDWARE_CONCURRENCY_POOL = (4, 6, 8, 12, 16)
-_DEVICE_MEMORY_POOL = (8, 16, 32)
 
-#: Sorted country codes available for timezone/locale sampling.
-_COUNTRY_CODES = sorted(COUNTRY_TIMEZONES.keys())
+# Phase 2 / A5: engine-aware GPU pools. Real Chrome reports ANGLE
+# strings + "Google Inc. (<vendor>)" on EVERY desktop OS; the shared
+# pool above is Firefox-format (bare "NVIDIA GeForce RTX 4070/PCIe/
+# SSE2", vendor "NVIDIA", macOS "Apple M1"/"Apple Inc.") and ~38% of
+# windows-Chromium personas drew strings Chrome cannot produce.
+_WEBGL_POOLS_CHROMIUM: Dict[str, List[Tuple[str, str]]] = {
+    "windows": [
+        ("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 (0x00002503) Direct3D11 vs_5_0 ps_5_0, D3D11)"),
+        ("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 (0x00002882) Direct3D11 vs_5_0 ps_5_0, D3D11)"),
+        ("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 SUPER (0x00002184) Direct3D11 vs_5_0 ps_5_0, D3D11)"),
+        ("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 (0x00002786) Direct3D11 vs_5_0 ps_5_0, D3D11)"),
+        ("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 (0x00001F82) Direct3D11 vs_5_0 ps_5_0, D3D11)"),
+        ("Google Inc. (Intel)", "ANGLE (Intel, Intel(R) UHD Graphics 630 (0x00003E9B) Direct3D11 vs_5_0 ps_5_0, D3D11)"),
+        ("Google Inc. (Intel)", "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x000046A6) Direct3D11 vs_5_0 ps_5_0, D3D11)"),
+        ("Google Inc. (Intel)", "ANGLE (Intel, Intel(R) UHD Graphics 770 (0x00004680) Direct3D11 vs_5_0 ps_5_0, D3D11)"),
+        ("Google Inc. (AMD)", "ANGLE (AMD, AMD Radeon RX 6600 (0x000073FF) Direct3D11 vs_5_0 ps_5_0, D3D11)"),
+        ("Google Inc. (AMD)", "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)"),
+        ("Google Inc. (Qualcomm)", "ANGLE (Qualcomm, Qualcomm(R) Adreno(TM) X1-85 GPU Direct3D11 vs_5_0 ps_5_0, D3D11)"),
+    ],
+    "macos": [
+        ("Google Inc. (Apple)", "ANGLE (Apple, ANGLE Metal Renderer: Apple M1, Unspecified Version)"),
+        ("Google Inc. (Apple)", "ANGLE (Apple, ANGLE Metal Renderer: Apple M1 Pro, Unspecified Version)"),
+        ("Google Inc. (Apple)", "ANGLE (Apple, ANGLE Metal Renderer: Apple M2, Unspecified Version)"),
+        ("Google Inc. (Apple)", "ANGLE (Apple, ANGLE Metal Renderer: Apple M2 Pro, Unspecified Version)"),
+        ("Google Inc. (Apple)", "ANGLE (Apple, ANGLE Metal Renderer: Apple M3, Unspecified Version)"),
+        ("Google Inc. (Apple)", "ANGLE (Apple, ANGLE Metal Renderer: Apple M3 Pro, Unspecified Version)"),
+        ("Google Inc. (Apple)", "ANGLE (Apple, ANGLE Metal Renderer: Apple M4, Unspecified Version)"),
+    ],
+    "linux": [
+        ("Google Inc. (Intel)", "ANGLE (Intel, Mesa Intel(R) UHD Graphics 630 (CFL GT2), OpenGL 4.6)"),
+        ("Google Inc. (Intel)", "ANGLE (Intel, Mesa Intel(R) Iris(R) Xe Graphics (TGL GT2), OpenGL 4.6)"),
+        ("Google Inc. (Intel)", "ANGLE (Intel, Mesa Intel(R) UHD Graphics 770 (ADL-S GT1), OpenGL 4.6)"),
+        ("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce GTX 1650/PCIe/SSE2, OpenGL 4.5)"),
+        ("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060/PCIe/SSE2, OpenGL 4.5)"),
+        ("Google Inc. (AMD)", "ANGLE (AMD, AMD Radeon RX 6600 (navi23, LLVM 15.0.7, DRM 3.54), OpenGL 4.6)"),
+        ("Google Inc. (AMD)", "ANGLE (AMD, AMD Radeon RX 580 Series, OpenGL 4.6)"),
+    ],
+}
+
+_HARDWARE_CONCURRENCY_POOL = (4, 6, 8, 12, 16)
+# Phase 2 / A5: Chrome caps navigator.deviceMemory at 8; the old
+# (8, 16, 32) pool made ~73% of Chromium personas claim a value no
+# Chrome can produce. Capped for both engines so an engine switch
+# never creates an impossible value (Firefox has no deviceMemory
+# API; the field is display-only there).
+_DEVICE_MEMORY_POOL = (4, 8)
+_DEVICE_MEMORY_WEIGHTS = (1, 4)
+
+#: Country codes available for timezone/locale SAMPLING: the
+#: original 25 proxy-usage countries. geosync's tables grew in
+#: Phase 2 (A9, derivation coverage); generation distribution is
+#: deliberately unchanged so new personas keep sampling the same
+#: country mix as before.
+_COUNTRY_CODES = sorted((
+    "US", "GB", "DE", "CA", "AU", "FR", "NL", "SG", "AE", "IN",
+    "BR", "ES", "IT", "SE", "CH", "AT", "BE", "IE", "NZ", "MX",
+    "JP", "KR", "PL", "NO", "DK",
+))
+
+
+_VERSION_CACHE = {}
+
+
+def _installed_version(kind):
+    """Installed binary version, cached per resolver identity (M14).
+
+    Resolving spawned ``chromium --version`` on EVERY generate/
+    validate (~50ms+ per persona). Cache 60s; keyed by the resolver
+    function object so test monkeypatching still takes effect.
+    """
+    import sys
+    import time
+    module = sys.modules.get(
+        "src.browser.launcher" if kind == "firefox"
+        else "src.engines.patchright_engine")
+    if module is not None:
+        fn = getattr(module, "installed_firefox_version"
+                     if kind == "firefox"
+                     else "installed_chromium_version")
+    elif kind == "firefox":
+        from src.browser.launcher import installed_firefox_version as fn
+    else:
+        from src.engines.patchright_engine import (
+            installed_chromium_version as fn)
+    hit = _VERSION_CACHE.get(kind)
+    now = time.monotonic()
+    if hit and hit[0] is fn and now - hit[1] < 60:
+        return hit[2]
+    result = fn()
+    _VERSION_CACHE[kind] = (fn, now, result)
+    return result
 
 
 def _resolve_ua_version(rng: random.Random,
@@ -313,8 +405,7 @@ def _resolve_ua_version(rng: random.Random,
         full = str(firefox_version).strip()
         return (int(full.split(".")[0]), full)
     try:
-        from src.browser.launcher import installed_firefox_version
-        installed = installed_firefox_version()
+        installed = _installed_version("firefox")
     except Exception:
         installed = None
     if installed is not None:
@@ -342,8 +433,7 @@ def _resolve_chrome_version(rng: random.Random,
         full = str(chrome_version).strip()
         return (int(full.split(".")[0]), full)
     try:
-        from src.engines.patchright_engine import installed_chromium_version
-        installed = installed_chromium_version()
+        installed = _installed_version("chromium")
     except Exception:
         installed = None
     if installed is not None:
@@ -367,7 +457,33 @@ def chrome_user_agent(os_name: str,
     if version_full is None:
         _rng = rng if rng is not None else random.Random()
         _major, version_full = _resolve_chrome_version(_rng)
-    return _CHROME_UA_TEMPLATES[os_name].format(full=version_full)
+    # Reduced UA (M2): real Chrome reports Chrome/<major>.0.0.0; the
+    # full build belongs in fullVersionList only.
+    reduced = "%s.0.0.0" % str(version_full).split(".")[0]
+    return _CHROME_UA_TEMPLATES[os_name].format(full=reduced)
+
+
+def firefox_user_agent(os_name: str,
+                       version_full: Optional[str] = None,
+                       rng: Optional[random.Random] = None) -> str:
+    """Build a Firefox UA for ``os_name`` (mirrors :func:`chrome_user_agent`).
+
+    :param version_full: explicit Firefox build (e.g. ``"156.0.1"``);
+        when omitted the installed Camoufox version is used, falling
+        back to a narrow recent range. Used by the safe legacy
+        fallback so its UA major always matches the installed binary
+        instead of a stale hardcoded value.
+    :raises ValueError: on an unknown ``os_name``.
+    """
+    if os_name not in _VALID_OS:
+        raise ValueError("os must be one of %s" % (_VALID_OS,))
+    if version_full is None:
+        _rng = rng if rng is not None else random.Random()
+        major, version_full = _resolve_ua_version(_rng)
+    else:
+        major = int(str(version_full).split(".")[0])
+    return _UA_TEMPLATES[os_name].format(rv="%d.0" % major,
+                                         full=version_full)
 
 
 def _sample_fonts(os_name: str, rng: random.Random) -> List[str]:
@@ -408,6 +524,63 @@ def _sample_resolution(os_name: str, rng: random.Random) -> Tuple[int, int]:
     return rng.choices(resolutions, weights=weights, k=1)[0]
 
 
+#: Approximate country-centre coordinates for generated geolocation
+#: (M2: geolocation was always None, so browser geo contradicted the
+#: exit IP / prompted). Jittered per persona; coarse by design.
+_COUNTRY_GEO = {
+    "US": (39.8, -98.6), "GB": (54.0, -2.5), "DE": (51.1, 10.4),
+    "CA": (56.1, -106.3), "AU": (-25.3, 133.8), "FR": (46.6, 2.5),
+    "NL": (52.2, 5.3), "SG": (1.35, 103.8), "AE": (24.2, 54.4),
+    "IN": (21.1, 78.4), "BR": (-14.2, -51.9), "ES": (40.2, -3.6),
+    "IT": (42.8, 12.8), "SE": (62.0, 15.0), "CH": (46.8, 8.2),
+    "AT": (47.6, 14.1), "BE": (50.5, 4.5), "IE": (53.4, -8.2),
+    "NZ": (-41.8, 172.8), "MX": (23.9, -102.6), "JP": (36.2, 138.3),
+    "KR": (36.4, 127.9), "PL": (51.9, 19.1), "NO": (64.5, 11.5),
+    "DK": (56.3, 9.5),
+}
+
+
+def _coherent_hardware(os_name, renderer, screen, rng):
+    """(cores, device_memory, screen) coherent with the GPU (M2).
+
+    Fields used to sample independently: M4 with 4 cores, Adreno X1
+    with !=12 cores, 4K on an iGPU, mac deviceMemory=4. The GPU
+    class now constrains the rest.
+    """
+    r = renderer
+    if "Adreno" in r:
+        return 12, 8, screen
+    if "Apple M" in r or "Apple GPU" in r:
+        if "Max" in r:
+            cores = rng.choice((12, 16))
+        elif "Pro" in r:
+            cores = rng.choice((10, 12))
+        else:
+            cores = rng.choice((8, 10))
+        return cores, 8, screen
+    igpu = any(t in r for t in ("UHD Graphics", "Iris", "Radeon(TM)",
+                                "llvmpipe", "HD Graphics"))
+    if igpu:
+        cores = rng.choice((4, 6, 8))
+        memory = rng.choices((4, 8), weights=(1, 3), k=1)[0]
+        if screen == (3840, 2160):
+            screen = (1920, 1080)  # 4K + iGPU is a tell
+        return cores, memory, screen
+    # Discrete GPU desktop.
+    return rng.choice((6, 8, 12, 16)), 8, screen
+
+
+_KNOWN_OVERRIDE_FIELDS = frozenset(PERSONA_KEYS) | {
+    "language_mode", "timezone_mode", "location_mode",
+    "display_lang_mode", "display_locale", "languages",
+    "webrtc_mode", "webgl_mode", "webgpu_mode", "noise_canvas",
+    "noise_webgl", "noise_audio", "do_not_track", "humanize",
+    "random_fingerprint", "validator_override", "device_pixel_ratio",
+    "color_depth", "startup_urls", "notes", "tags", "group",
+}
+
+
+
 def generate_persona(
     name: str,
     os: str = "windows",
@@ -438,7 +611,7 @@ def generate_persona(
         every other field is generated the same way (OS-consistent).
     :param overrides: fields merged over the generated persona; they win on
         any conflict (including ``proxy``).
-    :return: dict with exactly the 18 persona contract keys.
+    :return: dict with exactly the PERSONA_KEYS contract keys.
     :raises ValueError: on an unknown ``os`` or ``engine`` value.
     """
     os_name = os
@@ -452,14 +625,25 @@ def generate_persona(
 
     if engine == "chromium":
         _major, chrome_full = _resolve_chrome_version(rng, chrome_version)
-        user_agent = _CHROME_UA_TEMPLATES[os_name].format(full=chrome_full)
+        user_agent = _CHROME_UA_TEMPLATES[os_name].format(
+            full="%d.0.0.0" % _major)
     else:
         ua_major, ua_full = _resolve_ua_version(rng, firefox_version)
         ua_rv = "%d.0" % ua_major
         user_agent = _UA_TEMPLATES[os_name].format(rv=ua_rv, full=ua_full)
     screen_w, screen_h = _sample_resolution(os_name, rng)
-    vendor, renderer = rng.choice(_WEBGL_POOLS[os_name])
+    pools = _WEBGL_POOLS_CHROMIUM if engine == "chromium" else _WEBGL_POOLS
+    vendor, renderer = rng.choice(pools[os_name])
+    cores, memory, (screen_w, screen_h) = _coherent_hardware(
+        os_name, renderer, (screen_w, screen_h), rng)
+    if os_name == "macos":
+        memory = 8  # no Mac reports deviceMemory 4
     country = rng.choice(_COUNTRY_CODES)
+    lat, lon = _COUNTRY_GEO[country]
+    geolocation = {
+        "latitude": round(lat + rng.uniform(-0.4, 0.4), 4),
+        "longitude": round(lon + rng.uniform(-0.4, 0.4), 4),
+    }
 
     persona: Dict[str, Any] = {
         "name": name,
@@ -470,17 +654,38 @@ def generate_persona(
         "screen": {"width": screen_w, "height": screen_h},
         "timezone": COUNTRY_TIMEZONES[country],
         "locale": COUNTRY_LOCALES[country],
-        "geolocation": None,
+        "geolocation": geolocation,
         "webgl_vendor": vendor,
         "webgl_renderer": renderer,
         "fonts": _sample_fonts(os_name, rng),
-        "hardware_concurrency": rng.choice(_HARDWARE_CONCURRENCY_POOL),
-        "device_memory": rng.choice(_DEVICE_MEMORY_POOL),
+        "hardware_concurrency": cores,
+        "device_memory": memory,
         "touch_points": 0,
         "color_depth": 24,
         "proxy": None,
         "canvas_seed": secrets.token_hex(8),
+        "engine": "patchright" if engine == "chromium" else "camoufox",
     }
     assert set(persona) == set(PERSONA_KEYS), "persona key contract drift"
+    # Overrides are checked, not blindly merged (M2): unknown keys
+    # (typos that would silently do nothing) and ill-typed core
+    # fields raise instead of producing an incoherent persona.
+    unknown = set(overrides) - _KNOWN_OVERRIDE_FIELDS
+    if unknown:
+        raise ValueError("unknown persona override field(s): %s"
+                         % ", ".join(sorted(unknown)))
+    for key in ("screen", "viewport"):
+        if key in overrides:
+            value = overrides[key]
+            if not isinstance(value, dict) or not value.get("width") \
+                    or not value.get("height"):
+                raise ValueError(
+                    "override %s must be {width, height}" % key)
+    if "fonts" in overrides and not isinstance(overrides["fonts"], list):
+        raise ValueError("override fonts must be a list")
+    if "hardware_concurrency" in overrides and (
+            isinstance(overrides["hardware_concurrency"], bool)
+            or not isinstance(overrides["hardware_concurrency"], int)):
+        raise ValueError("override hardware_concurrency must be int")
     persona.update(overrides)
     return persona

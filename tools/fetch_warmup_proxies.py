@@ -30,18 +30,18 @@ def main() -> int:
 
     from src.proxy.manager import ProxyManager
 
+    # Country filter goes to the fetcher, not after --limit: filtering
+    # afterwards could print 0 even when matching proxies exist.
+    countries = [args.country.strip().upper()] if args.country else None
     try:
-        proxies = ProxyManager().fetch_warmup_proxies(limit=args.limit)
+        proxies = ProxyManager().fetch_warmup_proxies(
+            limit=args.limit, countries=countries)
     except ImportError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except ConnectionError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-
-    if args.country:
-        cc = args.country.strip().upper()
-        proxies = [p for p in proxies if p["country"] == cc]
 
     if not proxies:
         print("no warm-up proxies returned")
@@ -50,9 +50,9 @@ def main() -> int:
     print(f"{len(proxies)} warm-up proxies (warm-up tier only — "
           "never for real Gmail sessions):")
     for p in proxies:
-        print(f"  {p['type']:7} {p['host']:>18}:{p['port']:<5} "
-              f"country={p['country'] or '?':3} "
-              f"latency={p['latency_ms']}ms anon={p['anonymity'] or '?'}")
+        print(f"  {p.get('type', '?'):7} {p.get('host', '?'):>18}:{p.get('port', '?'):<5} "
+              f"country={p.get('country') or '?':3} "
+              f"latency={p.get('latency_ms')}ms anon={p.get('anonymity') or '?'}")
     return 0
 
 

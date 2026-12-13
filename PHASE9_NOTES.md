@@ -1,5 +1,8 @@
 # Phase 9 — Chromium Core Evaluation — Notes
 
+> **Historical build notes (Oct 2026).** States described here (stubs, limits, counts) are superseded by later work — see README.md / SECURITY.md / git log for current behaviour.
+
+
 **Date:** 2026-10-08
 **Verdict: GO** — Patchright integrated as second engine alongside Camoufox.
 

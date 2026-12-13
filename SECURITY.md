@@ -9,7 +9,7 @@ Sensitive values at rest are encrypted with a single **master Fernet key**
 |---|---|
 | Key file | `<data home>/.master.key` — mode `0600` (owner read/write only) |
 | Data home | `ANTIDETECT_HOME` when set; else legacy `~/.antidetect-browser` when it exists; else `~/.antidetect` (see `src/paths.py`) |
-| Encrypted values | Proxy auth passwords, stored as `"enc:" + <Fernet token>` in the `proxies` table of `proxies.db` |
+| Encrypted values | Field-level (Phase 4): proxy passwords + `change_ip_url`, pending `cookie_json`, TOTP secrets, webhook secrets, secret-shaped settings — stored as `"enc:" + <Fernet token>` (see "At-rest encryption scope" below) |
 | Marker | `enc:` prefix — values without it are treated as legacy plaintext and never passed through decryption |
 | Dashboard secrets | The dashboard session-signing secret (`.session.key`) and the users DB (`users.db`, pbkdf2_sha256 password hashes) live in the same data home but are **independent** of the master key |
 
@@ -56,8 +56,9 @@ python -m src.cli profile launch --name <one profile>   # proxy auth still works
 ```
 
 Keep `.master.key.bak` until you are confident the new key works everywhere,
-then delete it — while it exists, the old key can still decrypt the rotated
-data.
+then delete it. Note the backup holds the OLD key: after a successful
+rotation it can no longer decrypt the rotated data — it only helps if the
+rotation was interrupted or the key file was swapped too early.
 
 ### Manual procedure (no CLI)
 
@@ -98,3 +99,73 @@ EOF
 Store the new key in your password manager / vault before rotating. If the
 key was ever pasted into chat, a ticket, or a log, treat it as exposed:
 rotate immediately and delete the exposed copy.
+
+## Phase 4 (debug 2026-12-12): field-level encryption, roles, agent guard
+
+### At-rest encryption scope (D5/C19) — vault decision
+Encrypted with the master key (`enc:` Fernet): proxy passwords (store
++ persona copy + `change_ip_url`), pending `cookie_json`, TOTP
+secrets, webhook secrets, secret-shaped settings (AdsPower key,
+backup password). Existing plaintext rows migrate in place on first
+open; legacy plaintext still reads (reversible-read), undecryptable
+values surface as unreadable, never as the ciphertext. **Decision:**
+field-level encryption, not a full encrypted-vault UX — this is a
+single-user local install; a vault password prompt would add lockout
+risk to every profile/login while the key file already sits beside
+the DBs. Field encryption protects a copied/leaked DB; it does not
+protect against an attacker who can read both DB and `.master.key`.
+Revisit if the dashboard is ever exposed beyond the local machine.
+
+### Roles (D4/D7/D8) — safe default
+Admin: everything, including reading stored secrets. Member:
+operator — create/launch/edit, but cannot read stored secrets
+(proxy password, cookie payload, TOTP, backup password) or run
+admin actions (users, restore, cookie export/import, migration
+apply). Viewer: read-only and trimmed (no users/activity/backups/
+analytics/trash/relays/preferences). If a team member must operate
+accounts end-to-end (TOTP codes, cookie export), promote them to
+admin — there is deliberately no middle trusted tier. Password
+change (`POST /api/me/password`) revokes all other sessions;
+logout revokes its token; login throttles after 5 failures per
+IP+username (60 s). The seeded admin password is printed once and
+never written to disk; `.admin_seed` is a marker only.
+
+### Agent guard (D3) — decision point
+Authorized drive agents keep FULL access including `eval` (operator
+rule). What changed: agent navigation to loopback/private/link-local/
+metadata hosts is blocked by default, including via eval/click
+redirects (landed-URL check parks the page on `about:blank`), so an
+agent cannot be steered into the dashboard's own origin or the LAN.
+Set `ANTIDETECT_AGENT_ALLOW_PRIVATE=1` only if a legitimate agent
+workflow must browse private-network pages. DNS rebinding via a
+public hostname is not solved at this layer.
+
+### Cookie payload, clone, backup honesty
+`cookie_json` is a pending session: it applies at first launch and
+clears. Default profile export excludes it; `include_cookies`
+(admin) warns it is a plaintext credential. Copy/clone always mints
+a fresh fingerprint identity, copies no session/TOTP/extensions,
+and shares the source proxy only on explicit opt-in. An
+undecryptable backup password pauses backups with an error — never
+a silent plaintext downgrade. TOTP secrets never travel in
+export/backup/clone; results say `totp_carried: false`.
+
+
+### AdsPower-compat facade residual (D15) + CSRF (D16)
+The facade is opt-in (default OFF), loopback-client + loopback-Host
+gated, and Origin-checked — but while it is ON, any local process
+or any web page that can reach loopback has full profile control
+with no credential: that is the AdsPower ecosystem contract, not a
+bug we can patch without breaking compat tools. Keep it off except
+while a compat tool is actively driving profiles. Dashboard API
+mutations are cookie-authenticated with SameSite=lax plus an
+Origin==Host check (Phase 5); there is no per-form CSRF token —
+the Origin check plus SameSite is the documented mitigation for
+this local single-user dashboard. API keys (D9) no longer borrow a
+dashboard admin session: Bearer/compat requests carry an internal
+auth context honoured only on /api/v1/*, /mcp and the exact compat
+routes, and any dashboard cookie is stripped from those requests.
+Binary integrity (D13) re-hashes the executable and sibling
+payload libraries every launch; the manifest is unsigned and
+local, so it catches corruption/casual replacement, not an
+attacker who can rewrite both binary and manifest.

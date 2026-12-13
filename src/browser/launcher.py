@@ -99,41 +99,51 @@ def _clean_profile_cache(user_data_dir: str) -> None:
 
 
 def _clear_stale_locks(user_data_dir: str) -> None:
-    """Remove stale Firefox profile lock files left by crashed/killed instances.
+    """Remove stale Firefox profile lock files left by crashed instances.
 
-    When a browser process dies without cleaning up (kill, crash, force-stop),
-    ``parent.lock`` remains and the next launch exits immediately with code 0.
-    Only removes the lock when no camoufox/firefox process is currently running
-    to avoid corrupting a live profile.
+    L1: liveness is an EXACT profile-dir argument match (or a path
+    under it), normcased — the old substring match let profile
+    ``gta`` match a live ``gta2`` browser and could miss a live
+    owner on Windows case differences. ``.parentlock`` (the actual
+    Linux lock) is cleared too. Nothing is ever signalled here.
     """
-    lock_path = os.path.join(user_data_dir, "parent.lock")
-    if not os.path.exists(lock_path):
+    lock_names = ("parent.lock", "lock", ".parentlock")
+    if not any(os.path.exists(os.path.join(user_data_dir, n))
+               or os.path.islink(os.path.join(user_data_dir, n))
+               for n in lock_names):
         return
-    if not os.path.exists(lock_path):
-        return
-    print("[LOCK] found stale lock: %s" % lock_path)
-    # Check for any live browser process before touching the lock.
+    live = False
     try:
-        if os.name == "nt":
-            out = os.popen('tasklist /FI "IMAGENAME eq camoufox.exe" 2>nul').read()
-            live = "camoufox.exe" in out.lower()
-        else:
-            out = os.popen('pgrep -f "camoufox" 2>/dev/null').read()
-            live = bool(out.strip())
+        import psutil
+        needle = os.path.normcase(os.path.normpath(user_data_dir))
+        for proc in psutil.process_iter(["pid", "cmdline"]):
+            if proc.info["pid"] == os.getpid():
+                continue
+            for part in proc.info.get("cmdline") or []:
+                candidate = os.path.normcase(
+                    os.path.normpath(str(part).strip('"')))
+                if candidate == needle or candidate.endswith(
+                        "=" + needle) or candidate.startswith(
+                        needle + os.sep):
+                    live = True
+                    break
+            if live:
+                break
     except Exception as exc:
         print("[LOCK] process check failed: %s" % exc)
-        live = True  # be conservative: don't touch the lock if unsure
+        live = True  # cannot prove no owner: keep the lock
     if live:
-        print("[LOCK] browser process still running; keeping lock")
+        print("[LOCK] browser for this profile still running; "
+              "keeping lock")
         return
-    for name in ("parent.lock", "lock"):
-        p = os.path.join(user_data_dir, name)
+    for name in lock_names:
+        path = os.path.join(user_data_dir, name)
         try:
-            if os.path.islink(p) or os.path.isfile(p):
-                os.remove(p)
-                print("[LOCK] removed stale lock: %s" % p)
+            if os.path.islink(path) or os.path.isfile(path):
+                os.remove(path)
+                print("[LOCK] removed stale lock: %s" % path)
         except OSError as exc:
-            print("[LOCK] could not remove %s: %s" % (p, exc))
+            print("[LOCK] could not remove %s: %s" % (path, exc))
 
 
 def _fix_broken_search_engine(user_data_dir: str) -> None:
@@ -151,7 +161,37 @@ def _fix_broken_search_engine(user_data_dir: str) -> None:
     Does NOT touch cookies, logins, history, or other profile data.
     """
     import json
-    # Step 1: Remove corrupted search config to force rebuild.
+    dist_dir = os.path.join(user_data_dir, "distribution")
+    policies_file = os.path.join(dist_dir, "policies.json")
+    existing = {}
+    try:
+        with open(policies_file, encoding="utf-8") as fh:
+            loaded = json.load(fh)
+        if isinstance(loaded, dict):
+            existing = loaded
+    except Exception:
+        existing = {}
+    policies = dict(existing)
+    inner = dict(policies.get("policies") or {})
+    # L2: merge into any existing policies instead of clobbering
+    # them on every launch; write only when something changes.
+    inner["SearchEngines"] = {
+        "Add": [{
+            "Name": "Google",
+            "URLTemplate": "https://www.google.com/search?q={searchTerms}",
+            "Method": "GET",
+            "IconURL": "https://www.google.com/favicon.ico",
+            "Alias": "google",
+            "Description": "Google Search",
+        }],
+        "Default": "Google",
+        "Remove": (inner.get("SearchEngines") or {}).get("Remove", []),
+    }
+    inner["SearchSuggestEnabled"] = False
+    policies["policies"] = inner
+    if policies == existing:
+        return  # already installed; don't churn search config
+    # Remove corrupted search config once, when policy first lands.
     search_json = os.path.join(user_data_dir, "search.json.mozlz4")
     try:
         if os.path.isfile(search_json):
@@ -159,43 +199,15 @@ def _fix_broken_search_engine(user_data_dir: str) -> None:
             print("[SEARCH] removed search.json.mozlz4 (forcing rebuild)")
     except OSError:
         pass
-    # Step 2: Install Enterprise Policy to force Google search engine.
-    # policies.json in distribution/ overrides Firefox defaults.
-    dist_dir = os.path.join(user_data_dir, "distribution")
     try:
         os.makedirs(dist_dir, exist_ok=True)
-    except OSError:
-        return
-    policies_file = os.path.join(dist_dir, "policies.json")
-    policies = {
-        "policies": {
-            "SearchEngines": {
-                "Add": [
-                    {
-                        "Name": "Google",
-                        "URLTemplate": "https://www.google.com/search?q={searchTerms}",
-                        "Method": "GET",
-                        "IconURL": "https://www.google.com/favicon.ico",
-                        "Alias": "google",
-                        "Description": "Google Search"
-                    }
-                ],
-                "Default": "Google",
-                "Remove": []
-            },
-            # Disable search suggestions to avoid 127.0.0.1 lookups.
-            "SearchSuggestEnabled": False,
-        }
-    }
-    try:
-        with open(policies_file, "w", encoding="utf-8") as f:
-            json.dump(policies, f, indent=2)
+        with open(policies_file, "w", encoding="utf-8") as fh:
+            json.dump(policies, fh, indent=2)
         print("[SEARCH] installed Enterprise Policy (forced Google search)")
     except OSError as exc:
         print("[SEARCH] could not install policies: %s" % exc)
 
 
-# persona['os'] -> camoufox `os` kwarg value
 _OS_MAP = {
     "windows": "windows",
     "win": "windows",
@@ -256,11 +268,12 @@ def _normalize_geolocation(geo) -> dict:
 
 
 def _build_proxy_kwargs(proxy) -> dict:
-    """Build the camoufox ``proxy``/``block_webrtc`` kwargs.
+    """Build the camoufox ``proxy`` kwargs.
 
     ``proxy`` is the ProxyManager-style dict (``host``, ``port``,
     ``username``, ``password``, ``type``); returns ``{}`` when ``proxy`` is
-    falsy.
+    falsy. WebRTC handling is NOT decided here — it follows the
+    persona's ``webrtc_mode`` via :mod:`src.fingerprint.webrtc`.
     """
     if not proxy:
         return {}
@@ -270,13 +283,18 @@ def _build_proxy_kwargs(proxy) -> dict:
             f"unsupported proxy type {proxy.get('type')!r}; "
             f"expected one of {sorted(_PROXY_TYPES)}"
         )
-    server = f"{ptype}://{proxy['host']}:{proxy['port']}"
+    host = str(proxy["host"])
+    if ":" in host and not host.startswith("["):
+        host = "[%s]" % host  # IPv6 literal needs brackets (L3)
+    server = f"{ptype}://{host}:{proxy['port']}"
     opts = {"server": server}
+    if proxy.get("password") is not None and not proxy.get("username"):
+        raise ValueError("proxy password without username")
     if proxy.get("username"):
         opts["username"] = proxy["username"]
     if proxy.get("password") is not None:
         opts["password"] = proxy["password"]
-    return {"proxy": opts, "block_webrtc": True}
+    return {"proxy": opts}
 
 
 def _maxminddb_available() -> bool:
@@ -315,10 +333,13 @@ def _detect_from_real_ip() -> tuple:
         return None, None
 
 
-def build_launch_kwargs(persona: dict, headless: bool = False) -> dict:
+def build_launch_kwargs(persona: dict, headless: bool = False,
+                        pinned_fingerprint: dict = None) -> dict:
     """Build the keyword arguments for ``Camoufox(**kwargs)`` from a persona.
 
-    Pure function: performs no I/O and launches nothing.
+    NOTE (L4): not strictly pure — "based on IP" modes may do a
+    real-IP GeoIP lookup and effective-persona resolution. It
+    launches nothing.
 
     Args:
         persona: Persona dict with keys ``name``, ``os``, ``locale``,
@@ -326,6 +347,11 @@ def build_launch_kwargs(persona: dict, headless: bool = False) -> dict:
             ``timezone`` (optional). Other keys are ignored (see module
             docstring).
         headless: Passed through to camoufox.
+        pinned_fingerprint: The profile's pinned Camoufox identity
+            (see :mod:`src.fingerprints.pinned`); passed as
+            ``fingerprint=`` so the identity is stable across
+            launches. ``launch_profile`` always supplies it; direct
+            callers that omit it get a fresh draw per launch.
 
     Returns:
         Dict of kwargs ready for ``Camoufox(**kwargs)`` plus
@@ -340,10 +366,30 @@ def build_launch_kwargs(persona: dict, headless: bool = False) -> dict:
     name = persona["name"]
     kwargs = {
         "headless": headless,
-        # humanize disabled: was causing issues on Windows.
-        # Re-enable after basic launch is stable.
         "os": [_map_os(persona["os"])],
     }
+    # Pinned identity (plan #1): same device every launch. Geo fields
+    # are stripped from the pin, so geoip/locale/timezone below stay
+    # dynamic per launch.
+    if pinned_fingerprint:
+        kwargs["fingerprint"] = pinned_fingerprint
+        # Pinning is deliberate (plan #1); silence the vendored
+        # LeakWarning that polluted every launch log (A12).
+        kwargs["i_know_what_im_doing"] = True
+        # Present the pinned core count (Phase 2 / A6): without CPU
+        # affinity pinning Camoufox reports the host's snapped count
+        # (observed 4 vs pin 8), so dashboard != browser. Costs real
+        # CPU affinity; when pin cores exceed the host, the host
+        # count presents and identity health reports the drift.
+        kwargs["pin_cpu_cores"] = True
+    # Humanize (plan #13): per-profile flag. persona["humanize"] may
+    # be True (camoufox default max cursor-move time) or a number of
+    # seconds (max move duration). Default off: the old blanket
+    # disable cited undiagnosed Windows issues, so enabling is an
+    # explicit per-profile choice until the Windows PC gate passes.
+    humanize = persona.get("humanize")
+    if humanize:
+        kwargs["humanize"] = humanize
 
     locale = persona.get("locale")
     language_mode = (persona.get("language_mode") or "ip").lower()
@@ -387,14 +433,51 @@ def build_launch_kwargs(persona: dict, headless: bool = False) -> dict:
     elif not geoip_active and timezone:
         kwargs["timezone_id"] = timezone
 
+    # Location mode/permission wiring (E4): block provides no
+    # coordinates and no geoip derivation; custom uses the stored
+    # geolocation; ip derives from the exit (proxy geoip / real IP)
+    # and ignores stale stored coordinates. Permission is granted
+    # only on location_perm=allow ("ask" actually asks).
+    from src.fingerprint.effective import location_mode as _loc_mode
+    loc_mode = _loc_mode(persona)
     geo = persona.get("geolocation")
-    if geo:
+    if loc_mode in ("block", "custom"):
+        # geoip=False below must not kill IP-derived timezone/locale:
+        # resolve them explicitly from the effective persona instead
+        # of leaving them unset for a geoip that will not run.
+        if language_mode == "ip" or timezone_mode == "ip":
+            try:
+                from src.fingerprint.effective import (
+                    resolve_effective_persona)
+                _eff = resolve_effective_persona(persona)
+                if language_mode == "ip" and "locale" not in kwargs \
+                        and _eff.get("locale"):
+                    kwargs["locale"] = _eff["locale"]
+                if timezone_mode == "ip" \
+                        and "timezone_id" not in kwargs \
+                        and _eff.get("timezone"):
+                    kwargs["timezone_id"] = _eff["timezone"]
+            except Exception:
+                pass
+    if loc_mode == "block":
+        kwargs["geoip"] = False
+    elif loc_mode == "custom" and not geo:
+        # Custom with no coordinates: present none, never fall
+        # through to IP-derived location.
+        kwargs["geoip"] = False
+    elif loc_mode == "custom" and geo:
         kwargs["geoip"] = False
         kwargs["geolocation"] = _normalize_geolocation(geo)
-        # Playwright-native geolocation on launch_persistent_context; grant
-        # the permission up front so pages see it as allowed, like a real
-        # Firefox with a stored site grant.
-        kwargs["permissions"] = ["geolocation"]
+        if str(persona.get("location_perm") or "ask").lower() == "allow":
+            kwargs["permissions"] = ["geolocation"]
+    elif loc_mode == "ip" and geo and not proxy \
+            and not geoip_possible:
+        # No geoip possible: stored coordinates are the only
+        # location available; present them rather than nothing.
+        kwargs["geoip"] = False
+        kwargs["geolocation"] = _normalize_geolocation(geo)
+        if str(persona.get("location_perm") or "ask").lower() == "allow":
+            kwargs["permissions"] = ["geolocation"]
     elif proxy:
         # geoip=True makes Camoufox derive locale/timezone/geolocation
         # from the proxy's exit IP — but it needs the maxminddb package
@@ -405,6 +488,10 @@ def build_launch_kwargs(persona: dict, headless: bool = False) -> dict:
         else:
             print("[LAUNCH] maxminddb missing — launching without geoip "
                   "(run: pip install -r requirements.txt)")
+            # L4: surface the identity/exit mismatch, not just log it.
+            persona["_geoip_warning"] = (
+                "geoip unavailable (maxminddb missing): locale/"
+                "timezone may not match the proxy exit")
     elif (language_mode, timezone_mode).count("ip") and _maxminddb_available():
         # "Based on IP" with no proxy: derive locale/timezone from the
         # REAL IP via Camoufox geoip (public_ip lookup is non-fatal since
@@ -413,16 +500,19 @@ def build_launch_kwargs(persona: dict, headless: bool = False) -> dict:
     # else: neither proxy nor geolocation -> leave geoip unset entirely
 
     kwargs.update(_build_proxy_kwargs(proxy))
-    if not proxy:
-        kwargs["block_webrtc"] = False
+    # WebRTC policy from the persona's webrtc_mode (default "proxy":
+    # behind a proxy, WebRTC must never expose a non-proxy IP).
+    from src.fingerprint.webrtc import firefox_webrtc
+    block_webrtc, webrtc_prefs = firefox_webrtc(persona)
+    kwargs["block_webrtc"] = block_webrtc
 
     kwargs["persistent_context"] = True
     kwargs["user_data_dir"] = os.path.join(_profile_root(), name)
-    # NOTE: Do NOT pass our DB fingerprint dict to Camoufox.
-    # Camoufox generates its own strong fingerprints internally from
-    # BrowserForge. Passing a custom dict causes:
-    # '"Other" fingerprints are not supported in Camoufox.'
-    # Our fingerprint dict is for display/tracking in the dashboard.
+    # NOTE: Do NOT pass our DB persona dict to Camoufox as a
+    # fingerprint — it is flat persona fields, not an fpgen identity,
+    # and Camoufox rejects non-Firefox shapes. The pinned identity
+    # (drawn by camoufox's own generate_fingerprint, persisted in the
+    # profile dir) is the only fingerprint= we pass.
     # FIX: Force working search engine. Camoufox's default search points
     # to 127.0.0.1 (broken). Explicitly set Google as default.
     kwargs["firefox_user_prefs"] = {
@@ -447,6 +537,27 @@ def build_launch_kwargs(persona: dict, headless: bool = False) -> dict:
         # fresh profile (no session) still opens the homepage above.
         "browser.startup.page": 3,
     }
+    kwargs["firefox_user_prefs"].update(webrtc_prefs)
+    if persona.get("hardware_acceleration") is False:
+        kwargs["firefox_user_prefs"]["layers.acceleration.disabled"] = True
+        kwargs["firefox_user_prefs"]["gfx.webrender.all"] = False
+    if persona.get("restore_tabs") is False:
+        # Homepage only; do not restore the previous Firefox session.
+        kwargs["firefox_user_prefs"]["browser.startup.page"] = 1
+    if proxy:
+        # Phase 3 / B2: Firefox bypasses the proxy for loopback by
+        # default (network.proxy.no_proxies_on) — a profile page
+        # could reach the dashboard/local services direct and keep
+        # browsing loopback after relay death, masking it. Clear
+        # the bypass and allow hijacking localhost so loopback
+        # destinations go through the proxy (and fail closed with
+        # it) like every other destination.
+        kwargs["firefox_user_prefs"]["network.proxy.no_proxies_on"] = ""
+        kwargs["firefox_user_prefs"][
+            "network.proxy.allow_hijacking_localhost"] = True
+    # Desktop touch=0 at the pref layer too (the pin already forces
+    # navigator.maxTouchPoints=0; this keeps DOM touch events off).
+    kwargs["firefox_user_prefs"].setdefault("dom.w3c_touch_events.enabled", 0)
     return kwargs
 
 
@@ -475,6 +586,7 @@ class LaunchedProfile:
         self._page = page
         self._closed = False
         self._relay = None  # LocalProxyRelay, set by launch_profile
+        self._relay_recorded = False
         self._user_data_dir = getattr(camoufox, "_user_data_dir", None)
 
     @property
@@ -489,14 +601,19 @@ class LaunchedProfile:
         return self._browser
 
     def close(self):
-        """Close the profile cleanly: tears down the context and the
-        Camoufox Playwright session. Safe to call more than once."""
+        """Close the profile cleanly. Returns True when teardown
+        completed; False (retryable) when Camoufox exit raised —
+        Phase 3 / B10: the old close set ``_closed`` first and let
+        ``__exit__`` raise past the relay stop/cache cleanup, so a
+        failed close leaked the relay and could never be retried.
+        Relay stop always runs; cache cleaning runs only when
+        browser exit is proven (never under a possibly-live
+        Firefox profile)."""
         if self._closed:
-            return
-        self._closed = True
-        # Persist open tabs (tabs.json) BEFORE tearing anything down,
-        # so the next launch can restore them. Best-effort: the helper
-        # swallows all failures, close() must never break.
+            return True
+        from src.proxy.relay import stop_relay_monitor
+        stop_relay_monitor(self)
+        # Persist open tabs (tabs.json) BEFORE tearing anything down.
         try:
             from src.browser.tabs import snapshot_tabs
             snapshot_tabs(self._browser, self._user_data_dir)
@@ -506,21 +623,39 @@ class LaunchedProfile:
             self._page.close()
         except Exception:
             pass
-        # Camoufox.__exit__ closes the context/browser and stops the
-        # Playwright session, preventing event-loop leaks in this thread.
-        self._camoufox.__exit__(None, None, None)
-        # Stop the local authenticated-SOCKS relay, if one was started.
-        if self._relay is not None:
-            try:
-                self._relay.stop()
-            except Exception:
-                pass
-            self._relay = None
-        # Clean cache to save disk space (keeps logins intact).
+        exit_ok = True
+        try:
+            self._camoufox.__exit__(None, None, None)
+        except Exception as exc:
+            exit_ok = False
+            self._close_error = "%s: %s" % (type(exc).__name__, exc)
+            print("[CLOSE] camoufox exit failed (retryable): %s" % exc,
+                  flush=True)
+        finally:
+            if self._relay is not None:
+                if not self._relay_recorded:
+                    self._relay_recorded = True  # M16: never twice
+                    try:
+                        from src.proxy.sticky import record_relay_traffic
+                        record_relay_traffic(
+                            getattr(self, "_proxy_name", None),
+                            self._relay)
+                    except Exception:
+                        pass
+                try:
+                    self._relay.stop()
+                except Exception:
+                    pass
+                if exit_ok:
+                    self._relay = None
+        if not exit_ok:
+            return False
+        self._closed = True
         try:
             _clean_profile_cache(self._user_data_dir)
         except Exception:
             pass
+        return True
 
     def __enter__(self):
         return self
@@ -557,7 +692,8 @@ def ensure_browser_binary() -> bool:
         camoufox_path(download_if_missing=True)
     except Exception:
         pass
-    # Also ensure the fpgen fingerprint model is in place.
+    if not browser_binary_present():
+        return False  # L7: don't ensure fpgen for a missing binary
     try:
         from camoufox.fpgen_model import ensure_fpgen_model
         ensure_fpgen_model()
@@ -623,6 +759,161 @@ def installed_firefox_version():
     return None
 
 
+
+def _prepare_launch_kwargs(persona: dict, headless: bool = False) -> dict:
+    """Gate + pin + build kwargs for a Camoufox launch.
+
+    Order matters: the two-tier validator gate (plan #9) runs on the
+    persona as passed (post-geosync) BEFORE anything launches, then
+    the pinned identity (plan #1) is ensured in the profile dir and
+    threaded into the kwargs. A pinning failure is loud, never a
+    silent fall back to a fresh identity per launch.
+    """
+    # Gate on the EFFECTIVE persona (A3): ip-mode stale stored
+    # locale derives from the timezone/exit and must not hard-block.
+    # Camoufox geoip resolves the actual exit at launch below.
+    from src.fingerprint.effective import resolve_effective_persona
+    from src.fingerprints.validator import enforce_launch_gate
+    enforce_launch_gate(resolve_effective_persona(persona))
+    user_data_dir = os.path.join(_profile_root(), persona["name"])
+    os.makedirs(user_data_dir, exist_ok=True)
+    from src.fingerprints.pinned import (
+        draw_identity, ensure_pinned_identity)
+    if persona.get("random_fingerprint"):
+        # Wired (E4): fresh identity in memory each launch; the
+        # saved pin, cookies and logins are untouched.
+        pinned = draw_identity(persona.get("os") or "windows",
+                               persona=persona)
+        print("[IDENTITY] profile '%s': random_fingerprint on — "
+              "fresh in-memory identity this launch"
+              % persona.get("name"), flush=True)
+    else:
+        pinned = ensure_pinned_identity(
+            user_data_dir, persona.get("os") or "windows",
+            persona=persona)
+    # Binary integrity (#22): loud failure on a tampered binary.
+    try:
+        from src.security.binary_integrity import verify_binary
+        _v = verify_binary("camoufox")
+        if _v.get("status") == "mismatch":
+            raise RuntimeError(_v.get("remedy") or
+                               "browser executable hash mismatch")
+    except ImportError:
+        pass
+    kwargs = build_launch_kwargs(persona, headless=headless,
+                                 pinned_fingerprint=pinned)
+    # Extensions that actually load (#8): extracted addon dirs.
+    # ext_mode=none is wired (E4): no addons load.
+    try:
+        from src.extensions.manager import enabled_extension_resolution
+        if str(persona.get("ext_mode") or "").lower() == "none":
+            addons, ext_errors = [], []
+        else:
+            addons, ext_errors = enabled_extension_resolution(
+                persona["name"], engine="camoufox")
+        persona["_extension_errors"] = ext_errors
+        if addons:
+            kwargs["addons"] = addons
+    except Exception as exc:
+        print("[EXT] profile '%s': extension resolution failed: %s"
+              % (persona.get("name"), exc), flush=True)
+        persona["_extension_error"] = str(exc)
+    return kwargs
+
+
+
+def _identity_health(page, persona, user_data_dir):
+    """Read back the presented Camoufox identity vs the pin (A6/A7).
+
+    Compares UA/platform/screen/cores/touch against the pinned
+    display fields; language/timezone are recorded as observed
+    (geoip derives them per launch). Returns a health dict the
+    dashboard surfaces; never raises.
+    """
+    # L12: a still-loading restored page reads back false drift;
+    # settle briefly (bounded, best-effort) before reading.
+    try:
+        if hasattr(page, "wait_for_load_state"):
+            page.wait_for_load_state("domcontentloaded", timeout=3000)
+    except Exception:
+        pass
+    try:
+        observed = page.evaluate("""() => ({
+            userAgent: navigator.userAgent,
+            platform: navigator.platform,
+            hardwareConcurrency: navigator.hardwareConcurrency,
+            maxTouchPoints: navigator.maxTouchPoints,
+            language: navigator.language,
+            languages: Array.from(navigator.languages || []),
+            timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+            screenWidth: screen.width,
+            screenHeight: screen.height,
+            webdriver: navigator.webdriver,
+        })""")
+    except Exception as exc:
+        return {"observed": None, "drift": {}, "status": "failed",
+                "error": str(exc), "errors": [str(exc)]}
+    drift = {}
+    try:
+        from src.fingerprints.pinned import pinned_display_fields
+        pin = pinned_display_fields(user_data_dir) or {}
+    except Exception:
+        pin = {}
+    if persona.get("random_fingerprint"):
+        pin = {}  # in-memory identity; nothing pinned to compare
+    expected = {
+        "userAgent": pin.get("user_agent"),
+        "platform": pin.get("platform"),
+        "hardwareConcurrency": pin.get("hardware_concurrency"),
+        "maxTouchPoints": 0,
+        "screenWidth": (pin.get("screen") or {}).get("width"),
+        "screenHeight": (pin.get("screen") or {}).get("height"),
+    }
+    for field, want in expected.items():
+        if want is None:
+            continue
+        got = observed.get(field)
+        if got != want:
+            drift[field] = {"expected": want, "observed": got}
+    if observed.get("webdriver"):
+        drift["webdriver"] = {"expected": False,
+                              "observed": observed.get("webdriver")}
+    return {"observed": observed, "drift": drift,
+            "status": "drift" if drift else "ok", "errors": []}
+
+
+def _browser_dead(context) -> bool:
+    """True when no live page remains (M10 startup death check)."""
+    try:
+        pages = list(context.pages)
+    except Exception:
+        return True
+    if not pages:
+        return True
+    def _closed(page):
+        try:
+            return bool(page.is_closed())
+        except Exception:
+            return bool(getattr(page, "closed", False))
+    return all(_closed(page) for page in pages)
+
+
+def _finalize_health(health, persona):
+    """Merge extension/geoip honesty into identity health (M5/L4)."""
+    try:
+        from src.extensions.manager import apply_extension_health
+        health = apply_extension_health(health, persona)
+    except Exception:
+        pass
+    warning = persona.get("_geoip_warning") \
+        if isinstance(persona, dict) else None
+    if warning:
+        health.setdefault("errors", []).append(warning)
+        if health.get("status") == "ok":
+            health["status"] = "drift"
+    return health
+
+
 def launch_profile(persona: dict, headless: bool = False) -> LaunchedProfile:
     """Launch a browser for a persona and return a :class:`LaunchedProfile`.
 
@@ -646,7 +937,10 @@ def launch_profile(persona: dict, headless: bool = False) -> LaunchedProfile:
             the user's machine by ``setup_browser.py``) or the launch
             otherwise fails.
     """
-    kwargs = build_launch_kwargs(persona, headless=headless)
+    # Phase 3 / B5+B12: sticky pin / fresh store proxy drives launch.
+    from src.proxy.sticky import resolve_launch_persona
+    persona = resolve_launch_persona(persona)
+    kwargs = _prepare_launch_kwargs(persona, headless=headless)
     os.makedirs(kwargs["user_data_dir"], exist_ok=True)
     _clear_stale_locks(kwargs["user_data_dir"])
     _fix_broken_search_engine(kwargs["user_data_dir"])
@@ -661,7 +955,9 @@ def launch_profile(persona: dict, headless: bool = False) -> LaunchedProfile:
     print("[LAUNCH] user_data_dir=%s" % kwargs.get("user_data_dir"))
     # Log kwargs (redact sensitive).
     safe_kwargs = {k: v for k, v in kwargs.items()
-                   if k not in ("proxy",)}
+                   if k not in ("proxy", "fingerprint")}
+    if kwargs.get("fingerprint"):
+        safe_kwargs["fingerprint"] = "<pinned>"
     if kwargs.get("proxy"):
         safe_kwargs["proxy"] = {"server": kwargs["proxy"].get("server", "?"),
                                 "username": "***" if kwargs["proxy"].get("username") else None}
@@ -678,32 +974,12 @@ def launch_profile(persona: dict, headless: bool = False) -> LaunchedProfile:
         print("[LAUNCH] authenticated socks proxy relayed via "
               "127.0.0.1:%s" % relay.port)
     camoufox = Camoufox(**kwargs)
-    # List Firefox processes BEFORE launch (to detect stale ones).
-    try:
-        if os.name == "nt":
-            out = os.popen('tasklist /FI "IMAGENAME eq firefox.exe" 2>nul').read()
-            print("[LAUNCH] firefox.exe processes before: %s" %
-                  ("found" if "firefox.exe" in out.lower() else "none"))
-            out2 = os.popen('tasklist /FI "IMAGENAME eq camoufox.exe" 2>nul').read()
-            print("[LAUNCH] camoufox.exe processes before: %s" %
-                  ("found" if "camoufox.exe" in out2.lower() else "none"))
-    except Exception:
-        pass
     try:
         browser = camoufox.__enter__()
     except Exception:
         if relay is not None:
             relay.stop()
         raise
-    # List Firefox processes AFTER launch.
-    try:
-        if os.name == "nt":
-            out = os.popen('tasklist /FI "IMAGENAME eq firefox.exe" 2>nul').read()
-            # Count processes.
-            count = out.lower().count("firefox.exe")
-            print("[LAUNCH] firefox.exe processes after: %d" % count)
-    except Exception:
-        pass
     # Log process details.
     try:
         proc = browser.process if hasattr(browser, "process") else None
@@ -756,7 +1032,24 @@ def launch_profile(persona: dict, headless: bool = False) -> LaunchedProfile:
                     page.goto("about:blank", timeout=5000)
             except Exception:
                 pass
-            # Close any extra restored tabs.
+            # Close any extra restored tabs — but first preserve
+            # their URLs into tabs.json (Phase 3 / B9: native
+            # Firefox session state tabs.json may not contain was
+            # destroyed here). Loopback/dashboard tabs are not
+            # preserved.
+            try:
+                from src.browser.tabs import (
+                    collect_tab_urls, load_saved_tabs, save_tabs)
+                extra_urls = [u for u in collect_tab_urls(existing[1:])
+                              if "127.0.0.1" not in u
+                              and "localhost" not in u]
+                if extra_urls:
+                    merged = list(dict.fromkeys(
+                        load_saved_tabs(kwargs["user_data_dir"])
+                        + extra_urls))
+                    save_tabs(kwargs["user_data_dir"], merged)
+            except Exception:
+                pass
             for extra in existing[1:]:
                 try:
                     # Also check extras for 127.0.0.1 before closing.
@@ -779,10 +1072,7 @@ def launch_profile(persona: dict, headless: bool = False) -> LaunchedProfile:
         except Exception:
             pass
         # NOTE: Camoufox intentionally disables address bar search
-        # (points to 127.0.0.1 for privacy). This is beneficial for
-        # anti-detect use - prevents search engine tracking.
-        # Users should search via Google homepage (set as startup page).
-            print("[SEARCH] monitor setup failed: %s" % e)
+        # (points to 127.0.0.1 for privacy).
     except Exception:
         camoufox.__exit__(None, None, None)
         if relay is not None:
@@ -790,7 +1080,35 @@ def launch_profile(persona: dict, headless: bool = False) -> LaunchedProfile:
         raise
     lp = LaunchedProfile(camoufox, browser, page)
     lp._relay = relay
+    lp._proxy_name = (persona.get("proxy") or {}).get("name")
     lp._user_data_dir = kwargs["user_data_dir"]
+    # M9: attach/readback failures must not leak browser+relay.
+    try:
+        from src.proxy.relay import attach_relay_monitor
+        attach_relay_monitor(lp)
+        lp.identity_health = _finalize_health(
+            _identity_health(page, persona, kwargs["user_data_dir"]),
+            persona)
+    except Exception:
+        try:
+            lp.close()
+        except Exception:
+            pass
+        raise
+    lp.readback = lp.identity_health
+    print("[IDENTITY] profile '%s': status=%s drift=%s"
+          % (persona.get("name"), lp.identity_health.get("status"),
+             list((lp.identity_health.get("drift") or {}).keys())),
+          flush=True)
+    # Pending cookie_json (create/edit/import) applies on first
+    # launch then clears — main launch too, not only shared/sync.
+    try:
+        from src.cookies.manager import apply_pending_cookie_json
+        pending = apply_pending_cookie_json(persona, browser, "camoufox")
+        if pending is not None:
+            lp.pending_cookie_apply = pending
+    except Exception as exc:
+        print("[LAUNCH] pending cookie apply failed: %s" % exc)
     # Open the profile's startup URLs, then restore the tabs saved by
     # the previous session's close() (tabs.json). The helper swallows
     # per-URL navigation errors — a dead URL never fails the launch —
@@ -799,11 +1117,22 @@ def launch_profile(persona: dict, headless: bool = False) -> LaunchedProfile:
         from src.browser.tabs import open_startup_and_saved_tabs
         first_page = open_startup_and_saved_tabs(
             browser, page, persona.get("startup_urls"),
-            user_data_dir=kwargs["user_data_dir"])
+            user_data_dir=kwargs["user_data_dir"],
+            restore_tabs=persona.get("restore_tabs"))
         if first_page is not None:
             lp._page = first_page
     except Exception as exc:
         print("[LAUNCH] startup tabs failed: %s" % exc)
+    if _browser_dead(browser):
+        # M10: never return a dead browser as a successful launch.
+        try:
+            lp.close()
+        except Exception:
+            pass
+        raise RuntimeError(
+            "browser died during startup (no live pages); "
+            "relay=%s" % (relay.death_state() if relay is not None
+                          else "none"))
     return lp
 
 
@@ -816,11 +1145,13 @@ class SharedBrowser:
     and is stopped by whoever entered it. See :func:`launch_profile_on`.
     """
 
-    def __init__(self, browser, page):
+    def __init__(self, browser, page, user_data_dir=None):
         self._browser = browser
         self._page = page
         self._closed = False
         self._relay = None  # LocalProxyRelay, set by launch_profile_on
+        self._relay_recorded = False
+        self._user_data_dir = user_data_dir
 
     @property
     def page(self):
@@ -833,21 +1164,50 @@ class SharedBrowser:
         return self._browser
 
     def close(self):
-        """Close this browser context only. Safe to call more than once."""
+        """Close this browser context only. Safe to call more than
+        once; returns True when teardown completed. Phase 3 / B9:
+        snapshots tabs like every other wrapper (sync sessions used
+        to lose them); relay stop runs in finally (B10)."""
         if self._closed:
-            return
-        self._closed = True
-        for fn in (self._page.close, self._browser.close):
-            try:
-                fn()
-            except Exception:
-                pass
-        if self._relay is not None:
-            try:
-                self._relay.stop()
-            except Exception:
-                pass
-            self._relay = None
+            return True
+        from src.proxy.relay import stop_relay_monitor
+        stop_relay_monitor(self)
+        try:
+            from src.browser.tabs import snapshot_tabs
+            snapshot_tabs(self._browser, self._user_data_dir)
+        except Exception:
+            pass
+        # M16: page.close failure alone never wedges close forever;
+        # context close decides (Camoufox close model).
+        try:
+            self._page.close()
+        except Exception:
+            pass
+        ok = True
+        try:
+            self._browser.close()
+        except Exception as exc:
+            ok = False
+            self._close_error = "%s: %s" % (type(exc).__name__, exc)
+        finally:
+            if self._relay is not None:
+                if not self._relay_recorded:
+                    self._relay_recorded = True
+                    try:
+                        from src.proxy.sticky import record_relay_traffic
+                        record_relay_traffic(
+                            getattr(self, "_proxy_name", None),
+                            self._relay)
+                    except Exception:
+                        pass
+                try:
+                    self._relay.stop()
+                except Exception:
+                    pass
+                if ok:
+                    self._relay = None
+        self._closed = ok
+        return ok
 
     def __enter__(self):
         return self
@@ -878,8 +1238,13 @@ def launch_profile_on(playwright, persona: dict, headless: bool = False) -> Shar
     """
     from camoufox.sync_api import NewBrowser
 
-    kwargs = build_launch_kwargs(persona, headless=headless)
+    from src.proxy.sticky import resolve_launch_persona
+    persona = resolve_launch_persona(persona)
+    kwargs = _prepare_launch_kwargs(persona, headless=headless)
     os.makedirs(kwargs["user_data_dir"], exist_ok=True)
+    # M12 parity with launch_profile: stale locks + search fix.
+    _clear_stale_locks(kwargs["user_data_dir"])
+    _fix_broken_search_engine(kwargs["user_data_dir"])
     # Same authenticated-SOCKS relay as launch_profile (see there).
     relay = None
     from src.proxy.relay import needs_relay, relay_for
@@ -896,6 +1261,24 @@ def launch_profile_on(playwright, persona: dict, headless: bool = False) -> Shar
         existing = browser.pages
         if existing:
             page = existing[0]
+            try:
+                if "127.0.0.1" in (page.url or ""):
+                    page.goto("about:blank", timeout=5000)
+            except Exception:
+                pass
+            try:
+                from src.browser.tabs import (
+                    collect_tab_urls, load_saved_tabs, save_tabs)
+                extra_urls = [u for u in collect_tab_urls(existing[1:])
+                              if "127.0.0.1" not in u
+                              and "localhost" not in u]
+                if extra_urls:
+                    save_tabs(kwargs["user_data_dir"], list(
+                        dict.fromkeys(
+                            load_saved_tabs(kwargs["user_data_dir"])
+                            + extra_urls)))
+            except Exception:
+                pass
             for extra in existing[1:]:
                 try:
                     extra.close()
@@ -911,6 +1294,47 @@ def launch_profile_on(playwright, persona: dict, headless: bool = False) -> Shar
         if relay is not None:
             relay.stop()
         raise
-    shared = SharedBrowser(browser, page)
+    shared = SharedBrowser(browser, page,
+                           user_data_dir=kwargs["user_data_dir"])
     shared._relay = relay
+    shared._proxy_name = (persona.get("proxy") or {}).get("name")
+    try:
+        from src.proxy.relay import attach_relay_monitor
+        attach_relay_monitor(shared)
+        shared.identity_health = _finalize_health(
+            _identity_health(page, persona, kwargs["user_data_dir"]),
+            persona)
+    except Exception:
+        try:
+            shared.close()
+        except Exception:
+            pass
+        raise
+    shared.readback = shared.identity_health
+    try:
+        from src.cookies.manager import apply_pending_cookie_json
+        pending = apply_pending_cookie_json(persona, browser, "camoufox")
+        if pending is not None:
+            shared.pending_cookie_apply = pending
+    except Exception:
+        pass
+    # M12: startup URLs + saved tabs, same as launch_profile
+    # (Patchright sync already honored them; Camoufox sync didn't).
+    try:
+        from src.browser.tabs import open_startup_and_saved_tabs
+        first_page = open_startup_and_saved_tabs(
+            browser, page, persona.get("startup_urls"),
+            user_data_dir=kwargs["user_data_dir"],
+            restore_tabs=persona.get("restore_tabs"))
+        if first_page is not None:
+            shared._page = first_page
+    except Exception as exc:
+        print("[LAUNCH] startup tabs failed: %s" % exc)
+    if _browser_dead(browser):
+        try:
+            shared.close()
+        except Exception:
+            pass
+        raise RuntimeError("browser died during startup "
+                           "(no live pages)")
     return shared

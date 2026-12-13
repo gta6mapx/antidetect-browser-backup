@@ -1,80 +1,141 @@
-"""Tests for session-status logic (1000-profile session health)."""
+"""Tests for session-status logic (1000-profile session health).
+
+These call the REAL route endpoint (the server's _session_status_for
+closure via GET /api/profiles/{name}/session-status), not a mirror
+copy of the logic pasted into the test file. The previous mirror had
+already diverged: it returned "never" for unknown profiles (real:
+404), "healthy" for any >1KB cookies.sqlite (real: "no_gmail" when
+no Google session cookies), so it passed regardless of server
+behaviour. The Google-session audit is stubbed at its module seam
+(src.session.audit.google_session_cookies, imported inside the
+endpoint) so healthy/no_gmail are deterministic offline; everything
+else — profile lookup, dir handling, size/age logic — is real.
+"""
 import os
+import shutil
 import time
 
 import pytest
 
 
 @pytest.fixture()
-def home(tmp_path, monkeypatch):
+def gui(tmp_path, monkeypatch):
     monkeypatch.setenv("ANTIDETECT_HOME", str(tmp_path))
     import importlib
     import src.paths as paths
     importlib.reload(paths)
-    return paths
-
-
-def _status_for(paths, name):
-    """Mirror of the server's _session_status_for (logic test)."""
-    safe = "".join(c if (c.isalnum() or c in "-_") else "_" for c in name)
-    pdir = paths.profile_dir(safe)
-    if not os.path.isdir(pdir):
-        return {"status": "never"}
-    cookie_file = None
-    for root, _dirs, files in os.walk(pdir):
-        if "cookies.sqlite" in files:
-            cookie_file = os.path.join(root, "cookies.sqlite")
-            break
-    if not cookie_file or os.path.getsize(cookie_file) < 1024:
-        return {"status": "empty"}
-    age_days = (time.time() - os.path.getmtime(cookie_file)) / 86400
-    if age_days > 30:
-        return {"status": "stale"}
-    return {"status": "healthy"}
-
-
-def test_never_launched(home):
-    assert _status_for(home, "nope")["status"] == "never"
-
-
-def test_empty_profile(home):
-    os.makedirs(home.profile_dir("empty1"), exist_ok=True)
-    assert _status_for(home, "empty1")["status"] == "empty"
-
-
-def test_healthy(home):
-    pdir = home.profile_dir("h1")
-    os.makedirs(pdir, exist_ok=True)
-    with open(os.path.join(pdir, "cookies.sqlite"), "wb") as f:
-        f.write(b"x" * 2048)
-    assert _status_for(home, "h1")["status"] == "healthy"
-
-
-def test_stale(home):
-    pdir = home.profile_dir("s1")
-    os.makedirs(pdir, exist_ok=True)
-    fp = os.path.join(pdir, "cookies.sqlite")
-    with open(fp, "wb") as f:
-        f.write(b"x" * 2048)
-    old = time.time() - 40 * 86400
-    os.utime(fp, (old, old))
-    assert _status_for(home, "s1")["status"] == "stale"
-
-
-def test_nested_cookies(home):
-    """cookies.sqlite inside Firefox profile subdir is found."""
-    pdir = os.path.join(home.profile_dir("n1"), "abc.default")
-    os.makedirs(pdir, exist_ok=True)
-    with open(os.path.join(pdir, "cookies.sqlite"), "wb") as f:
-        f.write(b"x" * 2048)
-    assert _status_for(home, "n1")["status"] == "healthy"
-
-
-def test_analytics_overview_shape():
-    """Analytics endpoint returns the VIP dashboard payload shape."""
-    import importlib
     import src.gui.server as srv
     importlib.reload(srv)
+    app = srv.create_app()
+    routes = {}
+    for r in app.routes:
+        path = getattr(r, "path", "")
+        for m in (getattr(r, "methods", set()) or set()):
+            routes[(path, m)] = r.endpoint
+    return srv, routes, paths
+
+
+def _status_fn(routes):
+    return routes[("/api/profiles/{name}/session-status", "GET")]
+
+
+def _make_profile(srv, paths, name, cookie_bytes=2048, age_days=0):
+    srv._profile_manager.create(name, os="windows")
+    pdir = paths.profile_dir(name)
+    os.makedirs(pdir, exist_ok=True)
+    fp = os.path.join(pdir, "cookies.sqlite")
+    if cookie_bytes:
+        with open(fp, "wb") as f:
+            f.write(b"x" * cookie_bytes)
+        if age_days:
+            old = time.time() - age_days * 86400
+            os.utime(fp, (old, old))
+    return pdir, fp
+
+
+def _stub_audit(monkeypatch, present):
+    """Point the endpoint's audit at the profile's real cookie file."""
+    import src.session.audit as audit
+
+    def fake(pdir):
+        for root, _dirs, files in os.walk(pdir):
+            if "cookies.sqlite" in files:
+                return {"present": list(present), "count": len(present),
+                        "db": os.path.join(root, "cookies.sqlite")}
+        return {"present": [], "count": 0, "db": None}
+
+    monkeypatch.setattr(audit, "google_session_cookies", fake)
+
+
+def test_unknown_profile_404(gui):
+    _srv, routes, _paths = gui
+    from fastapi import HTTPException
+    with pytest.raises(HTTPException) as exc:
+        _status_fn(routes)("nope")
+    assert exc.value.status_code == 404
+
+
+def test_never_launched(gui, monkeypatch):
+    srv, routes, paths = gui
+    srv._profile_manager.create("never1", os="windows")
+    pdir = paths.profile_dir("never1")
+    if os.path.isdir(pdir):
+        shutil.rmtree(pdir)
+    _stub_audit(monkeypatch, [])
+    assert _status_fn(routes)("never1")["status"] == "never"
+
+
+def test_empty_profile(gui, monkeypatch):
+    srv, routes, paths = gui
+    _make_profile(srv, paths, "empty1", cookie_bytes=0)
+    _stub_audit(monkeypatch, [])
+    assert _status_fn(routes)("empty1")["status"] == "empty"
+
+
+def test_healthy(gui, monkeypatch):
+    srv, routes, paths = gui
+    _make_profile(srv, paths, "h1")
+    _stub_audit(monkeypatch, ["SID", "HSID"])
+    out = _status_fn(routes)("h1")
+    assert out["status"] == "healthy"
+    assert out["gmail_logged_in"] is True
+
+
+def test_no_gmail(gui, monkeypatch):
+    """Cookies exist but no Google session: real server says no_gmail
+    (the old mirror wrongly said healthy for this fixture)."""
+    srv, routes, paths = gui
+    _make_profile(srv, paths, "ng1")
+    _stub_audit(monkeypatch, [])
+    out = _status_fn(routes)("ng1")
+    assert out["status"] == "no_gmail"
+    assert out["gmail_logged_in"] is False
+
+
+def test_stale(gui, monkeypatch):
+    srv, routes, paths = gui
+    _make_profile(srv, paths, "s1", age_days=40)
+    _stub_audit(monkeypatch, ["SID"])
+    assert _status_fn(routes)("s1")["status"] == "stale"
+
+
+def test_nested_cookies(gui, monkeypatch):
+    """cookies.sqlite inside Firefox profile subdir is found."""
+    srv, routes, paths = gui
+    srv._profile_manager.create("n1", os="windows")
+    pdir = os.path.join(paths.profile_dir("n1"), "abc.default")
+    os.makedirs(pdir, exist_ok=True)
+    with open(os.path.join(pdir, "cookies.sqlite"), "wb") as f:
+        f.write(b"x" * 2048)
+    _stub_audit(monkeypatch, ["SID"])
+    assert _status_fn(routes)("n1")["status"] == "healthy"
+
+
+def test_analytics_overview_shape(gui):
+    """Analytics endpoint returns the VIP dashboard payload shape."""
+    # gui fixture: isolated ANTIDETECT_HOME (previously this test
+    # reloaded the server against the operator's real data home).
+    srv, _routes, _paths = gui
     app = srv.create_app()
     # Find the route function and call it directly (bypass auth).
     fn = None
@@ -189,15 +250,13 @@ def test_bulk_check_invalid_lines():
         assert out[2]["host"] == "127.0.0.1" and "latency_ms" in out[2]
 
 
-def test_list_profiles_endpoint_shape(home):
+def test_list_profiles_endpoint_shape(gui):
     """Regression: coordinator's nested _profile_view shadowed the module one.
 
     /api/profiles must serialize persona dicts via the module-level
     _profile_view(persona), not pass dicts as names into manager.get().
     """
-    import importlib
-    import src.gui.server as srv
-    importlib.reload(srv)
+    srv, _routes, _paths = gui
     app = srv.create_app()
     fn = None
     for r in app.routes:

@@ -1,5 +1,9 @@
 # Self-healing RPA recipes
 
+Path note: snapshot/version storage currently hardcodes the legacy
+`~/.antidetect-browser/rpa/self_healing/` and does not yet honour
+`ANTIDETECT_HOME` (known gap, product-code lane).
+
 `src/rpa/self_healing.py` adds selector-level self-healing on top of our
 existing RPA engine (`src/rpa/engine.py`). When a site changes its markup,
 a recipe no longer dies on the first missed selector: it falls back through

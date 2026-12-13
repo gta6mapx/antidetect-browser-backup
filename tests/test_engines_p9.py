@@ -89,12 +89,20 @@ def test_get_engine_unknown_raises():
 def test_engines_binary_present_never_raises():
     for engine in (get_engine("camoufox"), get_engine("patchright")):
         assert isinstance(engine.binary_present(), bool)
-        # installed_version() returns None or a (major, full) tuple.
+        # installed_version() returns None or a (major, full) tuple;
+        # a present binary must report a real version (broken binary
+        # detection returning None for an installed browser is a bug,
+        # not a pass).
         version = engine.installed_version()
-        assert version is None or (
-            isinstance(version, tuple) and len(version) == 2
-            and isinstance(version[0], int) and isinstance(version[1], str)
-        )
+        if engine.binary_present():
+            assert isinstance(version, tuple) and len(version) == 2
+            assert isinstance(version[0], int) and version[0] > 0
+            assert isinstance(version[1], str) and str(version[0]) in version[1]
+        else:
+            assert version is None or (
+                isinstance(version, tuple) and len(version) == 2
+                and isinstance(version[0], int) and isinstance(version[1], str)
+            )
 
 
 # -- Chromium persona UA ---------------------------------------------------
@@ -159,7 +167,9 @@ def test_validate_dispatch_camoufox_uses_firefox_checks():
         results = validate(persona)
         names = [r["check"] for r in results]
         assert names == CHECK_NAMES
-        assert len(results) == 23
+        # Phase 2 / A5: +3 coherence checks (webgl format, screen/OS,
+        # color-depth/OS) on top of the original 23.
+        assert len(results) == 26
 
 
 def test_validate_dispatch_missing_engine_defaults_to_firefox():
@@ -209,9 +219,13 @@ def test_webdriver_false_check():
 
 
 def test_firefox_checks_untouched():
-    # The 22 original checks + #23 keep their names and order.
-    assert CHECK_NAMES[-1] == "ua_matches_installed_browser"
-    assert len(CHECK_NAMES) == 23
+    # The 22 original checks + #23 keep their names; Phase 2 / A5
+    # appends 3 warn-tier coherence checks after them.
+    assert CHECK_NAMES[22] == "ua_matches_installed_browser"
+    assert CHECK_NAMES[23:] == ["webgl_format_coherent",
+                                 "screen_os_coherent",
+                                 "color_depth_os_coherent"]
+    assert len(CHECK_NAMES) == 26
     persona = _firefox_persona()
     results = ConsistencyValidator().validate(persona)
     failed = [r for r in results if not r["passed"]]
@@ -241,7 +255,11 @@ def test_build_context_kwargs_injects_persona_ua():
         os.path.join("profiles", persona["name"]))
     assert kwargs["viewport"] == persona["viewport"]
     assert kwargs["timezone_id"] == persona["timezone"]
-    assert kwargs["locale"] == persona["locale"]
+    # Lane E: locale travels via Accept-Language header + JS injection;
+    # the context locale option would force a single-entry
+    # Accept-Language contradicting navigator.languages.
+    assert "locale" not in kwargs
+    assert kwargs["extra_http_headers"]["Accept-Language"]
     # platform is NOT a context option: it travels via the init script.
     assert "platform" not in kwargs
 
@@ -255,7 +273,11 @@ def test_build_context_kwargs_proxy_and_geo():
     assert kwargs["proxy"]["server"] == "http://127.0.0.1:8080"
     assert kwargs["proxy"]["username"] == "u"
     assert kwargs["geolocation"] == {"latitude": 40.7, "longitude": -74.0}
-    assert kwargs["permissions"] == ["geolocation"]
+    # Phase 2 / E4: permission pre-granted only on location_perm
+    # "allow"; unset/ask leaves the browser prompt.
+    assert "permissions" not in kwargs
+    persona["location_perm"] = "allow"
+    assert build_context_kwargs(persona)["permissions"] == ["geolocation"]
 
 
 def test_build_context_kwargs_refuses_headless_token():

@@ -9,7 +9,11 @@ Delivery contract
 -----------------
 - JSON body: ``{"event": ..., "profile": ..., "at": <ISO-8601 UTC>, ...}``.
 - Integrity: ``X-Webhook-Signature: sha256=<hex HMAC-SHA256>`` over the raw
-  request body, keyed with the webhook's per-URL secret.
+  request body, keyed with the webhook's per-URL secret. The secret is
+  returned ONCE at registration (generated or supplied) and never again.
+  Receivers should reject bodies whose ``at`` is older than ~5 minutes
+  (replay window); ``X-Webhook-Timestamp`` mirrors ``at``. Redirects are
+  not followed on delivery.
 - Dispatch is non-blocking (a daemon thread per fire), with up to 3
   attempts using exponential backoff (1s, 2s, 4s). Failed deliveries are
   logged to stdout, never raised — a dead webhook must not take down a
@@ -53,6 +57,18 @@ def sign_payload(secret: str, body: bytes) -> str:
         secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
 
 
+def _locked(fn):
+    """Serialize shared-connection use across threads (one conn,
+    check_same_thread=False: concurrent callers must not interleave
+    statements/commits)."""
+    import functools
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return fn(self, *args, **kwargs)
+    return wrapper
+
+
 class WebhookStore:
     """SQLite-backed webhook registration.
 
@@ -63,6 +79,7 @@ class WebhookStore:
 
     def __init__(self, db_path: str | None = None):
         self.db_path = db_path or _api_db_path()
+        self._lock = threading.RLock()
         os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
@@ -78,6 +95,19 @@ class WebhookStore:
             """
         )
         self._conn.commit()
+        # Encrypt legacy plaintext secrets in place (D5).
+        try:
+            from src.security.crypto import encrypt_value, is_encrypted
+            for row in self._conn.execute(
+                    "SELECT id, secret FROM webhooks").fetchall():
+                if row["secret"] and not is_encrypted(row["secret"]):
+                    self._conn.execute(
+                        "UPDATE webhooks SET secret = ? WHERE id = ?",
+                        (encrypt_value(row["secret"]), row["id"]))
+            self._conn.commit()
+            os.chmod(self.db_path, 0o600)
+        except Exception:
+            pass
 
     @staticmethod
     def _now() -> str:
@@ -98,6 +128,7 @@ class WebhookStore:
             # endpoint uses it server-side for signing.
         }
 
+    @_locked
     def register(self, url: str, events: list | tuple | None = None,
                  secret: str | None = None) -> dict:
         """Register a webhook URL for ``events``.
@@ -107,23 +138,37 @@ class WebhookStore:
         url = (url or "").strip()
         if not (url.startswith("http://") or url.startswith("https://")):
             raise ValueError("webhook url must start with http:// or https://")
+        from urllib.parse import urlsplit as _split
+        _host = (_split(url).hostname or "").lower()
+        if not _host or _host in ("metadata.google.internal",) \
+                or _host.startswith("169.254.") \
+                or _host.startswith("fd00:ec2:"):
+            raise ValueError(
+                "webhook url host is not allowed (metadata/link-local)")
         events = list(events) if events else list(EVENTS)
         for event in events:
             if event not in EVENTS:
                 raise ValueError(
                     "unknown event %r; choose from %s" % (event, list(EVENTS)))
         secret = secret or secrets.token_urlsafe(24)
+        from src.security.crypto import encrypt_value
         cur = self._conn.execute(
             "INSERT INTO webhooks (url, events, secret, created_at) "
             "VALUES (?, ?, ?, ?)",
-            (url, json.dumps(events), secret, self._now()),
+            (url, json.dumps(events), encrypt_value(secret),
+             self._now()),
         )
         self._conn.commit()
         row = self._conn.execute(
             "SELECT * FROM webhooks WHERE id = ?", (cur.lastrowid,)
         ).fetchone()
-        return self._row_to_public(row)
+        record = self._row_to_public(row)
+        # Returned ONCE so the receiver can verify signatures;
+        # list/get never carry it again.
+        record["secret"] = secret
+        return record
 
+    @_locked
     def unregister(self, webhook_id: int) -> bool:
         """Remove a webhook. Returns True when one was removed."""
         cur = self._conn.execute(
@@ -131,16 +176,19 @@ class WebhookStore:
         self._conn.commit()
         return cur.rowcount > 0
 
+    @_locked
     def list(self) -> list:
         """All registered webhooks (secrets never included)."""
         rows = self._conn.execute(
             "SELECT * FROM webhooks ORDER BY id DESC").fetchall()
         return [self._row_to_public(r) for r in rows]
 
+    @_locked
     def _with_secrets(self, event: str) -> list:
         """Internal: (url, secret) pairs subscribed to ``event``."""
         rows = self._conn.execute("SELECT url, events, secret FROM webhooks"
                                   ).fetchall()
+        from src.security.crypto import decrypt_value
         out = []
         for row in rows:
             try:
@@ -148,7 +196,11 @@ class WebhookStore:
             except (ValueError, TypeError):
                 events = []
             if event in events:
-                out.append((row["url"], row["secret"]))
+                try:
+                    secret = decrypt_value(row["secret"])
+                except Exception:
+                    continue
+                out.append((row["url"], secret))
         return out
 
 
@@ -166,19 +218,28 @@ def _deliver(url: str, secret: str, payload: dict) -> bool:
         "Content-Type": "application/json",
         "User-Agent": "antidetect-webhooks/1.0",
         SIGNATURE_HEADER: sign_payload(secret, body),
+        "X-Webhook-Timestamp": str(payload.get("at") or ""),
     }
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None
+    _opener = urllib.request.build_opener(_NoRedirect)
     for attempt in range(_MAX_ATTEMPTS):
         try:
             req = urllib.request.Request(url, data=body, headers=headers,
                                          method="POST")
-            with urllib.request.urlopen(req,
-                                        timeout=_DELIVERY_TIMEOUT_S) as resp:
+            with _opener.open(req,
+                              timeout=_DELIVERY_TIMEOUT_S) as resp:
                 if 200 <= resp.status < 300:
                     return True
         except Exception as exc:  # network errors, 4xx/5xx, timeouts
             if attempt == _MAX_ATTEMPTS - 1:
-                print("[WEBHOOK] delivery to %s failed after %d attempts: %s"
-                      % (url, _MAX_ATTEMPTS, exc))
+                from urllib.parse import urlsplit
+                _parts = urlsplit(url)
+                print("[WEBHOOK] delivery to %s://%s failed after "
+                      "%d attempts: %s"
+                      % (_parts.scheme, _parts.hostname,
+                         _MAX_ATTEMPTS, type(exc).__name__))
             else:
                 time.sleep(_BACKOFF_BASE_S * (2 ** attempt))
     return False

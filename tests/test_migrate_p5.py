@@ -93,7 +93,12 @@ def _tmp_managers():
 def test_gologin_core_fields():
     pm, pxm = _tmp_managers()
     res = import_gologin(GOLOGIN, profile_manager=pm, proxy_manager=pxm)
-    assert res == {"created": 1, "skipped": [], "errors": []}, res
+    # Honest issue: canvas identity is regenerated, never carried.
+    assert res == {"created": 1, "skipped": [], "errors": [],
+                   "issues": {"GL-Account-1": [
+                       "canvas seed/identity regenerated fresh "
+                       "(source seed is not carried); the imported "
+                       "profile is a new identity"]}}, res
     p = pm.get("GL-Account-1")
     assert p["os"] == "macos"
     assert (p["screen"]["width"], p["screen"]["height"]) == (1440, 900)
@@ -112,7 +117,11 @@ def test_adspower_nested_and_group_becomes_client_tag():
     # Real AdsPower Local API nesting {"data": {"list": [...]}}.
     res = import_adspower({"data": {"list": [ADSPOWER]}},
                           profile_manager=pm, proxy_manager=pxm)
-    assert res == {"created": 1, "skipped": [], "errors": []}, res
+    assert res == {"created": 1, "skipped": [], "errors": [],
+                   "issues": {"ADS-Store-7": [
+                       "canvas seed/identity regenerated fresh "
+                       "(source seed is not carried); the imported "
+                       "profile is a new identity"]}}, res
     p = pm.get("ADS-Store-7")
     assert p["os"] == "windows"
     assert p["timezone"] == "Europe/Berlin"
@@ -172,7 +181,7 @@ def test_duplicate_name_is_skipped_not_error():
     first = import_adspower([ADSPOWER], profile_manager=pm, proxy_manager=pxm)
     assert first["created"] == 1
     second = import_adspower([ADSPOWER], profile_manager=pm, proxy_manager=pxm)
-    assert second == {"created": 0, "skipped": ["ADS-Store-7"], "errors": []}
+    assert second == {"created": 0, "skipped": ["ADS-Store-7"], "errors": [], "issues": {}}
 
 
 def test_unwrap_handles_wrappers():
@@ -227,6 +236,7 @@ def test_normalize_extension_cookie():
     assert c == {
         "name": "c_user", "value": "1000123", "domain": ".facebook.com", "path": "/",
         "expires": 1893456000.5, "httpOnly": True, "secure": True, "sameSite": "None",
+        "hostOnly": False, "storeId": "0",  # preserved (C9)
     }
 
 

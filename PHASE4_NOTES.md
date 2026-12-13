@@ -1,5 +1,8 @@
 # Phase 4 — Synchronizer: build notes
 
+> **Historical build notes (Oct 2026).** States described here (stubs, limits, counts) are superseded by later work — see README.md / SECURITY.md / git log for current behaviour.
+
+
 **Winner (vendored):** `wwewtech/nazak-browser-studio` @ `de06b50c6d447e16c6e6ef2fb964c0b5f9177bbc`, **MIT**.
 `fury-antidetect-browser` is AGPL-3.0 → design ideas only (no code copied).
 `persona-studio`'s "synchronizer" is bulk config patching, not live mirroring → rejected.

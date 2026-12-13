@@ -120,15 +120,41 @@ setx ANTIDETECT_API_KEY "paste-your-key-here"
 
 ## 4. Tools the agent gets
 
-Profiles: `list_profiles`, `create_profile`, `edit_profile`,
-`delete_profile`, `launch_profile`, `stop_profile`, `profile_status`.
+Profiles: `list_profiles`, `get_profile`, `create_profile`,
+`create_profiles_bulk` (pattern + proxy pool), `clone_profile` (fresh
+identity, no session copied), `edit_profile`, `delete_profile`,
+`launch_profile`, `stop_profile`, `profile_status`,
+`list_extensions`, `set_proxies`, `check_proxy`, `check_profile_ip`
+(geo cross-check), `check_fingerprint` (live leak probe).
 
 Browser driving (a *drive session* launches the profile's browser under
 agent control — the profile must not already be running in the
 dashboard): `drive_open`, `drive_goto`, `drive_click`, `drive_fill`,
 `drive_type` (real keystrokes), `drive_press`, `drive_wait_for`,
 `drive_content` (read the page), `drive_screenshot`, `drive_eval`
-(run JS), `drive_close`.
+(run JS), `drive_close`. Plus `drive_snapshot` (accessibility tree for
+picking selectors), `drive_back`/`drive_forward`, tab tools
+(`drive_tabs`, `drive_tab_new`, `drive_tab_select`, `drive_tab_close`),
+`drive_scroll`, `drive_hover`, `drive_select`, `drive_upload` (paths on
+the dashboard PC, restricted to the operator's upload allowlist —
+`ANTIDETECT_UPLOAD_DIRS`/`ANTIDETECT_UPLOAD_EXTENSIONS`, media folders
+by default), `drive_reload`, `drive_drag`, `drive_keyboard_type`,
+`drive_click_at`, `drive_fill_form`, `drive_console_logs`,
+`drive_network_log`, `drive_get_storage`/`drive_set_storage`, and
+`drive_request_human`/`drive_human_status` for captcha/2FA handoffs.
+Navigation is scheme-guarded (http/https/about:blank unless the
+operator widens `ANTIDETECT_AGENT_ALLOW_SCHEMES`). Snapshot elements
+carry refs (`e1`, `e2`, ...) usable as selectors; `changes=true` on
+goto/click attaches an added/removed element diff; every drive result
+carries a `challenge` field (captcha/Cloudflare detection). Clicks/typing/scrolling are humanized per profile
+by default (`humanize: false` per command opts out).
+
+Also: `list_adspower_profiles` / `import_adspower_full_session`,
+`cookie_export` / `cookie_import` (stopped profile, write scope; results
+are file-name/count only — cookie values are never returned), and
+`warmup_run` / `warmup_status`. Both MCP surfaces expose the same 54
+tools from one table (`src/api/v1.py` `MCP_TOOL_TABLE`); verify with
+`python agent/sync_mcp.py`.
 
 Typical flow for publishing in a profile:
 
@@ -148,3 +174,13 @@ drive_close("fb-page-1")
   that one step. Managing existing accounts and publishing works.
 - One browser per profile: a profile open in the dashboard cannot be
   drive-opened, and vice versa (the API answers 409).
+
+> **Security (deep10 F1):** the AdsPower-compat facade accepts DIRECT
+> loopback connections only — requests arriving via Tailscale Serve /
+> any tunnel or reverse proxy (forwarding headers present) are refused,
+> because Host is then attacker-controlled. Remote AI uses the Bearer
+> API / hosted MCP. Scope honesty: `profiles:drive` = full in-page
+> control (eval/storage/screenshots — treat as full account access);
+> `profiles:write` = create/edit/PERMANENT delete + cookie import/export;
+> `profiles:read` is read-only (active proxy/IP checks need write).
+> A key cannot answer its own human handoff.

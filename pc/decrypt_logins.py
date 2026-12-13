@@ -8,7 +8,11 @@ as a separate process via subprocess only.
 Usage:
     python pc\\decrypt_logins.py <profile_dir>
 
-Prints the extracted logins as JSON to stdout. Exits non-zero with a clear
+Prints the extracted logins as JSON to stdout.
+
+WARNING: the output contains PLAINTEXT PASSWORDS. Do not paste it
+into chat, tickets, or logs; redirect it to a file you control and
+delete that file when done. Exits non-zero with a clear
 error message if the profile dir is missing key4.db (or anything else fails).
 """
 import json

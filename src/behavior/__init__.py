@@ -18,8 +18,13 @@ Current primitives live in :mod:`src.behavior.human`:
   target element's bounding box (never the exact center twice).
 * ``human_scroll`` — scroll in variable-speed chunks with random pauses
   instead of one smooth programmatic jump.
-* ``micro_pause`` — a short 80–300 ms breather between actions.
-* ``idle_break`` — a longer 2–8 s pause simulating reading or thinking.
+* ``ghost_click`` — ghost-cursor bezier click with human_click fallback.
+
+One default (Phase 5 / E15): the per-profile ``humanize`` flag is
+tri-state — unset = agent drive humanized, Camoufox cursor humanize
+off (Windows-gated); True/False forces both. The dashboard edit
+dialog exposes it. Primitives return True/False so failures are
+reported as failures, never as success.
 
 All timings are randomized through :func:`new_rng`, so every function is
 seedable and reproducible. No function uses a fixed ``time.sleep`` value.
@@ -28,19 +33,17 @@ seedable and reproducible. No function uses a fixed ``time.sleep`` value.
 import src._vendor  # noqa: F401  (must be first: enables vendored imports)
 
 from .human import (  # noqa: E402
+    ghost_click,
     human_click,
     human_scroll,
     human_type,
-    idle_break,
-    micro_pause,
     new_rng,
 )
 
 __all__ = [
+    "ghost_click",
     "human_type",
     "human_click",
     "human_scroll",
-    "micro_pause",
-    "idle_break",
     "new_rng",
 ]

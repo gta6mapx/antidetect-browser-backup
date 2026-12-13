@@ -378,7 +378,7 @@
   "/api/v1/profiles/{name}/drive/cmd": {
    "post": {
     "summary": "V1 Drive Cmd",
-    "description": "Run one drive command (goto/click/fill/type/eval/screenshot/...).",
+    "description": "Run one drive command (goto/click/fill/type/eval/screenshot/...).\n\nPhase 1 / D1: only the public drive action allowlist may run\nhere. In particular ``cookies`` (full cookie values incl.\nhttpOnly) is facade-only \u2014 a drive-only key must not exfiltrate\ncredentials that cookie export deliberately write-scopes.",
     "operationId": "v1_drive_cmd_api_v1_profiles__name__drive_cmd_post",
     "security": [
      {
@@ -474,8 +474,615 @@
   "/api/v1/profiles/{name}/drive/close": {
    "post": {
     "summary": "V1 Drive Close",
-    "description": "Close the drive session and its browser.",
+    "description": "Close the drive session and its browser. Allowed even for a\ntrashed profile: closing a browser is always safe.",
     "operationId": "v1_drive_close_api_v1_profiles__name__drive_close_post",
+    "security": [
+     {
+      "HTTPBearer": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "name",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "title": "Name"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {}
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/profiles/bulk": {
+   "post": {
+    "summary": "V1 Create Profiles Bulk",
+    "description": "Bulk-create profiles by name pattern with a proxy pool.\n\n``pattern`` must contain ``{n}`` (e.g. ``fb-{n}``); names are\n``start..start+count-1``. Order-mode proxy assignment refuses\nfewer proxies than profiles. Existing names are skipped, not\noverwritten. Result: created names + skipped + per-item errors.",
+    "operationId": "v1_create_profiles_bulk_api_v1_profiles_bulk_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/BulkCreateBody"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "201": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {}
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    },
+    "security": [
+     {
+      "HTTPBearer": []
+     }
+    ]
+   }
+  },
+  "/api/v1/profiles/{name}/clone": {
+   "post": {
+    "summary": "V1 Clone Profile",
+    "description": "Clone a profile's configuration under a new name.\n\nSame semantics as dashboard copy (C7 unified): FRESH\nfingerprint identity, NO session state, source proxy not\nshared unless ``proxy_name`` explicitly attaches one.",
+    "operationId": "v1_clone_profile_api_v1_profiles__name__clone_post",
+    "security": [
+     {
+      "HTTPBearer": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "name",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "title": "Name"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/CloneBody"
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {}
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/profiles/set-proxies": {
+   "post": {
+    "summary": "V1 Set Proxies",
+    "description": "Assign saved proxies to profiles from a pool (or explicit pairs).\n\nPool form: ``profiles`` + ``proxy_names`` + ``mode`` (order\nrefuses fewer proxies than profiles). Pairs form:\n``assignments=[{profile, proxy_name}]`` (``\"\"`` detaches). Busy\n(running/driven) profiles are reported per-item, not edited.",
+    "operationId": "v1_set_proxies_api_v1_profiles_set_proxies_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/SetProxiesBody"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {}
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    },
+    "security": [
+     {
+      "HTTPBearer": []
+     }
+    ]
+   }
+  },
+  "/api/v1/profiles/{name}/extensions": {
+   "get": {
+    "summary": "V1 List Extensions",
+    "description": "List a profile's extensions (name/enabled/engine/version only \u2014\nno local paths). Agents can read, never install, via this API.",
+    "operationId": "v1_list_extensions_api_v1_profiles__name__extensions_get",
+    "security": [
+     {
+      "HTTPBearer": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "name",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "title": "Name"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {}
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/proxies/{proxy_name}/check": {
+   "post": {
+    "summary": "V1 Check Proxy",
+    "description": "Health-check a saved proxy (protocol + exit IP + latency).\n\nThe stored password is used for auth and never returned. Note:\nthe underlying check self-heals a wrong stored proxy type.",
+    "operationId": "v1_check_proxy_api_v1_proxies__proxy_name__check_post",
+    "security": [
+     {
+      "HTTPBearer": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "proxy_name",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "title": "Proxy Name"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {}
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/profiles/{name}/ip/check": {
+   "post": {
+    "summary": "V1 Check Profile Ip",
+    "description": "Geo cross-check: proxy exit country vs persona timezone/locale.\n\nReturns ok/warn/fail (or no_proxy) with warnings. Read-only; the\nlaunch refusal is a separate opt-in operator setting.",
+    "operationId": "v1_check_profile_ip_api_v1_profiles__name__ip_check_post",
+    "security": [
+     {
+      "HTTPBearer": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "name",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "title": "Name"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {}
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/profiles/{name}/fingerprint/check": {
+   "post": {
+    "summary": "V1 Check Fingerprint",
+    "description": "Live fingerprint leak probe on the profile's drive session.\n\nRequires an active drive session (409 otherwise): the probe runs\nin a background about:blank tab of the driven browser and is\nassessed against the persona (UA/platform/touch/timezone/\nlanguage/WebGL/WebRTC).",
+    "operationId": "v1_check_fingerprint_api_v1_profiles__name__fingerprint_check_post",
+    "security": [
+     {
+      "HTTPBearer": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "name",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "title": "Name"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {}
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/profiles/{name}/drive/human": {
+   "get": {
+    "summary": "V1 Drive Human Status",
+    "description": "Pending operator-handoff request for the drive session, if any.\n\nPhase 1 / D6: drive scope, not read \u2014 the result carries the\noperator's pasted answer (2FA/captcha), which a read-only key\nmust not see. The driving agent (drive scope) polls it; the\nanswer endpoint stays write-scoped so the agent cannot answer\nits own request.",
+    "operationId": "v1_drive_human_status_api_v1_profiles__name__drive_human_get",
+    "security": [
+     {
+      "HTTPBearer": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "name",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "title": "Name"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {}
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/profiles/{name}/drive/human/answer": {
+   "post": {
+    "summary": "V1 Drive Human Answer",
+    "description": "Operator answers a drive_request_human handoff (write scope AND\na different key than the requester: a write+drive key must not\nanswer its own captcha/2FA request \u2014 lane-7 M4).",
+    "operationId": "v1_drive_human_answer_api_v1_profiles__name__drive_human_answer_post",
+    "security": [
+     {
+      "HTTPBearer": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "name",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "title": "Name"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/HumanAnswerBody"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {}
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/profiles/{name}/cookies/export": {
+   "post": {
+    "summary": "V1 Cookie Export",
+    "description": "Export cookies to a file on the dashboard PC. Shaped result only:\nbasename + format \u2014 cookie values never leave in the response.",
+    "operationId": "v1_cookie_export_api_v1_profiles__name__cookies_export_post",
+    "security": [
+     {
+      "HTTPBearer": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "name",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "title": "Name"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/CookieExportBody"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {}
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/profiles/{name}/cookies/import": {
+   "post": {
+    "summary": "V1 Cookie Import",
+    "description": "Import cookies (structured list or raw JSON/Netscape text).\nReturns the imported count only.",
+    "operationId": "v1_cookie_import_api_v1_profiles__name__cookies_import_post",
+    "security": [
+     {
+      "HTTPBearer": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "name",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "title": "Name"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/CookieImportBody"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {}
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/profiles/{name}/warmup/run": {
+   "post": {
+    "summary": "V1 Warmup Run",
+    "description": "Start a warm-up scenario in the background; poll warmup/status.",
+    "operationId": "v1_warmup_run_api_v1_profiles__name__warmup_run_post",
+    "security": [
+     {
+      "HTTPBearer": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "name",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "title": "Name"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/WarmupRunBody"
+       }
+      }
+     }
+    },
+    "responses": {
+     "202": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {}
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/profiles/{name}/warmup/status": {
+   "get": {
+    "summary": "V1 Warmup Status",
+    "description": "Warm-up state for a profile: none|running|done|error + result.",
+    "operationId": "v1_warmup_status_api_v1_profiles__name__warmup_status_get",
     "security": [
      {
       "HTTPBearer": []
@@ -534,6 +1141,28 @@
        }
       ],
       "title": "Client Tag"
+     },
+     "template": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Template"
+     },
+     "dry_run": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Dry Run"
      }
     },
     "type": "object",
@@ -591,6 +1220,84 @@
     ],
     "title": "Body_migrate_adspower_endpoint_api_migrate_adspower_post"
    },
+   "Body_migrate_adspower_txt_session_api_migrate_adspower_txt_session_post": {
+    "properties": {
+     "file": {
+      "type": "string",
+      "contentMediaType": "application/octet-stream",
+      "title": "File"
+     },
+     "profile_name": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Profile Name"
+     },
+     "engine": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Engine"
+     }
+    },
+    "type": "object",
+    "required": [
+     "file"
+    ],
+    "title": "Body_migrate_adspower_txt_session_api_migrate_adspower_txt_session_post"
+   },
+   "Body_migrate_competitor_apply_api_migrate_competitor_apply_post": {
+    "properties": {
+     "file": {
+      "type": "string",
+      "contentMediaType": "application/octet-stream",
+      "title": "File"
+     }
+    },
+    "type": "object",
+    "required": [
+     "file"
+    ],
+    "title": "Body_migrate_competitor_apply_api_migrate_competitor_apply_post"
+   },
+   "Body_migrate_competitor_dry_run_api_migrate_competitor_dry_run_post": {
+    "properties": {
+     "file": {
+      "type": "string",
+      "contentMediaType": "application/octet-stream",
+      "title": "File"
+     }
+    },
+    "type": "object",
+    "required": [
+     "file"
+    ],
+    "title": "Body_migrate_competitor_dry_run_api_migrate_competitor_dry_run_post"
+   },
+   "Body_rpa_data_upload_api_rpa_data_upload_post": {
+    "properties": {
+     "file": {
+      "type": "string",
+      "contentMediaType": "application/octet-stream",
+      "title": "File"
+     }
+    },
+    "type": "object",
+    "required": [
+     "file"
+    ],
+    "title": "Body_rpa_data_upload_api_rpa_data_upload_post"
+   },
    "Body_upload_extension_api_profiles__name__extensions_post": {
     "properties": {
      "file": {
@@ -605,6 +1312,107 @@
     ],
     "title": "Body_upload_extension_api_profiles__name__extensions_post"
    },
+   "BulkCreateBody": {
+    "properties": {
+     "pattern": {
+      "type": "string",
+      "title": "Pattern",
+      "default": "profile-{n}"
+     },
+     "count": {
+      "type": "integer",
+      "title": "Count",
+      "default": 1
+     },
+     "start": {
+      "type": "integer",
+      "title": "Start",
+      "default": 1
+     },
+     "os": {
+      "type": "string",
+      "title": "Os",
+      "default": "windows"
+     },
+     "engine": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Engine"
+     },
+     "client_tag": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Client Tag"
+     },
+     "proxy_names": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array",
+      "title": "Proxy Names",
+      "default": []
+     },
+     "proxy_mode": {
+      "type": "string",
+      "title": "Proxy Mode",
+      "default": "order"
+     }
+    },
+    "additionalProperties": false,
+    "type": "object",
+    "title": "BulkCreateBody",
+    "description": "Body for POST /api/v1/profiles/bulk (pattern + proxy pool)."
+   },
+   "CloneBody": {
+    "properties": {
+     "new_name": {
+      "type": "string",
+      "title": "New Name"
+     },
+     "proxy_name": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Proxy Name"
+     }
+    },
+    "additionalProperties": false,
+    "type": "object",
+    "required": [
+     "new_name"
+    ],
+    "title": "CloneBody",
+    "description": "Body for POST /api/v1/profiles/{name}/clone."
+   },
+   "CookieExportBody": {
+    "properties": {
+     "fmt": {
+      "type": "string",
+      "title": "Fmt",
+      "default": "cookie-editor"
+     }
+    },
+    "additionalProperties": false,
+    "type": "object",
+    "title": "CookieExportBody"
+   },
    "CookieExportRequest": {
     "properties": {
      "profile": {
@@ -617,12 +1425,48 @@
       "default": "cookie-editor"
      }
     },
+    "additionalProperties": false,
     "type": "object",
     "required": [
      "profile"
     ],
     "title": "CookieExportRequest",
     "description": "Body for POST /api/cookies/export."
+   },
+   "CookieImportBody": {
+    "properties": {
+     "cookies": {
+      "anyOf": [
+       {
+        "items": {},
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Cookies"
+     },
+     "text": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Text"
+     },
+     "clear": {
+      "type": "boolean",
+      "title": "Clear",
+      "default": false
+     }
+    },
+    "additionalProperties": false,
+    "type": "object",
+    "title": "CookieImportBody"
    },
    "DriveCommandBody": {
     "properties": {
@@ -728,8 +1572,205 @@
        }
       ],
       "title": "Full Page"
+     },
+     "humanize": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Humanize"
+     },
+     "value": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Value"
+     },
+     "label": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Label"
+     },
+     "index": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Index"
+     },
+     "files": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Files"
+     },
+     "dx": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Dx"
+     },
+     "dy": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Dy"
+     },
+     "reason": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Reason"
+     },
+     "target": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Target"
+     },
+     "x": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "X"
+     },
+     "y": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Y"
+     },
+     "fields": {
+      "anyOf": [
+       {
+        "items": {},
+        "type": "array"
+       },
+       {
+        "additionalProperties": true,
+        "type": "object"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Fields"
+     },
+     "kind": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Kind"
+     },
+     "items": {
+      "anyOf": [
+       {
+        "additionalProperties": true,
+        "type": "object"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Items"
+     },
+     "clear": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Clear"
+     },
+     "limit": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Limit"
+     },
+     "changes": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Changes"
      }
     },
+    "additionalProperties": false,
     "type": "object",
     "required": [
      "action"
@@ -750,6 +1791,20 @@
     "type": "object",
     "title": "HTTPValidationError"
    },
+   "HumanAnswerBody": {
+    "properties": {
+     "answer": {
+      "type": "string",
+      "title": "Answer"
+     }
+    },
+    "additionalProperties": false,
+    "type": "object",
+    "required": [
+     "answer"
+    ],
+    "title": "HumanAnswerBody"
+   },
    "KeyCreateBody": {
     "properties": {
      "name": {
@@ -765,8 +1820,20 @@
       "default": [
        "profiles:read"
       ]
+     },
+     "expires_days": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Expires Days"
      }
     },
+    "additionalProperties": false,
     "type": "object",
     "required": [
      "name"
@@ -785,6 +1852,7 @@
       "title": "Password"
      }
     },
+    "additionalProperties": false,
     "type": "object",
     "required": [
      "username",
@@ -793,6 +1861,25 @@
     "title": "LoginBody",
     "description": "Body for POST /api/login."
    },
+   "PasswordChangeBody": {
+    "properties": {
+     "current_password": {
+      "type": "string",
+      "title": "Current Password"
+     },
+     "new_password": {
+      "type": "string",
+      "title": "New Password"
+     }
+    },
+    "additionalProperties": false,
+    "type": "object",
+    "required": [
+     "current_password",
+     "new_password"
+    ],
+    "title": "PasswordChangeBody"
+   },
    "ProfileCreate": {
     "properties": {
      "name": {
@@ -800,9 +1887,15 @@
       "title": "Name"
      },
      "os": {
-      "type": "string",
-      "title": "Os",
-      "default": "windows"
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Os"
      },
      "proxy_name": {
       "anyOf": [
@@ -814,6 +1907,18 @@
        }
       ],
       "title": "Proxy Name"
+     },
+     "custom_proxy": {
+      "anyOf": [
+       {
+        "additionalProperties": true,
+        "type": "object"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Custom Proxy"
      },
      "client_tag": {
       "anyOf": [
@@ -847,14 +1952,496 @@
        }
       ],
       "title": "Copy From"
+     },
+     "copy_proxy": {
+      "type": "boolean",
+      "title": "Copy Proxy",
+      "default": false
+     },
+     "tags": {
+      "anyOf": [
+       {
+        "items": {},
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Tags"
+     },
+     "user_agent": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "User Agent"
+     },
+     "group_name": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Group Name"
+     },
+     "remark": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Remark"
+     },
+     "startup_urls": {
+      "anyOf": [
+       {
+        "items": {},
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Startup Urls"
+     },
+     "cookie_json": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Cookie Json"
+     },
+     "platform_acct": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Platform Acct"
+     },
+     "webrtc_mode": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Webrtc Mode"
+     },
+     "timezone_mode": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Timezone Mode"
+     },
+     "language_mode": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Language Mode"
+     },
+     "noise_canvas": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Noise Canvas"
+     },
+     "noise_webgl": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Noise Webgl"
+     },
+     "noise_audio": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Noise Audio"
+     },
+     "noise_mediadevice": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Noise Mediadevice"
+     },
+     "noise_clientrects": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Noise Clientrects"
+     },
+     "noise_speech": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Noise Speech"
+     },
+     "ext_mode": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Ext Mode"
+     },
+     "random_fingerprint": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Random Fingerprint"
+     },
+     "timezone": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Timezone"
+     },
+     "locale": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Locale"
+     },
+     "location_mode": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Location Mode"
+     },
+     "location_perm": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Location Perm"
+     },
+     "display_lang_mode": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Display Lang Mode"
+     },
+     "screen_mode": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Screen Mode"
+     },
+     "screen_width": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Screen Width"
+     },
+     "screen_height": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Screen Height"
+     },
+     "fonts_mode": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Fonts Mode"
+     },
+     "webgl_mode": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Webgl Mode"
+     },
+     "webgl_vendor": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Webgl Vendor"
+     },
+     "webgl_renderer": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Webgl Renderer"
+     },
+     "webgpu_mode": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Webgpu Mode"
+     },
+     "platform": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Platform"
+     },
+     "hardware_concurrency": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Hardware Concurrency"
+     },
+     "device_memory": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Device Memory"
+     },
+     "humanize": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Humanize"
+     },
+     "sync_mode": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Sync Mode"
+     },
+     "bsettings_mode": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Bsettings Mode"
+     },
+     "restore_tabs": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Restore Tabs"
+     },
+     "hardware_acceleration": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Hardware Acceleration"
+     },
+     "display_locale": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Display Locale"
+     },
+     "fonts": {
+      "anyOf": [
+       {
+        "items": {},
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Fonts"
+     },
+     "latitude": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Latitude"
+     },
+     "longitude": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Longitude"
      }
     },
+    "additionalProperties": false,
     "type": "object",
     "required": [
      "name"
     ],
     "title": "ProfileCreate",
-    "description": "Body for POST /api/profiles."
+    "description": "Body for POST /api/profiles.\n\nPhase 1 / E2: every New Profile control is declared here and\napplied by the handler; ``extra=\"forbid\"`` makes any future\nundeclared field fail loudly (422) instead of being silently\ndropped by pydantic while the UI presents it as applied."
    },
    "ProfileCreateBody": {
     "properties": {
@@ -901,6 +2488,7 @@
       "title": "Engine"
      }
     },
+    "additionalProperties": false,
     "type": "object",
     "required": [
      "name"
@@ -1347,12 +2935,35 @@
       "title": "Remark"
      }
     },
+    "additionalProperties": false,
     "type": "object",
     "title": "ProfileEditBody",
     "description": "Body for PATCH /api/v1/profiles/{name} (mirrors the dashboard's\nprofile edit; every field optional, only given fields change)."
    },
    "ProfileUpdate": {
     "properties": {
+     "name": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Name"
+     },
+     "humanize": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Humanize"
+     },
      "client_tag": {
       "anyOf": [
        {
@@ -1363,6 +2974,18 @@
        }
       ],
       "title": "Client Tag"
+     },
+     "tags": {
+      "anyOf": [
+       {
+        "items": {},
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Tags"
      },
      "os": {
       "anyOf": [
@@ -1799,11 +3422,79 @@
        }
       ],
       "title": "Noise Speech"
+     },
+     "restore_tabs": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Restore Tabs"
+     },
+     "hardware_acceleration": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Hardware Acceleration"
+     },
+     "display_locale": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Display Locale"
+     },
+     "fonts": {
+      "anyOf": [
+       {
+        "items": {},
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Fonts"
+     },
+     "latitude": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Latitude"
+     },
+     "longitude": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Longitude"
      }
     },
+    "additionalProperties": false,
     "type": "object",
     "title": "ProfileUpdate",
-    "description": "Body for PUT /api/profiles/{name}. All fields optional."
+    "description": "Body for PUT /api/profiles/{name}. All fields optional.\n\nPhase 5 / E3: fields PRESENT in the JSON with null/\"\" clear the\nstored value (model_fields_set distinguishes absent from\nexplicit null \u2014 clearing used to be impossible). ``name``\nrenames the profile (row + tags + TOTP + session dir).\nUnknown fields are refused (422), never silently dropped."
    },
    "RpaAnswerBody": {
     "properties": {
@@ -1890,6 +3581,68 @@
     "title": "RpaRunBody",
     "description": "Body for POST /api/rpa/run."
    },
+   "SetProxiesBody": {
+    "properties": {
+     "profiles": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array",
+      "title": "Profiles",
+      "default": []
+     },
+     "proxy_names": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array",
+      "title": "Proxy Names",
+      "default": []
+     },
+     "mode": {
+      "type": "string",
+      "title": "Mode",
+      "default": "order"
+     },
+     "assignments": {
+      "anyOf": [
+       {
+        "items": {
+         "additionalProperties": true,
+         "type": "object"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Assignments"
+     }
+    },
+    "additionalProperties": false,
+    "type": "object",
+    "title": "SetProxiesBody",
+    "description": "Body for POST /api/v1/profiles/set-proxies (pool assignment)."
+   },
+   "SyncNavigate": {
+    "properties": {
+     "session_id": {
+      "type": "string",
+      "title": "Session Id"
+     },
+     "url": {
+      "type": "string",
+      "title": "Url"
+     }
+    },
+    "type": "object",
+    "required": [
+     "session_id",
+     "url"
+    ],
+    "title": "SyncNavigate"
+   },
    "SyncStart": {
     "properties": {
      "master": {
@@ -1915,6 +3668,7 @@
       "default": true
      }
     },
+    "additionalProperties": false,
     "type": "object",
     "required": [
      "master"
@@ -1929,6 +3683,7 @@
       "title": "Session Id"
      }
     },
+    "additionalProperties": false,
     "type": "object",
     "required": [
      "session_id"
@@ -1947,6 +3702,7 @@
       "title": "Enabled"
      }
     },
+    "additionalProperties": false,
     "type": "object",
     "required": [
      "session_id",
@@ -1971,6 +3727,7 @@
       "default": "member"
      }
     },
+    "additionalProperties": false,
     "type": "object",
     "required": [
      "username",
@@ -1986,6 +3743,7 @@
       "title": "Role"
      }
     },
+    "additionalProperties": false,
     "type": "object",
     "required": [
      "role"
@@ -2043,14 +3801,47 @@
       "type": "string",
       "title": "Scenario",
       "default": "youtube"
+     },
+     "headless": {
+      "type": "boolean",
+      "title": "Headless",
+      "default": true
+     },
+     "seed_history": {
+      "type": "boolean",
+      "title": "Seed History",
+      "default": true
      }
     },
+    "additionalProperties": false,
     "type": "object",
     "required": [
      "profile_name"
     ],
     "title": "WarmupRun",
     "description": "Body for POST /api/warmup/run."
+   },
+   "WarmupRunBody": {
+    "properties": {
+     "scenario": {
+      "type": "string",
+      "title": "Scenario",
+      "default": "youtube"
+     },
+     "headless": {
+      "type": "boolean",
+      "title": "Headless",
+      "default": true
+     },
+     "seed_history": {
+      "type": "boolean",
+      "title": "Seed History",
+      "default": true
+     }
+    },
+    "additionalProperties": false,
+    "type": "object",
+    "title": "WarmupRunBody"
    },
    "WebhookCreateBody": {
     "properties": {
@@ -2084,12 +3875,72 @@
       "title": "Secret"
      }
     },
+    "additionalProperties": false,
     "type": "object",
     "required": [
      "url"
     ],
     "title": "WebhookCreateBody",
     "description": "Body for POST /api/v1/webhooks (dashboard admin)."
+   },
+   "src__api__v1__FullSessionImportBody": {
+    "properties": {
+     "profile_id": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Profile Id"
+     },
+     "profile_no": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Profile No"
+     }
+    },
+    "additionalProperties": false,
+    "type": "object",
+    "title": "FullSessionImportBody",
+    "description": "Body for POST /api/v1/migrate/adspower/full-session."
+   },
+   "src__gui__server__create_app___locals___FullSessionImportBody": {
+    "properties": {
+     "profile_id": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Profile Id"
+     },
+     "profile_no": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Profile No"
+     }
+    },
+    "type": "object",
+    "title": "FullSessionImportBody",
+    "description": "Body for POST /api/migrate/adspower/full-session."
    }
   },
   "securitySchemes": {

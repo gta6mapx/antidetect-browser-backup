@@ -124,6 +124,8 @@ def _launch(gui, name):
 
 def test_stop_during_starting_ends_stopped_and_closes_late_browser(gui, monkeypatch):
     srv, endpoints = gui
+    monkeypatch.setattr(srv, "STOP_CONFIRM_WAIT_S", 0.5)
+    monkeypatch.setattr(srv, "STOP_GRACE_S", 0.5)
     gate = threading.Event()
     engine = FakeEngine(launch_gate=gate)
     monkeypatch.setattr(srv, "_engine_for", lambda persona: engine)
@@ -132,22 +134,33 @@ def test_stop_during_starting_ends_stopped_and_closes_late_browser(gui, monkeypa
     assert _wait_for(lambda: engine.launch_calls == 1)
     assert srv._v1_status("p-stop") == "starting"
 
-    # The stop endpoint accepts the starting state now.
-    assert endpoints["stop"](srv._v1_request(), "p-stop") == {"status": "stopped"}
-    assert srv._v1_status("p-stop") == "stopped"
+    # Lane F: stop during starting is NOT "stopped" until the worker
+    # proves exit — it reports stopping/exit_unconfirmed meanwhile,
+    # and relaunch is refused.
+    result = endpoints["stop"](srv._v1_request(), "p-stop")
+    assert result["status"] in ("stopping", "exit_unconfirmed")
+    assert srv._v1_status("p-stop") in ("stopping", "exit_unconfirmed")
+    from fastapi import HTTPException
+    with pytest.raises(HTTPException) as exc:
+        endpoints["launch"](srv._v1_request(), "p-stop")
+    assert exc.value.status_code == 409
 
     # The browser finally comes up: the worker must close it (shared
-    # cleanup path), not leak it or flip the profile back to running.
+    # cleanup path), not leak it or flip the profile back to running;
+    # the confirmer then proves exit and marks stopped.
     gate.set()
     assert _wait_for(lambda: engine.launched.closed)
-    assert srv._v1_status("p-stop") == "stopped"
+    assert _wait_for(lambda: srv._v1_status("p-stop") == "stopped")
 
 
 # ---------------------------------------------------------------------------
 # (b) Launch hang guard: starting -> failed after the timeout
 # ---------------------------------------------------------------------------
 
-def test_starting_timeout_fails_with_error_and_cleanup(gui, monkeypatch):
+def test_starting_timeout_stays_starting_then_stopped(gui, monkeypatch):
+    """Phase 3 / B10: timeout keeps honest "starting" (relaunch
+    refused) while the worker is still launching; status leaves
+    starting only when the worker actually exits."""
     srv, endpoints = gui
     monkeypatch.setattr(srv, "LAUNCH_START_TIMEOUT", 1)
     gate = threading.Event()
@@ -158,18 +171,20 @@ def test_starting_timeout_fails_with_error_and_cleanup(gui, monkeypatch):
     assert _wait_for(lambda: engine.launch_calls == 1)
     assert srv._v1_status("p-hang") == "starting"
 
-    # The watchdog flips it to failed with a clear timeout error.
-    assert _wait_for(lambda: srv._v1_status("p-hang") == "failed")
+    # The watchdog surfaces the timeout but status stays starting.
+    assert _wait_for(
+        lambda: "timed out" in (srv._running["p-hang"].get("error")
+                                or ""))
+    assert srv._v1_status("p-hang") == "starting"
     with srv._running_lock:
         error = srv._running["p-hang"]["error"]
-    assert "timed out" in error
-    assert "did not start" in error
+    assert "still starting" in error
 
-    # When the hung launch finally returns, the browser is closed via
-    # the same cleanup path and the state stays failed (relaunchable).
+    # When the hung launch finally returns, the browser is closed
+    # via the cleanup path and only then status becomes stopped.
     gate.set()
     assert _wait_for(lambda: engine.launched.closed)
-    assert srv._v1_status("p-hang") == "failed"
+    assert _wait_for(lambda: srv._v1_status("p-hang") == "stopped")
 
 
 # ---------------------------------------------------------------------------
@@ -195,6 +210,8 @@ def test_normal_launch_running_stop(gui, monkeypatch):
 
 def test_stop_during_downloading_cancels_launch(gui, monkeypatch):
     srv, endpoints = gui
+    monkeypatch.setattr(srv, "STOP_CONFIRM_WAIT_S", 0.5)
+    monkeypatch.setattr(srv, "STOP_GRACE_S", 0.5)
     gate = threading.Event()
     engine = FakeEngine(binary=False, download_gate=gate)
     monkeypatch.setattr(srv, "_engine_for", lambda persona: engine)
@@ -202,11 +219,13 @@ def test_stop_during_downloading_cancels_launch(gui, monkeypatch):
     assert _launch(gui, "p-dl") == {"status": "starting"}
     assert srv._v1_status("p-dl") == "downloading"
 
-    assert endpoints["stop"](srv._v1_request(), "p-dl") == {"status": "stopped"}
+    # Not "stopped" until the worker aborts and exit is proven.
+    result = endpoints["stop"](srv._v1_request(), "p-dl")
+    assert result["status"] in ("stopping", "exit_unconfirmed")
 
     # The download finishes, but the cancelled worker must abort at the
     # stage boundary instead of launching the browser.
     gate.set()
     assert _wait_for(lambda: srv._running["p-dl"]["done"].is_set())
     assert engine.launch_calls == 0
-    assert srv._v1_status("p-dl") == "stopped"
+    assert _wait_for(lambda: srv._v1_status("p-dl") == "stopped")

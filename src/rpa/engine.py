@@ -11,10 +11,11 @@ DEVIATIONS from upstream (all documented inline):
     injected (our Camoufox profile page), browser launch and teardown are
     skipped and no video is recorded. When ``page`` is None, falls back to
     upstream behavior (stock headless Chromium + video recording).
- 2. Upstream's ``backend/workers/job_store.py`` (in-memory + disk log files)
-    is replaced by a small in-process, thread-safe registry in this module
-    (same protocol: pending actions with <=5min operator handoff, stop
-    requests, per-job logs/summaries/statuses). Nothing is written to disk.
+ 2. Job state lives in a small in-process, thread-safe registry in this
+    module (pending actions with <=5min operator handoff, stop requests,
+    per-job logs/summaries/statuses/outputs) AND write-through persists
+    to SQLite via ``src/rpa/job_store.py`` when a store is registered
+    (status/summary/pending/progress survive a restart; logs do not).
  3. ``data_path`` may be None: the flow then runs once with an empty row
     (upstream required a CSV/XLSX file).
  4. Storage dirs moved from the repo-local ``storage/`` to
@@ -22,9 +23,11 @@ DEVIATIONS from upstream (all documented inline):
  5. The ``local_disk`` file_source caveat about Docker temp mounts is
     rewritten: paths are resolved against this machine's filesystem.
 
-Everything else — ``fill_field``, ``execute_step``, ``execute_login_steps``,
-``resolve_frame``, ``check_error``, ``load_data_file``, ``human_delay``,
-``FieldError`` — is behaviorally identical to upstream.
+Step/field failures are honest (F7): a failed field, unknown step type,
+unknown ``on_error``, failed select/file_upload/captcha handoff or login
+step fails the step/row instead of reporting success. Pending-action
+payloads carry everything the dashboard needs to render the handoff
+(question, options, error_text, captcha image_b64 in-memory only).
 """
 import csv
 import json
@@ -50,66 +53,285 @@ PENDING_ACTION_TIMEOUT_S = 300  # 5 minutes, same as upstream's polling loop
 _lock = threading.Lock()
 
 
+
+def _heal_selector(page, primary, fallbacks, heal_hints, job_id,
+                   promote_repairs=False, step_id="", target="field",
+                   timeout_s=PENDING_ACTION_TIMEOUT_S):
+    """Self-healing lookup (improvement #4), inside the lookup path —
+    before the step's on_error policy ever decides the row's fate
+    (placement pattern: Healenium, Apache-2.0; own implementation in
+    src/rpa/self_healing.py).
+
+    Author-declared fallbacks are used immediately. A *repair* candidate
+    (derived, not declared) needs operator approval through the existing
+    pending-action handoff unless ``promote_repairs`` is True — the
+    default is False, so nothing is silently rewritten: approval lets
+    this run use the repaired selector; promotion into the stored DB
+    recipe happens only when promote_repairs=True (patch recorded for
+    the manager). Returns the selector to use, or None.
+    """
+    if not primary or not (fallbacks or heal_hints):
+        return None
+    try:
+        from src.rpa.self_healing import resolve_selector
+        selector, patch, attempts = resolve_selector(
+            page, primary, fallbacks, heal_hints)
+    except Exception:
+        return None
+    if selector is None or selector == primary:
+        return None
+    if patch is None:
+        if job_id:
+            log(job_id, f"    🩹 healed via fallback: {primary!r} -> {selector!r}")
+            ulog(job_id, "healed_fallback", step_id=step_id,
+                 old_selector=primary, new_selector=selector)
+        return selector
+    # Repair candidate: approval gate.
+    patch_dict = {
+        "step_id": step_id, "target": target,
+        "old_selector": primary, "new_selector": selector,
+        "strategy": patch.strategy, "reason": patch.reason,
+    }
+    if promote_repairs:
+        _record_repair_patch(job_id, patch_dict)
+        if job_id:
+            # Promotion into the stored recipe happens after the run
+            # (manager); do not claim it already happened (F7/H3).
+            log(job_id, f"    🩹 repair recorded for promotion "
+                        f"({patch.strategy}): {primary!r} -> {selector!r}")
+            ulog(job_id, "repair_recorded", **patch_dict)
+        return selector
+    if not job_id:
+        return None  # no operator channel: never use an unapproved repair
+    log(job_id, f"    🩹 repair proposed ({patch.strategy}): "
+                f"{primary!r} -> {selector!r} — awaiting operator approval")
+    ulog(job_id, "repair_approval", **patch_dict,
+         options=["approve", "reject"])
+    set_pending_action(job_id, {
+        "type": "repair_approval", **patch_dict,
+        "question": ("Approve repaired selector %r (was %r)?"
+                     % (selector, primary)),
+        "input_type": "choice",
+        "options": ["approve", "reject"]})
+    resp = _wait_for_answer(job_id, timeout_s)
+    clear_action(job_id)
+    if resp is not None and resp.strip().lower() in (
+            "approve", "approved", "yes", "y"):
+        log(job_id, "    🩹 operator approved repair for this run "
+                    "(recipe unchanged; promote_repairs=False)")
+        return selector
+    log(job_id, "    🩹 repair rejected / approval timed out")
+    return None
+
+
+ACTIVITY_TYPES = frozenset({
+    "goto", "click", "fill", "get_text", "wait_for", "screenshot",
+    "evaluate", "select", "check", "upload", "dialog", "get_attribute",
+    "scroll", "hover", "press",
+})
+
+
 def _execute_activity_step(page, step: Dict, job_id: str):
     """Execute an RPAForge-style activity step.
 
     Simple format: {"type": "click", "selector": "#btn", ...}.
     See src/rpa/bridge.py for the activity → step mapping.
-    Returns (success: bool, active_page).
+    Returns (success: bool, active_page). Unknown types and no-op
+    shapes (evaluate without script, press without key, fill without
+    value...) fail honestly instead of succeeding by default (F7/H2/M2).
+    ``get_text``/``get_attribute``/``screenshot`` results are recorded
+    as job outputs (retrievable in the summary), not only log lines.
     """
     stype = step.get("type")
     sel = step.get("selector", "")
+    if stype not in ACTIVITY_TYPES:
+        log(job_id, f"    ✗ unknown activity type {stype!r}")
+        return False, page
     try:
         if stype == "goto":
-            page.goto(step.get("url", ""))
+            if not step.get("url"):
+                raise ValueError("goto step needs a url")
+            resp = page.goto(step["url"])
+            status = getattr(resp, "status", None)
+            if isinstance(status, int) and status >= 400:
+                raise RuntimeError("goto %s returned HTTP %s"
+                                   % (step["url"], status))
             page.wait_for_load_state("networkidle", timeout=15000)
         elif stype == "click":
-            page.locator(sel).first.click(timeout=8000)
+            if step.get("humanize"):
+                from src.behavior.human import ghost_click
+                if not ghost_click(page, sel):
+                    raise RuntimeError("humanized click failed for %r" % sel)
+            else:
+                page.locator(sel).first.click(timeout=8000)
         elif stype == "fill":
-            page.locator(sel).first.fill(step.get("value", ""), timeout=8000)
+            if step.get("value") is None:
+                raise ValueError('fill step needs a value ("" clears)')
+            if step.get("humanize") and step.get("value"):
+                from src.behavior.human import human_type
+                page.locator(sel).first.fill("", timeout=8000)
+                if not human_type(page, sel, str(step["value"])):
+                    raise RuntimeError("humanized fill failed for %r" % sel)
+            else:
+                page.locator(sel).first.fill(step.get("value", ""),
+                                             timeout=8000)
         elif stype == "get_text":
             txt = page.locator(sel).first.inner_text(timeout=8000)
-            log(job_id, f"    → Got text: {txt[:100]}")
+            _record_output(job_id, step, "get_text", txt)
+            log(job_id, f"    → Got text ({len(txt)} chars)")
         elif stype == "wait_for":
-            page.locator(sel).first.wait_for(state="visible",
+            page.locator(sel).first.wait_for(
+                state="visible",
                 timeout=int(step.get("timeout", 8000)))
         elif stype == "screenshot":
-            page.screenshot(path=step.get("path", "/tmp/rpa_shot.png"))
+            if not str(step.get("path") or "").strip():
+                raise ValueError("screenshot step needs a path")
+            # Confined to the RPA data dir (basename only), job-scoped
+            # and unique so repeats never silently overwrite (F7/L3).
+            import os as _os
+            import time as _time
+            from src import paths as _paths
+            _dir = _os.path.join(_paths.rpa_dir(create=True),
+                                 "screenshots")
+            _os.makedirs(_dir, exist_ok=True)
+            _base = _os.path.basename(str(step["path"])) or "rpa_shot.png"
+            _stem, _ext = _os.path.splitext(_base)
+            _name = "%s_%s_%d%s" % (job_id or "job", _stem,
+                                    _time.time_ns(), _ext or ".png")
+            _path = _os.path.join(_dir, _name)
+            page.screenshot(path=_path)
+            _record_output(job_id, step, "screenshot", _path)
+            log(job_id, f"    → Screenshot: {_path}")
         elif stype == "evaluate":
-            page.evaluate(step.get("script", ""))
+            if not str(step.get("script") or "").strip():
+                raise ValueError("evaluate step needs a script")
+            page.evaluate(step["script"])
         elif stype == "select":
-            page.locator(sel).first.select_option(step.get("value", ""))
+            if step.get("value") is None:
+                raise ValueError("select step needs a value")
+            try:
+                page.locator(sel).first.select_option(
+                    value=step["value"], timeout=8000)
+            except Exception:
+                page.locator(sel).first.select_option(
+                    label=step["value"], timeout=8000)
         elif stype == "check":
             loc = page.locator(sel).first
-            if step.get("checked", True): loc.check()
-            else: loc.uncheck()
+            if step.get("checked", True):
+                loc.check(timeout=8000)
+            else:
+                loc.uncheck(timeout=8000)
         elif stype == "upload":
-            page.locator(sel).first.set_input_files(step.get("file", ""))
+            if not str(step.get("file") or "").strip():
+                raise ValueError("upload step needs a file")
+            if not Path(str(step["file"])).exists():
+                raise ValueError("upload file not found: %s" % step["file"])
+            page.locator(sel).first.set_input_files(step["file"],
+                                                    timeout=8000)
         elif stype == "dialog":
-            # Dialog handling is set up via page.on("dialog") elsewhere;
-            # this step just logs the intent.
-            log(job_id, f"    → Dialog action: {step.get('action', 'accept')}")
+            _action = step.get("action", "accept")
+            if _action not in ("accept", "dismiss"):
+                raise ValueError("dialog action must be accept|dismiss")
+            # One-shot handler for the NEXT dialog, with expiry so it
+            # cannot fire on an unrelated dialog much later (F7/M7).
+            _timer = [None]
+            def _handle(dialog, _a=_action):
+                if _timer[0] is not None:
+                    _timer[0].cancel()
+                try:
+                    dialog.accept() if _a == "accept" else dialog.dismiss()
+                except Exception:
+                    pass
+            page.once("dialog", _handle)
+            _expiry = float(step.get("timeout", 30000)) / 1000.0
+            def _expire():
+                try:
+                    page.remove_listener("dialog", _handle)
+                except Exception:
+                    pass
+            _timer[0] = threading.Timer(max(1.0, _expiry), _expire)
+            _timer[0].daemon = True
+            _timer[0].start()
+            log(job_id, f"    → Next dialog will be: {_action} "
+                        f"(handler expires in {_expiry:.0f}s)")
         elif stype == "get_attribute":
+            if not str(step.get("attribute") or "").strip():
+                raise ValueError("get_attribute step needs an attribute")
             val = page.locator(sel).first.get_attribute(
-                step.get("attribute", ""), timeout=8000)
-            log(job_id, f"    → Attribute: {val}")
+                step["attribute"], timeout=8000)
+            _record_output(job_id, step, "get_attribute", val)
+            log(job_id, f"    → Attribute {step['attribute']!r} recorded")
         elif stype == "scroll":
             page.locator(sel).first.scroll_into_view_if_needed(timeout=8000)
         elif stype == "hover":
             page.locator(sel).first.hover(timeout=8000)
         elif stype == "press":
-            page.keyboard.press(step.get("key", "Enter"))
+            if not str(step.get("key") or "").strip():
+                raise ValueError("press step needs a key")
+            page.keyboard.press(step["key"])
         log(job_id, f"    ✓ [{stype}] {sel or step.get('url', '')}")
         return True, page
     except Exception as e:
+        if sel and not step.get("_healed") and (
+                step.get("fallbacks") or step.get("heal_hints")):
+            healed = _heal_selector(
+                page, sel, step.get("fallbacks"), step.get("heal_hints"),
+                job_id, promote_repairs=bool(step.get("promote_repairs")),
+                step_id=step.get("step_id") or step.get("id") or "",
+                target="activity")
+            if healed:
+                retry = dict(step, selector=healed, _healed=True)
+                return _execute_activity_step(page, retry, job_id)
         log(job_id, f"    ✗ [{stype}] failed: {e}")
         return False, page
+
+
 _logs: Dict[str, List[str]] = {}
 _status: Dict[str, str] = {}
 _summaries: Dict[str, Dict] = {}
 _pending: Dict[str, Dict[str, Any]] = {}  # job_id -> {"action": dict, "answer": ...}
 _stop_flags: set = set()
 _log_callbacks: Dict[str, Callable[[str], None]] = {}
+# Improvement #12: optional write-through JobStore per job (see job_store.py).
+_job_stores: Dict[str, Any] = {}
+# Improvement #4: repair patches recorded for promotion (promote_repairs=True).
+_repair_patches: Dict[str, List[Dict]] = {}
+# get_text/get_attribute/screenshot results per job (summary outputs).
+_outputs: Dict[str, List[Dict]] = {}
+_store_warned: set = set()
+
+# Bounded in-process state (F7/M6): logs per job and retained finished
+# jobs are capped; live jobs are never evicted.
+MAX_LOG_LINES = 2000
+MAX_RETAINED_JOBS = 100
+_TERMINAL = ("done", "error", "stopped", "interrupted")
+
+#: Poll interval while waiting for an operator handoff answer.
+PENDING_POLL_S = 1.0
+
+
+def register_job_store(job_id: str, store) -> None:
+    """Attach a JobStore so status/summary/pending/progress persist."""
+    if store is not None:
+        with _lock:
+            _job_stores[job_id] = store
+
+
+def _store_for(job_id):
+    with _lock:
+        return _job_stores.get(job_id)
+
+
+def get_repair_patches(job_id: str) -> List[Dict]:
+    """Repair patches recorded during a job (for DB promotion)."""
+    with _lock:
+        return list(_repair_patches.get(job_id, []))
+
+
+def _record_repair_patch(job_id, patch: Dict):
+    if job_id:
+        with _lock:
+            _repair_patches.setdefault(job_id, []).append(dict(patch))
 
 
 def _rpa_home() -> Path:
@@ -125,7 +347,10 @@ def _rpa_home() -> Path:
 def append_log(job_id: str, msg: str):
     """Store a log line for a job and fan it out to any live callback."""
     with _lock:
-        _logs.setdefault(job_id, []).append(msg)
+        lines = _logs.setdefault(job_id, [])
+        lines.append(msg)
+        if len(lines) > MAX_LOG_LINES:
+            del lines[:len(lines) - MAX_LOG_LINES]
         cb = _log_callbacks.get(job_id)
     if cb is not None:
         try:
@@ -140,9 +365,52 @@ def get_logs(job_id: str) -> List[str]:
         return list(_logs.get(job_id, []))
 
 
+def _store_write(job_id, fn, what):
+    """Write through to the JobStore; surface failures once per job.
+
+    F7/M11: store failures used to be swallowed, so persistence could
+    silently stop while the job looked healthy.
+    """
+    store = _store_for(job_id)
+    if store is None:
+        return
+    try:
+        fn(store)
+    except Exception as exc:
+        with _lock:
+            first = job_id not in _store_warned
+            _store_warned.add(job_id)
+        if first:
+            append_log(job_id, "⚠ job persistence failed (%s): %s — "
+                               "status may not survive a restart"
+                       % (what, exc))
+
+
+def _prune_finished():
+    """Evict oldest finished jobs beyond MAX_RETAINED_JOBS (F7/M6)."""
+    with _lock:
+        finished = [j for j, st in _status.items() if st in _TERMINAL]
+        excess = len(_status) - MAX_RETAINED_JOBS
+        for job_id in finished[:max(0, excess)]:
+            _logs.pop(job_id, None)
+            _status.pop(job_id, None)
+            _summaries.pop(job_id, None)
+            _pending.pop(job_id, None)
+            _stop_flags.discard(job_id)
+            _log_callbacks.pop(job_id, None)
+            _job_stores.pop(job_id, None)
+            _repair_patches.pop(job_id, None)
+            _outputs.pop(job_id, None)
+            _store_warned.discard(job_id)
+
+
 def set_status(job_id: str, status: str):
     with _lock:
         _status[job_id] = status
+    _store_write(job_id, lambda st: st.set_status(job_id, status),
+                 "set_status")
+    if status in _TERMINAL:
+        _prune_finished()
 
 
 def get_status(job_id: str) -> str:
@@ -153,6 +421,8 @@ def get_status(job_id: str) -> str:
 def set_summary(job_id: str, summary: Dict):
     with _lock:
         _summaries[job_id] = summary
+    _store_write(job_id, lambda st: st.set_summary(job_id, summary),
+                 "set_summary")
 
 
 def get_summary(job_id: str) -> Dict:
@@ -175,6 +445,10 @@ def set_pending_action(job_id: str, action: Dict):
     """Register a human-handoff question; the worker polls for an answer."""
     with _lock:
         _pending[job_id] = {"action": dict(action), "answer": None}
+    _store_write(
+        job_id,
+        lambda st: st.set_pending_action(job_id, dict(action)),
+        "set_pending_action")
 
 
 def get_pending_action(job_id: str) -> Optional[Dict]:
@@ -206,6 +480,45 @@ def answer_action(job_id: str, answer: str) -> bool:
 def clear_action(job_id: str):
     with _lock:
         _pending.pop(job_id, None)
+    _store_write(job_id,
+                 lambda st: st.set_pending_action(job_id, None),
+                 "clear_pending_action")
+
+
+def _wait_for_answer(job_id: str, timeout_s: float):
+    """Poll for an operator answer; None on timeout or stop request.
+
+    An empty-string answer IS an answer (F7/M4: ``if resp:`` polling
+    made blank answers unanswerable). Stop is honoured during the
+    wait instead of after up to 5 minutes (F7/M3).
+    """
+    waited = 0.0
+    while waited < timeout_s:
+        resp = get_action_response(job_id)
+        if resp is not None:
+            return resp
+        if is_stop_requested(job_id):
+            return None
+        time.sleep(PENDING_POLL_S)
+        waited += PENDING_POLL_S
+    return get_action_response(job_id)
+
+
+def _record_output(job_id, step, kind, value):
+    if not job_id:
+        return
+    with _lock:
+        _outputs.setdefault(job_id, []).append({
+            "step_id": step.get("step_id") or step.get("id") or "",
+            "type": kind,
+            "selector": step.get("selector", ""),
+            "value": value,
+        })
+
+
+def get_outputs(job_id: str) -> List[Dict]:
+    with _lock:
+        return list(_outputs.get(job_id, []))
 
 
 def reset_job_state(job_id: str):
@@ -216,6 +529,11 @@ def reset_job_state(job_id: str):
         _summaries.pop(job_id, None)
         _pending.pop(job_id, None)
         _stop_flags.discard(job_id)
+        _repair_patches.pop(job_id, None)
+        _outputs.pop(job_id, None)
+        _log_callbacks.pop(job_id, None)
+        _job_stores.pop(job_id, None)
+        _store_warned.discard(job_id)
 
 # DEVIATION from upstream: temp uploads live under our rpa home dir,
 # not the repo-local storage/ (no Docker bind-mount here).
@@ -238,67 +556,108 @@ except ImportError:
 # ──────────────────────────────────────────────────────────────
 
 def log(job_id: str, msg: str):
-    """Raw developer log line."""
+    """Raw developer log line (registry + callback; not stdout)."""
     append_log(job_id, msg)
-    print(msg, flush=True)
 
 
 def ulog(job_id: str, event_type: str, **kwargs):
     """Structured user-friendly log event (JSON envelope)."""
     payload = json.dumps({"_t": event_type, **kwargs}, ensure_ascii=False)
     append_log(job_id, payload)
-    print(payload, flush=True)
 
 
 def load_data_file(path: str) -> List[Dict[str, str]]:
+    """Load CSV/XLSX rows as dicts. Malformed shapes fail loudly (F7/M9):
+    duplicate headers, extra CSV columns. Short rows pad with ""."""
     p = Path(path)
     if p.suffix.lower() in (".xlsx", ".xls"):
         if not HAS_OPENPYXL:
             raise RuntimeError("openpyxl not installed — cannot read Excel files")
         wb = openpyxl.load_workbook(p, read_only=True, data_only=True)
-        ws = wb.active
-        rows = list(ws.iter_rows(values_only=True))
+        try:
+            ws = wb.active
+            rows = list(ws.iter_rows(values_only=True))
+        finally:
+            wb.close()
         if not rows:
             return []
-        headers = [str(h) if h is not None else "" for h in rows[0]]
+        headers = [str(h).strip() if h is not None else "" for h in rows[0]]
+        _check_headers(headers)
         result = []
         for row in rows[1:]:
+            if row is None or all(v is None for v in row):
+                continue
             result.append({
-                headers[i]: (str(row[i]) if row[i] is not None else "")
+                headers[i]: (str(row[i]) if i < len(row)
+                             and row[i] is not None else "")
                 for i in range(len(headers))
             })
-        wb.close()
         return result
-    else:
-        with open(p, newline="", encoding="utf-8") as f:
-            return list(csv.DictReader(f))
+    with open(p, newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        _check_headers(list(reader.fieldnames or []))
+        result = []
+        for row in reader:
+            if None in row and row[None]:
+                raise ValueError(
+                    "data file row has more columns than the header: %r"
+                    % (row[None],))
+            result.append({k: (v if v is not None else "")
+                           for k, v in row.items() if k is not None})
+        return result
+
+
+def _check_headers(headers):
+    seen = set()
+    for h in headers:
+        if h in seen:
+            raise ValueError("data file has duplicate header %r" % h)
+        seen.add(h)
 
 
 def resolve_value(mapping: Dict, row: Dict[str, str]) -> str:
+    """Resolve a field mapping's value. Unknown sources and missing
+    CSV columns raise instead of silently resolving to "" (F7/M9: a
+    renamed column used to turn a run into a silent no-op success)."""
     source = mapping.get("source", "csv_column")
     if source == "literal":
         val = mapping.get("literal_value", "")
+        val = "" if val is None else str(val)
     elif source == "human_input":
         return ""
-    else:
+    elif source == "csv_column":
         col = mapping.get("csv_column", "")
-        val = row.get(col, "").strip()
+        if col not in row and row:
+            raise FieldError(
+                "data file has no column %r (columns: %s)"
+                % (col, sorted(row)))
+        raw = row.get(col)
+        val = "" if raw is None else str(raw).strip()
+    else:
+        raise FieldError("unknown value source %r" % source)
 
     value_map = mapping.get("value_map", [])
     if value_map:
         for vmap in value_map:
             if val == vmap.get("from_val"):
-                return vmap.get("to_val")
-
+                mapped = vmap.get("to_val")
+                return "" if mapped is None else str(mapped)
     return val
 
 
 def human_delay(ms: int, jitter_pct: float = 0.2):
+    """Sleep ~ms with a wide lognormal spread (F7/M1).
+
+    The old ±20% uniform meant 300ms steps always landed in 240–360ms.
+    Lognormal factor (sigma 0.45, clamped 0.3–3x) gives occasional
+    short and long pauses like a person between actions.
+    """
     if ms <= 0:
         return
-    jitter = ms * jitter_pct * (random.random() * 2 - 1)
-    actual = max(10, ms + jitter)
-    time.sleep(actual / 1000.0)
+    import math
+    factor = math.exp(random.gauss(-0.1, 0.45))
+    factor = max(0.3, min(3.0, factor))
+    time.sleep(max(0.005, ms * factor / 1000.0))
 
 
 # ──────────────────────────────────────────────────────────────
@@ -307,21 +666,42 @@ def human_delay(ms: int, jitter_pct: float = 0.2):
 #  Checks the main page first, then all frames (iframes).
 # ──────────────────────────────────────────────────────────────
 
+def _frames(page):
+    try:
+        return [fr for fr in page.frames if fr != page.main_frame]
+    except Exception:
+        return []
+
+
 def resolve_frame(page, selector: str, timeout_ms: int = 4000):
-    """Return (frame_or_page, locator) for the first frame that has the selector."""
+    """Return (frame_or_page, locator) owning the selector.
+
+    F7/M7: the full timeout used to be spent per frame sequentially —
+    many iframes multiplied an 8s timeout into minutes. Now an instant
+    count() probe checks every frame first, and any waiting happens
+    once, inside the single ``timeout_ms`` budget.
+    """
+    contexts = [page] + _frames(page)
+    for ctx in contexts:
+        try:
+            loc = ctx.locator(selector).first
+            if loc.count() > 0:
+                return ctx, loc
+        except Exception:
+            continue
+    # Nothing attached yet: wait once on the main page within budget,
+    # then re-probe frames instantly.
     try:
         loc = page.locator(selector).first
         loc.wait_for(state="attached", timeout=timeout_ms)
         return page, loc
     except Exception:
         pass
-    for frame in page.frames:
-        if frame == page.main_frame:
-            continue
+    for ctx in contexts[1:]:
         try:
-            loc = frame.locator(selector).first
-            loc.wait_for(state="attached", timeout=timeout_ms)
-            return frame, loc
+            loc = ctx.locator(selector).first
+            if loc.count() > 0:
+                return ctx, loc
         except Exception:
             continue
     return page, page.locator(selector).first
@@ -329,28 +709,51 @@ def resolve_frame(page, selector: str, timeout_ms: int = 4000):
 
 def check_error(page, step: Dict, action_to: int):
     """Check for a page error after submit using error_selector.
-    Returns (found: bool, error_text: str).
-    Checks main page then iframes. Only matches visible elements.
-    If error_text_contains is set, also checks inner text."""
+    Returns (found: bool, error_text: str). Instant visibility probes
+    across frames first, then one bounded wait on the main page
+    (F7/M7: no per-frame timeout multiplication)."""
     error_sel = step.get("error_selector", "")
     if not error_sel:
         return False, ""
     text_contains = step.get("error_text_contains", "")
     short_to = min(action_to, 3000)
-    for ctx in [page] + [fr for fr in page.frames if fr != page.main_frame]:
+    contexts = [page] + _frames(page)
+
+    def _visible_text(ctx):
+        loc = ctx.locator(error_sel).first
         try:
-            loc = ctx.locator(error_sel).first
-            loc.wait_for(state="visible", timeout=short_to)
-            inner = ""
-            try:
-                inner = loc.inner_text(timeout=short_to).strip()
-            except Exception:
-                pass
-            if text_contains and text_contains not in inner:
-                continue
-            return True, inner
+            if loc.count() == 0 or loc.is_visible() is False:
+                return None
         except Exception:
-            continue
+            return None
+        try:
+            return loc.inner_text(timeout=1000).strip()
+        except Exception:
+            return ""
+
+    for ctx in contexts:
+        inner = _visible_text(ctx)
+        if inner is not None and (not text_contains
+                                  or text_contains in inner):
+            return True, inner
+    # Give the main page a bounded chance to render the error.
+    try:
+        loc = page.locator(error_sel).first
+        loc.wait_for(state="visible", timeout=short_to)
+        inner = ""
+        try:
+            inner = loc.inner_text(timeout=1000).strip()
+        except Exception:
+            pass
+        if not text_contains or text_contains in inner:
+            return True, inner
+    except Exception:
+        pass
+    for ctx in contexts[1:]:
+        inner = _visible_text(ctx)
+        if inner is not None and (not text_contains
+                                  or text_contains in inner):
+            return True, inner
     return False, ""
 
 
@@ -358,7 +761,157 @@ def check_error(page, step: Dict, action_to: int):
 #  Field-filling logic
 # ──────────────────────────────────────────────────────────────
 
-def fill_field(page, field_cfg: Dict, row: Dict[str, str], delay: Dict, job_id: str = None, temp_files: list = None):
+# ── file_upload download bounds (F7/H8) ──────────────────────────────
+DEFAULT_UPLOAD_MAX_MB = 25.0
+ABSOLUTE_UPLOAD_MAX_MB = 100.0
+DOWNLOAD_TIMEOUT_S = 15.0
+
+
+def _effective_max_bytes(field_cfg) -> int:
+    max_mb = float(field_cfg.get("file_max_mb", 0) or 0)
+    if max_mb <= 0:
+        max_mb = DEFAULT_UPLOAD_MAX_MB
+    return int(min(max_mb, ABSOLUTE_UPLOAD_MAX_MB) * 1024 * 1024)
+
+
+def _validate_download_url(url: str, allow_private: bool = False):
+    """Refuse non-http(s) and private/loopback download targets (SSRF).
+
+    A recipe/CSV value must not make the dashboard host fetch internal
+    services. ``allow_private_url`` on the field opts in explicitly
+    (e.g. a deliberate localhost file server).
+    """
+    import ipaddress
+    import socket
+    import urllib.parse
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise FieldError("file_upload external_url scheme must be "
+                         "http/https, got %r" % parsed.scheme)
+    host = parsed.hostname or ""
+    if not host:
+        raise FieldError("file_upload external_url has no host")
+    if allow_private:
+        return
+    if host.lower() in ("localhost",) or host.lower().endswith(".local"):
+        raise FieldError("file_upload external_url host %r is local; "
+                         "set allow_private_url to permit" % host)
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except Exception as exc:
+        raise FieldError("file_upload external_url DNS failed for %r: %s"
+                         % (host, exc))
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if (ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_reserved or ip.is_multicast
+                or ip.is_unspecified):
+            raise FieldError(
+                "file_upload external_url host %r resolves to "
+                "non-public %s; set allow_private_url to permit"
+                % (host, ip))
+
+
+def _safe_temp_dest(job_id, filename: str) -> Path:
+    """Job-scoped temp path confined to TEMP_ATTACHMENTS_DIR.
+
+    The filename comes from Content-Disposition/URL and may contain
+    ``../`` segments — basename + sanitise + confinement check (F7/H8).
+    """
+    import re as _re
+    import uuid as _uuid
+    name = Path(str(filename or "attachment")).name
+    name = _re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._") \
+        or "attachment"
+    name = name[:120]
+    dest = (TEMP_ATTACHMENTS_DIR
+            / ("%s_%s_%s" % (job_id or "job", _uuid.uuid4().hex[:8], name)))
+    if dest.resolve().parent != TEMP_ATTACHMENTS_DIR.resolve():
+        raise FieldError("file_upload temp path escapes attachments dir")
+    return dest
+
+
+def _download_bounded(url: str, dest: Path, max_bytes: int,
+                      allow_private: bool = False) -> str:
+    """Stream ``url`` to ``dest`` with timeout + size cap.
+
+    Redirect targets are re-validated. Returns the suggested filename.
+    Partial files are removed on failure.
+    """
+    import urllib.parse
+    import urllib.request
+
+    class _GuardedRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            _validate_download_url(newurl, allow_private)
+            return super().redirect_request(req, fp, code, msg,
+                                            headers, newurl)
+
+    _validate_download_url(url, allow_private)
+    opener = urllib.request.build_opener(_GuardedRedirect)
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    filename = None
+    try:
+        with opener.open(req, timeout=DOWNLOAD_TIMEOUT_S) as resp:
+            _validate_download_url(resp.geturl(), allow_private)
+            disposition = resp.headers.get("Content-Disposition", "")
+            if disposition:
+                import re
+                m = re.search(
+                    r'filename\*?=["\']?(?:UTF-8\'\')?([^"\';\r\n]+)',
+                    disposition, re.IGNORECASE)
+                if m:
+                    filename = urllib.parse.unquote(
+                        m.group(1).strip().strip('"\''))
+            if not filename:
+                filename = Path(
+                    urllib.parse.urlparse(resp.geturl()).path).name \
+                    or "attachment"
+            length = resp.headers.get("Content-Length")
+            if length and int(length) > max_bytes:
+                raise FieldError(
+                    "file_upload download is %s bytes, over the %d-byte cap"
+                    % (length, max_bytes))
+            written = 0
+            with open(dest, "wb") as fh:
+                while True:
+                    chunk = resp.read(64 * 1024)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > max_bytes:
+                        raise FieldError(
+                            "file_upload download exceeds the %d-byte cap"
+                            % max_bytes)
+                    fh.write(chunk)
+    except FieldError:
+        dest.unlink(missing_ok=True)
+        raise
+    except Exception as exc:
+        dest.unlink(missing_ok=True)
+        raise FieldError("file_upload (external_url): download failed "
+                         "for %r: %s" % (url, exc))
+    return filename
+
+
+def _ask_operator(job_id, action: Dict, timeout_s=PENDING_ACTION_TIMEOUT_S):
+    """Register a pending handoff and wait for the answer.
+
+    Returns the answer (possibly ""); raises FieldError on timeout or
+    stop. Answers are never logged (F7/M6).
+    """
+    if not job_id:
+        raise FieldError("human handoff needs a job_id/operator channel")
+    set_pending_action(job_id, action)
+    resp = _wait_for_answer(job_id, timeout_s)
+    clear_action(job_id)
+    if resp is None:
+        raise FieldError("operator handoff timed out or job stopped: %s"
+                         % action.get("type"))
+    return resp
+
+
+def fill_field(page, field_cfg: Dict, row: Dict[str, str], delay: Dict, job_id: str = None, temp_files: list = None, step_id: str = "", promote_repairs: bool = False):
     selector   = field_cfg.get("selector", "")
     field_type = field_cfg.get("field_type", "text")
     value      = resolve_value(field_cfg, row)
@@ -367,67 +920,56 @@ def fill_field(page, field_cfg: Dict, row: Dict[str, str], delay: Dict, job_id: 
 
     # ── human_input ──
     if field_type == "human_input":
-        question = field_cfg.get("human_input_question", "Please provide the required input:")
-        if job_id:
-            log(job_id, f"    → [Human Input] Waiting for operator: {question}")
-            ulog(job_id, "ask", question=question)
-            set_pending_action(job_id, {"type": "human_input", "question": question})
-            waited = 0
-            resp = None
-            while waited < 300:
-                resp = get_action_response(job_id)
-                if resp:
-                    break
-                time.sleep(1)
-                waited += 1
-            clear_action(job_id)
-            if not resp:
-                raise FieldError(f"Human input timed out for: {question}")
-            log(job_id, f"    ✓ [Human Input] Received. Filling '{selector}'...")
-            ulog(job_id, "answer", question=question, answer=resp)
-            if selector:
-                frame, el = resolve_frame(page, selector, action_to)
-                el.wait_for(state="visible", timeout=action_to)
-                el.click(timeout=action_to)
-                el.fill("", timeout=action_to)
-                el.fill(resp, timeout=action_to)
+        question = field_cfg.get("human_input_question",
+                                 "Please provide the required input:")
+        log(job_id, f"    → [Human Input] Waiting for operator: {question}")
+        ulog(job_id, "ask", question=question)
+        resp = _ask_operator(job_id, {
+            "type": "human_input", "question": question,
+            "input_type": "text", "options": []})
+        log(job_id, f"    ✓ [Human Input] Received ({len(resp)} chars). "
+                    f"Filling '{selector}'...")
+        ulog(job_id, "answer", question=question,
+             answer_length=len(resp))
+        if selector:
+            frame, el = resolve_frame(page, selector, action_to)
+            el.wait_for(state="visible", timeout=action_to)
+            el.click(timeout=action_to)
+            el.fill("", timeout=action_to)
+            el.fill(resp, timeout=action_to)
         return
 
     # ── split_fill ──
     if field_type == "split_fill":
         source = field_cfg.get("source", "csv_column")
         if source == "human_input":
-            question = field_cfg.get("human_input_question", "Please provide the required input:")
-            if job_id:
-                log(job_id, f"    → [Human Input] Waiting for operator: {question}")
-                ulog(job_id, "ask", question=question)
-                set_pending_action(job_id, {"type": "human_input", "question": question})
-                waited = 0
-                resp = None
-                while waited < 300:
-                    resp = get_action_response(job_id)
-                    if resp:
-                        break
-                    time.sleep(1)
-                    waited += 1
-                clear_action(job_id)
-                if not resp:
-                    raise FieldError(f"Human input timed out for: {question}")
-                log(job_id, f"    ✓ [Human Input] Received. Splitting across boxes...")
-                ulog(job_id, "answer", question=question, answer=resp)
-                source_value = resp
-            else:
-                source_value = ""
+            question = field_cfg.get("human_input_question",
+                                     "Please provide the required input:")
+            log(job_id, f"    → [Human Input] Waiting for operator: {question}")
+            ulog(job_id, "ask", question=question)
+            source_value = _ask_operator(job_id, {
+                "type": "human_input", "question": question,
+                "input_type": "text", "options": []})
+            log(job_id, "    ✓ [Human Input] Received. Splitting "
+                        "across boxes...")
+            ulog(job_id, "answer", question=question,
+                 answer_length=len(source_value))
         else:
             source_value = resolve_value(field_cfg, row)
         boxes = field_cfg.get("split_boxes", [])
+        if not boxes:
+            raise FieldError("split_fill field has no split_boxes")
+        if not source_value and not field_cfg.get("optional"):
+            raise FieldError("split_fill value is empty")
         pos = 0
+        errors = []
         for box in boxes:
             box_sel = box.get("selector", "")
             box_len = int(box.get("length", 1))
             chunk = source_value[pos:pos + box_len]
             pos += box_len
             if not box_sel:
+                errors.append("split_fill box without selector")
                 continue
             try:
                 frame, el = resolve_frame(page, box_sel, action_to)
@@ -437,142 +979,116 @@ def fill_field(page, field_cfg: Dict, row: Dict[str, str], delay: Dict, job_id: 
                 el.fill(chunk, timeout=action_to)
                 human_delay(delay.get("between_fields_ms", 100))
             except Exception as e:
-                if job_id:
-                    log(job_id, f"    ⚠ split_fill box '{box_sel}': {e}")
+                errors.append("split_fill box %r: %s" % (box_sel, e))
+        if errors:
+            raise FieldError("; ".join(errors))
         return
 
     # ── file_upload ──
-    # Uploads a file to an <input type="file"> element.
-    # The CSV column (or literal value) must contain the absolute path of the
-    # file on the server filesystem.
-    # Three optional constraints are read from the mapping config:
-    #   file_accept  : "image"  → only image/* MIME types
-    #                  "pdf"    → only application/pdf and common doc types
-    #                  "any"    → no MIME restriction (default)
-    #   file_max_mb  : maximum allowed file size in MB (0 = no limit)
-    # If a constraint is violated the field raises FieldError (row fails).
+    # Constraints: file_accept image|pdf|any; file_max_mb size cap
+    # (default 25 MB, absolute 100 MB — downloads are streamed with a
+    # timeout and cap, never read unbounded into memory/disk, F7/H8).
     if field_type == "file_upload":
         import mimetypes
         file_path = value.strip()
         if not file_path:
-            if job_id:
-                log(job_id, f"    ⚠ file_upload: no file path in CSV/literal for selector '{selector}' — skipping")
-            return
-
+            if field_cfg.get("optional") or field_cfg.get("allow_empty"):
+                if job_id:
+                    log(job_id, "    → file_upload: empty value, "
+                                "optional field skipped")
+                return
+            raise FieldError(
+                "file_upload: no file path in CSV/literal for "
+                "selector %r" % selector)
+        max_bytes = _effective_max_bytes(field_cfg)
         file_source = field_cfg.get("file_source", "server_path")
-        _temp_file_to_cleanup = None  # track any temp file we create, so we can delete it after upload
+        _temp_file_to_cleanup = None
 
         if file_source == "local_disk":
-            # DEVIATION from upstream: no Docker here — the engine runs on the
-            # same machine as the operator, so "local disk" just means this
-            # machine's filesystem. We copy it into our temp_attachments dir
-            # under a job-scoped name so concurrent runs don't collide,
-            # then delete the copy after set_input_files() completes.
             import shutil
             src = Path(file_path)
             if not src.exists():
                 raise FieldError(
                     f"file_upload (local_disk): file not found: {file_path}. "
-                    f"The path must be readable on this machine."
-                )
-            dest = TEMP_ATTACHMENTS_DIR / f"{job_id}_{src.name}"
+                    f"The path must be readable on this machine.")
+            if src.stat().st_size > max_bytes:
+                raise FieldError(
+                    "file_upload: file %r exceeds the %d-byte cap"
+                    % (src.name, max_bytes))
+            dest = _safe_temp_dest(job_id, src.name)
             shutil.copy2(str(src), str(dest))
             _temp_file_to_cleanup = dest
             p_file = dest
             if job_id:
                 log(job_id, f"    → [file_upload] local_disk: copied '{src.name}' to temp_attachments for upload")
-
         elif file_source == "external_url":
-            # file_path is an HTTP/HTTPS URL (e.g. an S3 presigned URL or any public link).
-            # Download it into temp_attachments/ under a job-scoped name, upload, then delete.
-            import urllib.request
-            import urllib.parse
             import re as _re
             url_str = file_path
             _gdrive_file = _re.search(r'drive\.google\.com/file/d/([^/?#]+)', url_str)
-            _gdocs_file  = _re.search(r'docs\.google\.com/\w+/d/([^/?#]+)', url_str)
+            _gdocs_file = _re.search(r'docs\.google\.com/\w+/d/([^/?#]+)', url_str)
             if _gdrive_file:
                 url_str = f"https://drive.google.com/uc?export=download&id={_gdrive_file.group(1)}"
             elif _gdocs_file:
                 url_str = f"https://drive.google.com/uc?export=download&id={_gdocs_file.group(1)}"
             if job_id:
-                log(job_id, f"    → [file_upload] external_url: downloading from URL to temp_attachments...")
-                ulog(job_id, "file_downloading", url=url_str)
-            try:
-                req = urllib.request.Request(url_str, headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req) as resp:
-                    content_disposition = resp.headers.get("Content-Disposition", "")
-                    url_filename = None
-                    if content_disposition:
-                        import re
-                        m = re.search(r'filename\*?=["\']?(?:UTF-8\'\')?([^"\';\r\n]+)', content_disposition, re.IGNORECASE)
-                        if m:
-                            url_filename = urllib.parse.unquote(m.group(1).strip().strip('"\''))
-                    if not url_filename:
-                        parsed = urllib.parse.urlparse(url_str)
-                        url_filename = Path(parsed.path).name or "attachment"
-                    dest = TEMP_ATTACHMENTS_DIR / f"{job_id}_{url_filename}"
-                    dest.write_bytes(resp.read())
-            except Exception as dl_err:
-                raise FieldError(f"file_upload (external_url): download failed for '{url_str}': {dl_err}")
+                log(job_id, "    → [file_upload] external_url: downloading (bounded)...")
+                ulog(job_id, "file_downloading")
+            dest = _safe_temp_dest(job_id, "download")
+            url_filename = _download_bounded(
+                url_str, dest, max_bytes,
+                allow_private=bool(field_cfg.get("allow_private_url")))
+            # Rename to the suggested (sanitised, confined) name so the
+            # MIME check and upload see the real extension.
+            named = _safe_temp_dest(job_id, url_filename)
+            dest.replace(named)
+            dest = named
             _temp_file_to_cleanup = dest
             p_file = dest
             if job_id:
                 log(job_id, f"    ✓ [file_upload] external_url: downloaded '{url_filename}'")
                 ulog(job_id, "file_downloaded", filename=url_filename)
-
-        else:
-            # "server_path" (default) — value is already an absolute path on the server filesystem
+        elif file_source == "server_path":
             p_file = Path(file_path)
+        else:
+            raise FieldError("unknown file_source %r" % file_source)
 
         if not p_file.exists():
             raise FieldError(f"file_upload: file not found: {file_path}")
+        if p_file.stat().st_size > max_bytes:
+            raise FieldError(
+                "file_upload: file '%s' is %.2f MB, exceeds limit of "
+                "%.2f MB" % (p_file.name,
+                             p_file.stat().st_size / (1024 * 1024),
+                             max_bytes / (1024 * 1024)))
 
-        # ── size check ──
-        file_max_mb = float(field_cfg.get("file_max_mb", 0) or 0)
-        if file_max_mb > 0:
-            size_mb = p_file.stat().st_size / (1024 * 1024)
-            if size_mb > file_max_mb:
-                raise FieldError(
-                    f"file_upload: file '{p_file.name}' is {size_mb:.2f} MB, "
-                    f"exceeds limit of {file_max_mb} MB"
-                )
-
-        # ── MIME / accept check ──
         file_accept = field_cfg.get("file_accept", "any")
         mime_type, _ = mimetypes.guess_type(str(p_file))
         mime_type = mime_type or "application/octet-stream"
-
         if file_accept == "image":
             if not mime_type.startswith("image/"):
                 raise FieldError(
                     f"file_upload: file '{p_file.name}' (MIME: {mime_type}) is not an image — "
-                    f"only image/* files are accepted for this field"
-                )
+                    f"only image/* files are accepted for this field")
         elif file_accept == "pdf":
-            # Accept PDF and common document types
             _PDF_DOC_MIMES = {
-                "application/pdf",
-                "application/msword",
+                "application/pdf", "application/msword",
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                 "application/vnd.ms-excel",
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 "application/vnd.ms-powerpoint",
                 "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-                "text/plain",
-                "application/rtf",
+                "text/plain", "application/rtf",
             }
             if mime_type not in _PDF_DOC_MIMES:
                 raise FieldError(
                     f"file_upload: file '{p_file.name}' (MIME: {mime_type}) is not an accepted "
-                    f"PDF/document type for this field"
-                )
-        # "any" → no MIME restriction
+                    f"PDF/document type for this field")
+        elif file_accept != "any":
+            raise FieldError("unknown file_accept %r" % file_accept)
 
         if job_id:
             log(job_id, f"    → [file_upload] Uploading '{p_file.name}' ({mime_type}) to '{selector}'...")
             ulog(job_id, "file_upload", selector=selector, filename=p_file.name, mime=mime_type)
-
         try:
             frame, el = resolve_frame(page, selector, action_to)
             el.wait_for(state="attached", timeout=action_to)
@@ -583,21 +1099,23 @@ def fill_field(page, field_cfg: Dict, row: Dict[str, str], delay: Dict, job_id: 
         except Exception as e:
             raise FieldError(f"file_upload: could not set file on '{selector}': {e}")
         finally:
-            # Clean up any temp file we created (local_disk copy or external_url download)
             if _temp_file_to_cleanup:
                 if temp_files is not None:
                     temp_files.append(_temp_file_to_cleanup)
                 else:
-                    if _temp_file_to_cleanup.exists():
-                        try:
-                            _temp_file_to_cleanup.unlink()
-                            if job_id:
-                                log(job_id, f"    → [file_upload] temp file '{_temp_file_to_cleanup.name}' removed.")
-                        except Exception:
-                            pass
+                    _temp_file_to_cleanup.unlink(missing_ok=True)
         return
 
-    if not value and field_type not in ("checkbox", "click"):
+    if not value and field_type not in ("checkbox", "click", "radio"):
+        # Empty data value: skip loudly and record it, never silently
+        # (F7/M9). A missing/renamed column already raised above;
+        # file_upload empty fails in its own branch.
+        if job_id:
+            log(job_id, "    → %s %r: empty value, field skipped"
+                        % (field_type, selector))
+            _record_output(job_id, {"step_id": step_id,
+                                    "selector": selector},
+                           "skipped_empty_field", field_type)
         return
 
     try:
@@ -607,8 +1125,12 @@ def fill_field(page, field_cfg: Dict, row: Dict[str, str], delay: Dict, job_id: 
             el.click(timeout=action_to)
             el.fill("", timeout=action_to)
             if char_delay > 0:
+                # Jittered per-char delay (was metronomic fixed delay).
+                import math
                 for ch in value:
-                    el.type(ch, delay=char_delay)
+                    factor = max(0.3, min(3.0, math.exp(
+                        random.gauss(-0.06, 0.35))))
+                    el.type(ch, delay=max(1, int(char_delay * factor)))
             else:
                 el.fill(value, timeout=action_to)
 
@@ -618,10 +1140,10 @@ def fill_field(page, field_cfg: Dict, row: Dict[str, str], delay: Dict, job_id: 
             try:
                 el.select_option(value=value, timeout=action_to)
             except Exception:
-                try:
-                    el.select_option(label=value, timeout=action_to)
-                except Exception:
-                    pass
+                # Label fallback; if that also fails the FieldError
+                # below fails the step (wrong dropdown value used to
+                # count as success, F7/H1).
+                el.select_option(label=value, timeout=action_to)
 
         elif field_type == "radio":
             radio_sel = selector
@@ -646,7 +1168,26 @@ def fill_field(page, field_cfg: Dict, row: Dict[str, str], delay: Dict, job_id: 
             frame, el = resolve_frame(page, selector, action_to)
             el.click(timeout=action_to)
 
+        else:
+            raise FieldError("unknown field_type %r" % field_type)
+
     except Exception as e:
+        # Self-healing hook: one retry with a fallback/repaired selector
+        # (field_mapping may carry its own fallbacks/heal_hints) before
+        # the FieldError reaches the step's on_error policy.
+        if selector and not field_cfg.get("_healed") and (
+                field_cfg.get("fallbacks") or field_cfg.get("heal_hints")):
+            healed = _heal_selector(
+                page, selector, field_cfg.get("fallbacks"),
+                field_cfg.get("heal_hints"), job_id,
+                promote_repairs=bool(field_cfg.get(
+                    "promote_repairs", promote_repairs)),
+                step_id=step_id, target="field")
+            if healed:
+                retry_cfg = dict(field_cfg, selector=healed, _healed=True)
+                return fill_field(page, retry_cfg, row, delay, job_id,
+                                  temp_files=temp_files, step_id=step_id,
+                                  promote_repairs=promote_repairs)
         raise FieldError(f"Field '{selector}' ({field_type}): {e}")
 
 
@@ -659,25 +1200,30 @@ class FieldError(Exception):
 # ──────────────────────────────────────────────────────────────
 
 def execute_login_steps(page, login_steps: List[Dict], delay: Dict, job_id: str):
+    """Run login steps; any failure raises (F7/H1: field/submit/wait
+    failures used to be logged and the flow continued logged-out)."""
     if not login_steps:
         return
     log(job_id, "  → Executing login steps...")
-    page_to   = delay.get("page_load_timeout_ms", 15000)
+    page_to = delay.get("page_load_timeout_ms", 15000)
     action_to = delay.get("action_timeout_ms", 8000)
 
     for step in login_steps:
+        if job_id and is_stop_requested(job_id):
+            raise FieldError("stop requested during login")
         url = step.get("url", "")
         if url:
             log(job_id, f"    → Navigating to {url}")
-            page.goto(url)
+            resp = page.goto(url)
+            status = getattr(resp, "status", None)
+            if isinstance(status, int) and status >= 400:
+                raise FieldError("login navigation to %s returned "
+                                 "HTTP %s" % (url, status))
             page.wait_for_load_state("networkidle", timeout=page_to)
 
         for field_cfg in step.get("fields", []):
-            try:
-                fill_field(page, field_cfg, {}, delay, job_id)
-                human_delay(delay.get("between_fields_ms", 100))
-            except FieldError as e:
-                log(job_id, f"    ⚠ {e}")
+            fill_field(page, field_cfg, {}, delay, job_id)
+            human_delay(delay.get("between_fields_ms", 100))
 
         submit_sel = step.get("submit_selector", "")
         if submit_sel:
@@ -690,7 +1236,9 @@ def execute_login_steps(page, login_steps: List[Dict], delay: Dict, job_id: str)
                 page.wait_for_url(f"**{wait_url}**", timeout=page_to)
                 log(job_id, f"    ✓ Reached {page.url}")
             except Exception:
-                log(job_id, f"    ✗ Expected URL containing '{wait_url}', got {page.url}")
+                raise FieldError(
+                    "login expected URL containing %r, got %s"
+                    % (wait_url, page.url))
 
 
 # ──────────────────────────────────────────────────────────────
@@ -698,32 +1246,84 @@ def execute_login_steps(page, login_steps: List[Dict], delay: Dict, job_id: str)
 # ──────────────────────────────────────────────────────────────
 
 def execute_step(page, step: Dict, row: Dict[str, str], delay: Dict, job_id: str):
-    """Execute one flow step for one CSV row. Returns (success: bool, active_page)."""
-    # RPAForge bridge: handle simple activity steps (from src/rpa/bridge.py).
-    # These use {"type": "click", "selector": "..."} format instead of
-    # the legacy field_mappings format.
-    if step.get("type") in ("goto", "click", "fill", "get_text", "wait_for",
-                            "screenshot", "evaluate", "select", "check",
-                            "upload", "dialog", "get_attribute", "scroll",
-                            "hover", "press"):
-        return _execute_activity_step(page, step, job_id)
+    """Execute one flow step for one CSV row. Returns (success, active_page).
 
-    label     = step.get("label", step.get("step_id", "?"))
-    url       = step.get("url", "")
-    page_to   = delay.get("page_load_timeout_ms", 15000)
+    Honest failures (F7/H1/H2): unknown step type, unknown on_error,
+    any field failure, captcha handoff failure, submit/wait failure
+    all return False — a step that did nothing never counts as success.
+    Temp upload files are cleaned on every exit path.
+    """
+    if step.get("type") is not None:
+        if step.get("type") in ACTIVITY_TYPES:
+            return _execute_activity_step(page, step, job_id)
+        log(job_id, "    ✗ unknown step type %r" % step.get("type"))
+        return False, page
+    temp_files: list = []
+    try:
+        return _execute_legacy_step(page, step, row, delay, job_id,
+                                    temp_files)
+    finally:
+        for tf in temp_files:
+            try:
+                Path(tf).unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
+def _target_fallbacks(step, target):
+    """Target-specific fallbacks first, then legacy shared list (F7/M4)."""
+    specific = step.get("%s_fallbacks" % target) or []
+    shared = step.get("fallbacks") or []
+    return list(specific) + [f for f in shared if f not in specific]
+
+
+def _target_hints(step, target):
+    hints = dict(step.get("heal_hints") or {})
+    hints.update(step.get("%s_heal_hints" % target) or {})
+    return hints
+
+
+def _execute_legacy_step(page, step, row, delay, job_id, temp_files):
+    label = step.get("label", step.get("step_id", "?"))
+    url = step.get("url", "")
+    page_to = delay.get("page_load_timeout_ms", 15000)
     action_to = delay.get("action_timeout_ms", 8000)
-
-    on_error    = step.get("on_error", "fail")
-    max_retries = int(step.get("max_retries", 2) or 2)
+    on_error = step.get("on_error", "fail") or "fail"
     dismiss_dialogs = step.get("dismiss_dialogs", False)
-    dialog_action   = step.get("dialog_action", "accept")
+    dialog_action = step.get("dialog_action", "accept") or "accept"
+
+    if on_error not in ("fail", "retry", "ask"):
+        log(job_id, "    ✗ [%s] unknown on_error %r" % (label, on_error))
+        return False, page
+    try:
+        max_retries = int(step.get("max_retries", 2))
+    except (TypeError, ValueError):
+        max_retries = -1
+    if not (0 <= max_retries <= 5):
+        log(job_id, "    ✗ [%s] max_retries must be 0..5, got %r"
+            % (label, step.get("max_retries")))
+        return False, page
+    if dialog_action not in ("accept", "dismiss"):
+        log(job_id, "    ✗ [%s] unknown dialog_action %r"
+            % (label, dialog_action))
+        return False, page
+    if not (url or step.get("field_mappings")
+            or step.get("submit_selector")
+            or step.get("captcha_image_selector")
+            or step.get("wait_for_url") or step.get("wait_for_selector")):
+        log(job_id, "    ✗ [%s] step does nothing (no url/fields/"
+                    "submit/captcha/wait)" % label)
+        return False, page
 
     if step.get("skip_if_no_data", False):
-        has_data = any(
-            resolve_value(fm, row)
-            for fm in step.get("field_mappings", [])
-            if fm.get("source") == "csv_column"
-        )
+        try:
+            has_data = any(
+                resolve_value(fm, row)
+                for fm in step.get("field_mappings", [])
+                if fm.get("source") == "csv_column")
+        except FieldError as exc:
+            log(job_id, "    ✗ [%s] %s" % (label, exc))
+            return False, page
         if not has_data:
             log(job_id, f"    → Skipping step '{label}' (no data)")
             return True, page
@@ -731,204 +1331,121 @@ def execute_step(page, step: Dict, row: Dict[str, str], delay: Dict, job_id: str
     if url:
         log(job_id, f"    → [{label}] Navigating to {url}")
         ulog(job_id, "navigate", label=label, url=url)
-        page.goto(url)
-        page.wait_for_load_state("networkidle", timeout=page_to)
+        try:
+            resp = page.goto(url)
+            status = getattr(resp, "status", None)
+            if isinstance(status, int) and status >= 400:
+                log(job_id, "    ✗ [%s] navigation returned HTTP %s"
+                    % (label, status))
+                return False, page
+            page.wait_for_load_state("networkidle", timeout=page_to)
+        except Exception as exc:
+            log(job_id, "    ✗ [%s] navigation failed: %s" % (label, exc))
+            return False, page
 
     human_input_mappings = [
         fm for fm in step.get("field_mappings", [])
         if fm.get("field_type") == "human_input"
-        or (fm.get("field_type") == "split_fill" and fm.get("source") == "human_input")
-    ]
+        or (fm.get("field_type") == "split_fill"
+            and fm.get("source") == "human_input")]
+    has_captcha = bool(step.get("captcha_image_selector")
+                       and step.get("captcha_input_selector"))
+
+    def error_decision(attempt, error_text):
+        """Apply on_error policy; True = retry the attempt."""
+        if on_error == "fail" or attempt >= max_retries:
+            if attempt >= max_retries and on_error != "fail":
+                log(job_id, f"    ✗ [{label}] Max retries "
+                            f"({max_retries}) reached — failing row.")
+                ulog(job_id, "retry_exhausted", label=label,
+                     max_retries=max_retries)
+            return False
+        if on_error == "retry":
+            if not human_input_mappings and not has_captcha:
+                log(job_id, f"    ✗ [{label}] on_error=retry but no "
+                            "human_input fields or captcha to re-ask "
+                            "— failing row.")
+                return False
+            return True
+        # ask
+        log(job_id, f"    → [{label}] Asking operator: retry or fail?")
+        ulog(job_id, "step_error_ask", label=label,
+             error_text=error_text, attempt=attempt,
+             options=["retry", "fail"])
+        try:
+            resp = _ask_operator(job_id, {
+                "type": "step_error", "label": label,
+                "question": "Step %r failed: %s — retry or fail?"
+                            % (label, error_text),
+                "error_text": error_text, "input_type": "choice",
+                "options": ["retry", "fail"]})
+        except FieldError:
+            return False
+        if resp.strip().lower() != "retry":
+            log(job_id, f"    ✗ [{label}] Operator chose to fail row.")
+            return False
+        if human_input_mappings or has_captcha:
+            return True
+        log(job_id, f"    ✗ [{label}] Operator chose retry but no "
+                    "human_input fields or captcha to re-ask — "
+                    "failing row.")
+        return False
 
     for attempt in range(max_retries + 1):
+        if is_stop_requested(job_id):
+            log(job_id, f"    🛑 [{label}] stop requested")
+            return False, page
         if attempt > 0:
-            log(job_id, f"    ↩ [{label}] Retrying (attempt {attempt} of {max_retries})...")
-            ulog(job_id, "retrying", label=label, attempt=attempt, max_retries=max_retries)
-            for fm in human_input_mappings:
-                try:
-                    fill_field(page, fm, row, delay, job_id)
-                    human_delay(delay.get("between_fields_ms", 100))
-                except FieldError as e:
-                    log(job_id, f"    ⚠ {e}")
-        else:
-            _step_temp_files = []
-            for fm in step.get("field_mappings", []):
-                try:
-                    fill_field(page, fm, row, delay, job_id, temp_files=_step_temp_files)
-                    human_delay(delay.get("between_fields_ms", 100))
-                except FieldError as e:
-                    log(job_id, f"    ⚠ {e}")
+            log(job_id, f"    ↩ [{label}] Retrying (attempt {attempt} "
+                        f"of {max_retries})...")
+            ulog(job_id, "retrying", label=label, attempt=attempt,
+                 max_retries=max_retries)
 
-        # CAPTCHA / Human Handoff — runs on every attempt so user always sees the latest image
-        cap_img_sel = step.get("captcha_image_selector", "")
-        cap_inp_sel = step.get("captcha_input_selector", "")
-        if cap_img_sel and cap_inp_sel:
-            log(job_id, f"    → [Human Handoff] Waiting for image/canvas '{cap_img_sel}'...")
+        field_errors = []
+        for fm in step.get("field_mappings", []):
             try:
-                import base64
-                # Try main page then iframes
-                frame_obj = page
-                try:
-                    el_check = page.locator(cap_img_sel).first
-                    el_check.wait_for(state="visible", timeout=action_to)
-                except Exception:
-                    for fr in page.frames:
-                        if fr == page.main_frame:
-                            continue
-                        try:
-                            el_check = fr.locator(cap_img_sel).first
-                            el_check.wait_for(state="visible", timeout=2000)
-                            frame_obj = fr
-                            break
-                        except Exception:
-                            continue
-
-                el = frame_obj.locator(cap_img_sel).first
-                el.wait_for(state="visible", timeout=action_to)
-                img_bytes = el.screenshot(timeout=action_to)
-                b64 = base64.b64encode(img_bytes).decode('utf-8')
-
-                log(job_id, "    → [Human Handoff] Action required: Waiting for user to solve CAPTCHA via Chat...")
-                ulog(job_id, "captcha", image_b64=b64)
-                set_pending_action(job_id, {"type": "captcha", "image_b64": b64})
-
-                waited = 0
-                resp = None
-                while waited < 300:
-                    resp = get_action_response(job_id)
-                    if resp:
-                        break
-                    time.sleep(1)
-                    waited += 1
-
-                clear_action(job_id)
-
-                if not resp:
-                    log(job_id, "    ✗ [Human Handoff] Timed out waiting for response (5 mins).")
-                    ulog(job_id, "captcha_timeout")
-                    return False, page
-
-                log(job_id, f"    ✓ [Human Handoff] Received response. Filling field...")
-                ulog(job_id, "captcha_answer", answer=resp)
-
-                inp_frame, inp_el = resolve_frame(page, cap_inp_sel, action_to)
-                inp_el.wait_for(state="visible", timeout=action_to)
-                inp_el.fill(resp, timeout=action_to)
+                fill_field(page, fm, row, delay, job_id,
+                           temp_files=temp_files,
+                           step_id=step.get("step_id", ""),
+                           promote_repairs=bool(
+                               step.get("promote_repairs")))
                 human_delay(delay.get("between_fields_ms", 100))
+            except FieldError as exc:
+                field_errors.append(str(exc))
+                log(job_id, "    ✗ %s" % exc)
+        if field_errors:
+            if error_decision(attempt, "; ".join(field_errors)):
+                continue
+            return False, page
 
-            except Exception as e:
-                log(job_id, f"    ✗ [Human Handoff] Failed: {e}")
-                clear_action(job_id)
-
-        # Dialog handling — register before submit click
-        _dialog_log = []
-        def _handle_dialog(dialog, _da=dialog_action, _dl=_dialog_log):
-            msg = dialog.message
-            if _da == "dismiss":
-                dialog.dismiss()
-                _dl.append(("dismiss", msg))
-            else:
-                dialog.accept()
-                _dl.append(("accept", msg))
-
-        if dismiss_dialogs:
-            page.on("dialog", _handle_dialog)
-
-        # Submit
-        submit_sel  = step.get("submit_selector", "")
-        opens_new_tab = step.get("opens_new_tab", False)
-
-        if submit_sel:
-            try:
-                if opens_new_tab:
-                    log(job_id, f"    → [{label}] Clicking (expects new tab)...")
-                    ulog(job_id, "click", label=label, selector=submit_sel, context="new tab")
-                    with page.context.expect_page() as new_page_info:
-                        page.locator(submit_sel).first.click(timeout=action_to)
-                    new_page = new_page_info.value
-                    new_page.wait_for_load_state("networkidle", timeout=page_to)
-                    log(job_id, f"    ✓ New tab opened: {new_page.url}")
-                    ulog(job_id, "new_tab", url=new_page.url)
-                    return True, new_page
-                else:
-                    # Try main page first, then iframes
-                    clicked = False
-                    try:
-                        page.locator(submit_sel).first.click(timeout=action_to)
-                        clicked = True
-                    except Exception:
-                        pass
-                    if not clicked:
-                        for fr in page.frames:
-                            if fr == page.main_frame:
-                                continue
-                            try:
-                                fr.locator(submit_sel).first.click(timeout=2000)
-                                clicked = True
-                                log(job_id, f"    → [{label}] Clicked inside iframe")
-                                break
-                            except Exception:
-                                continue
-                    if not clicked:
-                        raise Exception(f"Could not find submit selector '{submit_sel}' on page or any iframe")
-                    log(job_id, f"    → [{label}] Clicked '{submit_sel}'")
-                    ulog(job_id, "click", label=label, selector=submit_sel, context="same tab")
-            except Exception as e:
-                if dismiss_dialogs:
-                    try:
-                        page.remove_listener("dialog", _handle_dialog)
-                    except Exception:
-                        pass
-                log(job_id, f"    ✗ Submit failed on step '{label}': {e}")
+        if has_captcha:
+            ok, page = _captcha_handoff(page, step, delay, job_id, label)
+            if not ok:
+                if error_decision(attempt, "captcha handoff failed"):
+                    continue
                 return False, page
 
-        if dismiss_dialogs:
-            for act, msg in _dialog_log:
-                log(job_id, f"    → [Dialog] {act}ed native dialog: {msg!r}")
-                ulog(job_id, "dialog_handled", action=act, message=msg)
-            try:
-                page.remove_listener("dialog", _handle_dialog)
-            except Exception:
-                pass
+        if is_stop_requested(job_id):
+            return False, page
 
-        # Error check — runs immediately after submit, before URL/selector waits
+        ok, page, submit_error = _submit(page, step, delay, job_id,
+                                         label, dismiss_dialogs,
+                                         dialog_action)
+        if not ok:
+            log(job_id, "    ✗ Submit failed on step '%s': %s"
+                % (label, submit_error))
+            return False, page
+
         err_found, err_text = check_error(page, step, action_to)
         if err_found:
-            log(job_id, f"    ✗ [{label}] Page error detected: {err_text!r}")
-            ulog(job_id, "step_error", label=label, error_text=err_text, attempt=attempt)
-            if on_error == "fail" or attempt >= max_retries:
-                if attempt >= max_retries and on_error != "fail":
-                    log(job_id, f"    ✗ [{label}] Max retries ({max_retries}) reached — failing row.")
-                    ulog(job_id, "retry_exhausted", label=label, max_retries=max_retries)
-                return False, page
-            has_captcha = bool(step.get("captcha_image_selector", "") and step.get("captcha_input_selector", ""))
-            if on_error == "retry":
-                if not human_input_mappings and not has_captcha:
-                    log(job_id, f"    ✗ [{label}] on_error=retry but no human_input fields or captcha to re-ask — failing row.")
-                    return False, page
+            log(job_id, f"    ✗ [{label}] Page error detected: "
+                        f"{err_text!r}")
+            ulog(job_id, "step_error", label=label,
+                 error_text=err_text, attempt=attempt)
+            if error_decision(attempt, err_text):
                 continue
-            if on_error == "ask":
-                log(job_id, f"    → [{label}] Asking operator: retry or fail?")
-                ulog(job_id, "step_error_ask", label=label, error_text=err_text, attempt=attempt, options=["retry", "fail"])
-                set_pending_action(job_id, {"type": "step_error", "label": label, "error_text": err_text, "options": ["retry", "fail"]})
-                waited = 0
-                op_resp = None
-                while waited < 300:
-                    op_resp = get_action_response(job_id)
-                    if op_resp:
-                        break
-                    time.sleep(1)
-                    waited += 1
-                clear_action(job_id)
-                if not op_resp or op_resp.strip().lower() == "fail":
-                    log(job_id, f"    ✗ [{label}] Operator chose to fail row.")
-                    return False, page
-                if human_input_mappings or has_captcha:
-                    continue
-                log(job_id, f"    ✗ [{label}] Operator chose retry but no human_input fields or captcha to re-ask — failing row.")
-                return False, page
+            return False, page
 
-        # Wait for URL
         wait_url = step.get("wait_for_url", "")
         if wait_url:
             try:
@@ -939,60 +1456,189 @@ def execute_step(page, step: Dict, row: Dict[str, str], delay: Dict, job_id: str
                 errors = []
                 try:
                     errors = page.locator(
-                        ".error, .errorlist, [class*='error'], .alert-danger, .alert"
-                    ).all_text_contents()
+                        ".error, .errorlist, [class*='error'], "
+                        ".alert-danger, .alert").all_text_contents()
                 except Exception:
                     pass
-                log(job_id, f"    ✗ Step '{label}' — expected URL '{wait_url}', got {page.url}")
-                if errors:
-                    clean = [e.strip() for e in errors if e.strip()]
+                log(job_id, f"    ✗ Step '{label}' — expected URL "
+                            f"'{wait_url}', got {page.url}")
+                clean = [e.strip() for e in errors if e.strip()]
+                if clean:
                     log(job_id, f"    ✗ Page errors: {clean}")
                 return False, page
 
-        # Wait for selector (try page + iframes)
         wait_sel = step.get("wait_for_selector", "")
-        if wait_sel:
-            found = False
-            try:
-                page.wait_for_selector(wait_sel, timeout=page_to)
-                found = True
-            except Exception:
-                pass
-            if not found:
-                for fr in page.frames:
-                    if fr == page.main_frame:
-                        continue
-                    try:
-                        fr.wait_for_selector(wait_sel, timeout=2000)
-                        found = True
-                        break
-                    except Exception:
-                        continue
-            if not found:
-                log(job_id, f"    ✗ Step '{label}' — wait_for_selector '{wait_sel}' not found (step failed)")
-                return False, page
+        if wait_sel and not _wait_selector(page, step, wait_sel,
+                                           page_to, job_id):
+            log(job_id, f"    ✗ Step '{label}' — wait_for_selector "
+                        f"'{wait_sel}' not found (step failed)")
+            return False, page
 
         if attempt > 0:
-            log(job_id, f"    ✓ [{label}] Retry succeeded on attempt {attempt}.")
+            log(job_id, f"    ✓ [{label}] Retry succeeded on attempt "
+                        f"{attempt}.")
             ulog(job_id, "retry_success", label=label, attempt=attempt)
-
-        for _tf in _step_temp_files:
-            if _tf.exists():
-                try:
-                    _tf.unlink()
-                    log(job_id, f"    → [file_upload] temp file '{_tf.name}' removed.")
-                except Exception:
-                    pass
-
         return True, page
 
     return False, page
 
 
-# ──────────────────────────────────────────────────────────────
-#  Main entry point
-# ──────────────────────────────────────────────────────────────
+def _captcha_handoff(page, step, delay, job_id, label):
+    """Screenshot captcha, ask operator, fill answer. (ok, page).
 
+    Any failure (screenshot, timeout, fill) is a step failure — the
+    step must not proceed to submit with an unsolved captcha (F7/H1).
+    The image travels in the in-memory pending action only; it is
+    never persisted or logged (F7/H4/M6).
+    """
+    import base64
+    cap_img_sel = step["captcha_image_selector"]
+    cap_inp_sel = step["captcha_input_selector"]
+    action_to = delay.get("action_timeout_ms", 8000)
+    log(job_id, "    → [Human Handoff] Waiting for image/canvas "
+                "'%s'..." % cap_img_sel)
+    try:
+        frame_obj, el = resolve_frame(page, cap_img_sel, action_to)
+        el.wait_for(state="visible", timeout=action_to)
+        img_bytes = el.screenshot(timeout=action_to)
+        b64 = base64.b64encode(img_bytes).decode("utf-8")
+        log(job_id, "    → [Human Handoff] Waiting for operator to "
+                    "solve CAPTCHA...")
+        ulog(job_id, "captcha")
+        resp = _ask_operator(job_id, {
+            "type": "captcha",
+            "question": "Solve the captcha shown in the image",
+            "input_type": "text", "options": [],
+            "image_b64": b64, "image_mime": "image/png"})
+        log(job_id, "    ✓ [Human Handoff] Received response "
+                    "(%d chars). Filling field..." % len(resp))
+        ulog(job_id, "captcha_answer", answer_length=len(resp))
+        _frame, inp_el = resolve_frame(page, cap_inp_sel, action_to)
+        inp_el.wait_for(state="visible", timeout=action_to)
+        inp_el.fill(resp, timeout=action_to)
+        human_delay(delay.get("between_fields_ms", 100))
+        return True, page
+    except Exception as exc:
+        log(job_id, "    ✗ [Human Handoff] Failed: %s" % exc)
+        ulog(job_id, "captcha_failed")
+        clear_action(job_id)
+        return False, page
+
+
+def _submit(page, step, delay, job_id, label, dismiss_dialogs,
+            dialog_action):
+    """Click submit (with healing). Returns (ok, page, error).
+
+    The dialog handler is removed on every exit (F7/M7).
+    """
+    submit_sel = step.get("submit_selector", "")
+    if not submit_sel:
+        return True, page, ""
+    page_to = delay.get("page_load_timeout_ms", 15000)
+    action_to = delay.get("action_timeout_ms", 8000)
+    dialog_log = []
+
+    def _handle_dialog(dialog):
+        msg = dialog.message
+        try:
+            if dialog_action == "dismiss":
+                dialog.dismiss()
+                dialog_log.append(("dismiss", msg))
+            else:
+                dialog.accept()
+                dialog_log.append(("accept", msg))
+        except Exception:
+            pass
+
+    if dismiss_dialogs:
+        page.on("dialog", _handle_dialog)
+    try:
+        if step.get("opens_new_tab"):
+            log(job_id, f"    → [{label}] Clicking (expects new tab)...")
+            ulog(job_id, "click", label=label, selector=submit_sel,
+                 context="new tab")
+            with page.context.expect_page() as new_page_info:
+                page.locator(submit_sel).first.click(timeout=action_to)
+            new_page = new_page_info.value
+            new_page.wait_for_load_state("networkidle", timeout=page_to)
+            log(job_id, f"    ✓ New tab opened: {new_page.url}")
+            ulog(job_id, "new_tab", url=new_page.url)
+            return True, new_page, ""
+        clicked = False
+        try:
+            page.locator(submit_sel).first.click(timeout=action_to)
+            clicked = True
+        except Exception:
+            pass
+        if not clicked:
+            for fr in _frames(page):
+                try:
+                    fr.locator(submit_sel).first.click(timeout=2000)
+                    clicked = True
+                    log(job_id, f"    → [{label}] Clicked inside iframe")
+                    break
+                except Exception:
+                    continue
+        if clicked:
+            log(job_id, f"    → [{label}] Clicked '{submit_sel}'")
+            ulog(job_id, "click", label=label, selector=submit_sel,
+                 context="same tab")
+            return True, page, ""
+        healed = _heal_selector(
+            page, submit_sel, _target_fallbacks(step, "submit"),
+            _target_hints(step, "submit"), job_id,
+            promote_repairs=bool(step.get("promote_repairs")),
+            step_id=step.get("step_id", ""), target="submit")
+        if healed:
+            try:
+                page.locator(healed).first.click(timeout=action_to)
+                log(job_id, f"    ✓ [{label}] Clicked healed submit "
+                            f"'{healed}'")
+                ulog(job_id, "click", label=label, selector=healed,
+                     context="healed submit")
+                return True, page, ""
+            except Exception as exc:
+                return False, page, "healed submit click failed: %s" % exc
+        return False, page, ("could not find submit selector %r on "
+                             "page or any iframe" % submit_sel)
+    except Exception as exc:
+        return False, page, str(exc)
+    finally:
+        if dismiss_dialogs:
+            for act, msg in dialog_log:
+                log(job_id, f"    → [Dialog] {act}ed native dialog: "
+                            f"{msg!r}")
+                ulog(job_id, "dialog_handled", action=act, message=msg)
+            try:
+                page.remove_listener("dialog", _handle_dialog)
+            except Exception:
+                pass
+
+
+def _wait_selector(page, step, wait_sel, page_to, job_id):
+    try:
+        page.wait_for_selector(wait_sel, timeout=page_to)
+        return True
+    except Exception:
+        pass
+    for fr in _frames(page):
+        try:
+            fr.wait_for_selector(wait_sel, timeout=2000)
+            return True
+        except Exception:
+            continue
+    healed = _heal_selector(
+        page, wait_sel, _target_fallbacks(step, "wait"),
+        _target_hints(step, "wait"), job_id,
+        promote_repairs=bool(step.get("promote_repairs")),
+        step_id=step.get("step_id", ""), target="wait")
+    if healed:
+        try:
+            page.wait_for_selector(healed, timeout=page_to)
+            return True
+        except Exception:
+            return False
+    return False
 
 # ──────────────────────────────────────────────────────────────
 #  Main entry point
@@ -1000,7 +1646,7 @@ def execute_step(page, step: Dict, row: Dict[str, str], delay: Dict, job_id: str
 
 def run_job(job_id: str, recipe: Dict, data_path: Optional[str] = None,
             start_row: int = 1, end_row: Optional[int] = None,
-            page=None, log_cb=None):
+            page=None, log_cb=None, job_store=None):
     """Run a recipe against data rows.
 
     :param job_id: unique id for this run (logs/status/summary keyed on it).
@@ -1024,6 +1670,7 @@ def run_job(job_id: str, recipe: Dict, data_path: Optional[str] = None,
     from playwright.sync_api import sync_playwright
 
     reset_job_state(job_id)
+    register_job_store(job_id, job_store)
     if log_cb is not None:
         with _lock:
             _log_callbacks[job_id] = log_cb
@@ -1073,15 +1720,52 @@ def run_job(job_id: str, recipe: Dict, data_path: Optional[str] = None,
             batch = rows[start_idx:end_idx]
 
             if not batch:
+                # Empty batch is an error, not a clean done (F7/H7).
                 log(job_id, "❌ No rows to process.")
-                set_status(job_id, "done")
-                set_summary(job_id, {"success": 0, "failed": 0, "failed_ids": []})
+                set_summary(job_id, {
+                    "success": 0, "failed": 0, "failed_ids": [],
+                    "empty": True,
+                    "error": "no rows to process (empty data file or "
+                             "start_row past the end)"})
+                set_status(job_id, "error")
                 return
 
             log(job_id, f"   Processing rows {start_idx + 1}–{end_idx} ({len(batch)} records).")
+            _store_write(
+                job_id,
+                lambda st: st.set_progress(job_id, start_idx + 1,
+                                           total_rows=end_idx,
+                                           force=True),
+                "set_progress")
             ulog(job_id, "start", total=len(batch), start=start_idx + 1, end=end_idx)
 
+            # Resume merges the prior summary (F7/H7: counts from rows
+            # before the interruption must not vanish).
             stats = {"success": 0, "failed": 0, "failed_ids": []}
+            if start_row > 1:
+                _store = _store_for(job_id)
+                prior = {}
+                if _store is not None:
+                    try:
+                        prior = (_store.get(job_id) or {}).get(
+                            "summary") or {}
+                    except Exception:
+                        prior = {}
+                if prior:
+                    stats["success"] = int(prior.get("success") or 0)
+                    stats["failed"] = int(prior.get("failed") or 0)
+                    stats["failed_ids"] = list(
+                        prior.get("failed_ids") or [])
+                    if prior.get("outputs"):
+                        with _lock:
+                            _outputs[job_id] = list(prior["outputs"])
+                    log(job_id, "↩ Resuming from row %d; prior summary "
+                                "%d success / %d failed carried over"
+                        % (start_row, stats["success"], stats["failed"]))
+            stopped = False
+            first_failed_row = None
+            rows_completed = 0
+            original_page = page
 
             if owns_browser:
                 # Fallback path (upstream behavior): stock headless Chromium.
@@ -1111,13 +1795,23 @@ def run_job(job_id: str, recipe: Dict, data_path: Optional[str] = None,
                     execute_login_steps(page, login_steps, delay, job_id)
                 except Exception as e:
                     log(job_id, f"  💥 Login failed: {e}")
+                    set_summary(job_id, {"error": "login failed: %s" % e,
+                                         **stats})
                     set_status(job_id, "error")
                     return
 
             flow = recipe.get("flow", [])
+            if not flow:
+                set_summary(job_id, {"error": "recipe has no flow steps",
+                                     **stats})
+                set_status(job_id, "error")
+                return
 
+            active_page = page
             for i, row in enumerate(batch, start=start_idx + 1):
-                row_id = next(iter(row.values()), str(i)) if row else str(i)
+                # Row identity is its number, never a data value
+                # (first-column PII used to persist in failed_ids).
+                row_id = i
                 log(job_id, "")
                 log(job_id, f"{'='*56}")
                 log(job_id, f"[{i}/{end_idx}] Row: {row_id}")
@@ -1125,13 +1819,17 @@ def run_job(job_id: str, recipe: Dict, data_path: Optional[str] = None,
                 ulog(job_id, "row_start", row_num=i, row_total=end_idx, row_id=row_id)
 
                 if is_stop_requested(job_id):
-                    log(job_id, "  🛑 Stop requested by user — finishing after current row.")
+                    log(job_id, "  🛑 Stop requested by user.")
                     ulog(job_id, "info", msg="Run stopped by user.")
+                    stopped = True
                     break
 
                 row_ok = True
-                active_page = page
                 for step in flow:
+                    if is_stop_requested(job_id):
+                        stopped = True
+                        row_ok = False
+                        break
                     try:
                         ok, active_page = execute_step(active_page, step, row, delay, job_id)
                         if not ok:
@@ -1143,23 +1841,42 @@ def run_job(job_id: str, recipe: Dict, data_path: Optional[str] = None,
                         row_ok = False
                         break
 
+                rows_completed += 1
                 if row_ok:
                     stats["success"] += 1
                     log(job_id, f"  ✅ Row {row_id} — done")
                     ulog(job_id, "row_done", row_id=row_id, success=True)
                 else:
-                    stats["failed"] += 1
-                    stats["failed_ids"].append(row_id)
+                    if not stopped:
+                        stats["failed"] += 1
+                        stats["failed_ids"].append(row_id)
+                        if first_failed_row is None:
+                            first_failed_row = i
                     log(job_id, f"  ❌ Row {row_id} — failed")
                     ulog(job_id, "row_done", row_id=row_id, success=False)
                     try:
                         base_url = recipe.get("base_url", "")
                         if base_url:
-                            page.goto(base_url)
-                            page.wait_for_load_state("networkidle", timeout=10000)
+                            # Reset the page execution is actually on
+                            # (may be a tab opened by opens_new_tab).
+                            active_page.goto(base_url)
+                            active_page.wait_for_load_state(
+                                "networkidle", timeout=10000)
                     except Exception:
                         pass
 
+                # Resume point: first failed row if any (resume must
+                # not skip failures, F7/H7; later rows re-run,
+                # at-least-once), else first uncompleted row.
+                resume_at = first_failed_row if first_failed_row \
+                    else i + 1
+                _store_write(
+                    job_id,
+                    lambda st, r=resume_at: st.set_progress(
+                        job_id, r, total_rows=end_idx, force=True),
+                    "set_progress")
+                if stopped:
+                    break
                 human_delay(delay.get("between_records_ms", 800))
 
             if owns_browser:
@@ -1177,6 +1894,24 @@ def run_job(job_id: str, recipe: Dict, data_path: Optional[str] = None,
                     except Exception as e:
                         log(job_id, f"  ⚠ Could not process video for tab {tab_idx + 1}: {e}")
 
+            if not owns_browser:
+                # Close tabs opened during the job; never the caller's
+                # original page (F7/M7).
+                try:
+                    ctx_pages = list(active_page.context.pages)
+                except Exception:
+                    ctx_pages = []
+                for extra in ctx_pages:
+                    if extra is not original_page:
+                        try:
+                            extra.close()
+                        except Exception:
+                            pass
+
+            stats["outputs"] = get_outputs(job_id)
+            stats["rows_completed"] = rows_completed
+            if stopped:
+                stats["stopped"] = True
             log(job_id, "")
             log(job_id, "=" * 56)
             log(job_id, "📊 RUN SUMMARY")
@@ -1190,7 +1925,9 @@ def run_job(job_id: str, recipe: Dict, data_path: Optional[str] = None,
                  failed_ids=stats.get("failed_ids", []))
 
             set_summary(job_id, stats)
-            set_status(job_id, "done")
+            # A job that completed every row is done even if stop was
+            # requested at the very end; stopped only when rows remain.
+            set_status(job_id, "stopped" if stopped else "done")
 
         except Exception as e:
             log(job_id, f"\n💥 Fatal error: {e}")

@@ -40,10 +40,12 @@ from src.warmup import (  # noqa: E402
 class _FakePage:
     """Minimal sync Playwright-page double (upstream mock-page pattern)."""
 
-    def __init__(self) -> None:
+    def __init__(self, video: bool = False) -> None:
         self.gotos: list = []
         self.scrolls: list = []
         self.evals: list = []
+        self.video = video
+        self._video_t = 0.0
         self.mouse = SimpleNamespace(wheel=self._wheel)
 
     def _wheel(self, dx, dy):
@@ -55,6 +57,15 @@ class _FakePage:
 
     def evaluate(self, expr, *args):
         self.evals.append((expr, args))
+        if self.video and "querySelector('video')" in expr:
+            # A real playing <video>: currentTime advances per probe.
+            self._video_t += 2.0
+            # Ends after a few probes so the (sleep-stubbed) watch
+            # loop terminates instead of busy-waiting watch_seconds.
+            return {"ok": True, "paused": False,
+                    "ended": self._video_t >= 6.0,
+                    "readyState": 4, "currentTime": self._video_t,
+                    "duration": 600.0}
         return ""
 
 
@@ -147,16 +158,24 @@ def test_dwell_returns_true_and_clamps(page, executor):
     assert executor.execute_step(page, step2) is True
 
 
-def test_watch_youtube_sleeps_and_navigates_when_url_given(page, executor):
+def test_watch_youtube_sleeps_and_navigates_when_url_given(executor):
+    # F7/H5: success requires a real playing <video>, not just a sleep.
+    page = _FakePage(video=True)
     step = ScenarioStep("watch_youtube", {"watch_seconds": 5, "url": "http://localhost:9999/v.html"}, "x")
     assert executor.execute_step(page, step) is True
     assert page.gotos == ["http://localhost:9999/v.html"]
 
 
 def test_watch_youtube_without_url_just_sleeps(page, executor):
+    # F7/H5 honest failure: no URL and no playable video on the page
+    # is NOT a watch (this used to sleep and report success).
     step = ScenarioStep("watch_youtube", {"watch_seconds": 999999}, "x")  # clamped
-    assert executor.execute_step(page, step) is True
+    assert executor.execute_step(page, step) is False
     assert page.gotos == []
+    # No URL but a video already playing on the page: watches it.
+    playing = _FakePage(video=True)
+    assert executor.execute_step(playing, step) is True
+    assert playing.gotos == []
 
 
 def test_unknown_action_fails_loudly(page, executor):

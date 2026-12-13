@@ -1,5 +1,8 @@
 # Phase 2 — Agency Scale (500–1000 client profiles)
 
+> **Historical build notes (Oct 2026).** States described here (stubs, limits, counts) are superseded by later work — see README.md / SECURITY.md / git log for current behaviour.
+
+
 Built by 1 coordinator + 3 workers, Oct 7 2026. Committed locally; parent pushes.
 
 ## What was built

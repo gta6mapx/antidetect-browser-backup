@@ -1,4 +1,6 @@
-"""solvetls TLS fingerprint checker for anti-detect profiles.
+"""Standalone CLI diagnostic (not wired into the dashboard; kept for manual fingerprint checks, E18).
+
+solvetls TLS fingerprint checker for anti-detect profiles.
 
 Upstream: https://github.com/solvefixed/solvetls
 License: MIT License, Copyright (c) 2026 solvefixed
@@ -26,7 +28,13 @@ def _full_chromium_executable() -> Optional[str]:
     base = os.path.join(os.path.expanduser("~"), ".cache", "ms-playwright")
     if not os.path.isdir(base):
         return None
-    for entry in sorted(os.listdir(base)):
+    # Newest revision first (L6: sorted-first picked the oldest).
+    def _rev(entry):
+        try:
+            return int(entry.rsplit("-", 1)[1])
+        except (IndexError, ValueError):
+            return -1
+    for entry in sorted(os.listdir(base), key=_rev, reverse=True):
         if not entry.startswith("chromium-"):
             continue
         for rel in (
@@ -75,7 +83,13 @@ def parse_solvetls_response(data: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def fetch_fingerprint_json(url: str, headless: bool = True,
-                           timeout: int = 30000) -> Dict[str, Any]:
+                           timeout: int = 30000,
+                           persona: Optional[Dict[str, Any]] = None,
+                           ignore_https_errors: bool = False
+                           ) -> Dict[str, Any]:
+    """With ``persona``, identity injection is installed so the
+    endpoint sees the profile, not vanilla Chromium (M12). TLS
+    errors are NOT ignored by default."""
     """Launch headless Chromium via Playwright, navigate to ``url`` and return
     the raw solvetls JSON response dict.
 
@@ -95,8 +109,16 @@ def fetch_fingerprint_json(url: str, headless: bool = True,
             browser = p.chromium.launch(headless=headless,
                                        executable_path=exe)
         try:
-            context = browser.new_context(ignore_https_errors=True)
+            ctx_kwargs: Dict[str, Any] = {
+                "ignore_https_errors": ignore_https_errors}
+            if persona and persona.get("user_agent"):
+                ctx_kwargs["user_agent"] = persona["user_agent"]
+            context = browser.new_context(**ctx_kwargs)
             page = context.new_page()
+            if persona:
+                from src.fingerprint.injection import (
+                    install_consolidated_injection)
+                install_consolidated_injection(context, persona)
             page.goto(url, wait_until="domcontentloaded", timeout=timeout)
             # Fetch the exact response bytes inside the page (full TLS path),
             # falling back to the rendered body text if fetch fails.
@@ -110,11 +132,15 @@ def fetch_fingerprint_json(url: str, headless: bool = True,
             browser.close()
 
 
-def check_tls(url: str, headless: bool = True) -> Dict[str, Any]:
+def check_tls(url: str, headless: bool = True,
+              persona: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Navigate headless Chromium to a solvetls endpoint and return the parsed
     JA3/JA4 fingerprint fields as a dict (see :func:`parse_solvetls_response`).
     """
-    return parse_solvetls_response(fetch_fingerprint_json(url, headless))
+    result = parse_solvetls_response(
+        fetch_fingerprint_json(url, headless, persona=persona))
+    result["scope"] = "persona" if persona else "vanilla"
+    return result
 
 
 def main(argv=None) -> int:

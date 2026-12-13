@@ -51,10 +51,23 @@ class AdsPowerError(RuntimeError):
     """The AdsPower Local API returned an error or was unreachable."""
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class AdsPowerClient:
     """Minimal AdsPower Local API client (stdlib HTTP only)."""
 
     def __init__(self, base_url=DEFAULT_BASE_URL, api_key=None, timeout=30):
+        # L6: the API key must only ever go to a loopback AdsPower
+        # Local API, never an arbitrary base_url.
+        parsed = urllib.parse.urlparse(str(base_url))
+        if parsed.scheme not in ("http", "https") or \
+                (parsed.hostname or "") not in (
+                    "127.0.0.1", "localhost", "::1"):
+            raise AdsPowerError(
+                "AdsPower base_url must be a loopback http(s) URL")
         self.base_url = str(base_url).rstrip("/")
         self.api_key = (api_key if api_key is not None
                         else os.environ.get(API_KEY_ENV_VAR))
@@ -73,9 +86,16 @@ class AdsPowerClient:
             data = json.dumps(body).encode("utf-8")
         req = urllib.request.Request(url, data=data, headers=headers,
                                      method=method)
+        # No redirects: a loopback service must not bounce the
+        # Bearer key elsewhere.
+        opener = urllib.request.build_opener(_NoRedirect)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
+            with opener.open(req, timeout=self.timeout) as resp:
+                body = resp.read(16 * 1024 * 1024 + 1)
+                if len(body) > 16 * 1024 * 1024:
+                    raise AdsPowerError(
+                        "AdsPower Local API response too large")
+                payload = json.loads(body.decode("utf-8"))
         except (urllib.error.URLError, OSError, ValueError) as exc:
             raise AdsPowerError(
                 "AdsPower Local API %s %s failed: %s" % (method, path, exc))
@@ -103,8 +123,8 @@ class AdsPowerClient:
         Extra keyword arguments are passed through in the request body
         (e.g. ``headless=1``) for forward compatibility.
         """
-        body = {"user_id": str(profile_id)}
-        body.update(kwargs)
+        body = dict(kwargs)
+        body["user_id"] = str(profile_id)  # kwargs cannot override
         return self._request("POST", "/api/v1/browser/start", body=body)
 
     def stop_profile(self, profile_id) -> dict:
@@ -121,8 +141,12 @@ class AdsPowerClient:
     @staticmethod
     def cdp_endpoint(start_data) -> str:
         """Build the CDP HTTP endpoint from a start response's data."""
-        port = (start_data or {}).get("debug_port")
-        if not port:
+        raw = (start_data or {}).get("debug_port")
+        try:
+            port = int(raw)
+        except (TypeError, ValueError):
+            port = 0
+        if not 1 <= port <= 65535:
             raise AdsPowerError(
-                "AdsPower start response carried no debug_port")
-        return "http://127.0.0.1:%s" % port
+                "AdsPower start response carried no valid debug_port")
+        return "http://127.0.0.1:%d" % port

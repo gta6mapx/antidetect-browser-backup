@@ -149,7 +149,8 @@ def _minimal_persona(ua):
 
 def test_check23_registered():
     assert "ua_matches_installed_browser" in validator_mod.CHECK_NAMES
-    assert len(validator_mod.CHECK_NAMES) == 23
+    # Phase 2 / A5: 23 original + 3 coherence checks.
+    assert len(validator_mod.CHECK_NAMES) == 26
 
 
 def _run_check23(monkeypatch, ua, installed):

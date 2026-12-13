@@ -3,9 +3,10 @@
 
 - v1 REST list/get return the shaped public view: no proxy password,
   no ``cookie_json`` anywhere in the serialized JSON.
-- GUI ``GET /api/profiles/{name}``: the read-only ``viewer`` role gets
-  the shaped view; roles that can edit (admin/member) keep the full
-  detail the Edit dialog pre-fills from (proxy password included).
+- GUI ``GET /api/profiles/{name}``: ``viewer`` AND ``member`` get the
+  shaped view (SECURITY.md role model: member is an operator who
+  cannot read stored secrets); only ``admin`` keeps the full detail
+  the Edit dialog pre-fills from (proxy password included).
 - Profile export strips the password from the persona TOP-level proxy
   (where it actually lives) as well as the nested fingerprint proxy.
 - v1 drive/status returns only the requested profile's own session
@@ -99,7 +100,7 @@ def test_v1_list_and_get_leak_no_secrets(seeded):
 
 
 # ---------------------------------------------------------------------------
-# (c) GUI profile detail: viewer shaped, admin/member full
+# (c) GUI profile detail: viewer/member shaped, admin full
 # ---------------------------------------------------------------------------
 
 def test_gui_detail_viewer_strips_secrets(seeded):
@@ -114,15 +115,18 @@ def test_gui_detail_viewer_strips_secrets(seeded):
     assert profile["fingerprint"]["proxy"]["username"] == "proxyuser"
 
 
-def test_gui_detail_admin_and_member_keep_full_detail(seeded):
+def test_gui_detail_admin_full_member_shaped(seeded):
+    # Phase 4 / D4: member no longer reads stored secrets; admin
+    # keeps full detail (edit-dialog pre-fill).
     _srv, routes = seeded
     fn = routes[("/api/profiles/{name}", "GET")]
-    for role in ("admin", "member"):
-        out = fn("leak-p", _request(role))
-        profile = out["profile"]
-        # Edit-dialog pre-fill: full proxy (password included) + cookies.
-        assert profile["fingerprint"]["proxy"]["password"] == PASSWORD
-        assert profile["cookie_json"] == COOKIE_JSON
+    profile = fn("leak-p", _request("admin"))["profile"]
+    assert profile["fingerprint"]["proxy"]["password"] == PASSWORD
+    assert profile["cookie_json"] == COOKIE_JSON
+    profile = fn("leak-p", _request("member"))["profile"]
+    assert "password" not in profile["fingerprint"]["proxy"]
+    assert profile["fingerprint"]["proxy"]["pw_set"] is True
+    assert "cookie_json" not in profile
 
 
 # ---------------------------------------------------------------------------

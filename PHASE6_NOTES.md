@@ -1,5 +1,8 @@
 # Phase 6 — Warm-up Scenarios (anti-ban) — Notes
 
+> **Historical build notes (Oct 2026).** States described here (stubs, limits, counts) are superseded by later work — see README.md / SECURITY.md / git log for current behaviour.
+
+
 ## What was integrated, from where
 - **Upstream:** `wwewtech/nazak-browser-studio` @ `de06b50`, **MIT** ("Copyright (c) 2026 Nazak Browser Studio Contributors").
 - **Vendored verbatim** → `vendor/nazak-warmup/` (byte-verified): `warmup_engine.py`, `history_seeder.py`, both test files, `LICENSE.MIT`, `ATTRIBUTION.md` (verbatim-vs-adapted table).

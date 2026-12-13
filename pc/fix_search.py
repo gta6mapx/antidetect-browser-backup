@@ -34,8 +34,9 @@ def find_camoufox_policies():
 
 def patch_policies(path):
     """Patch policies.json to enable Google search."""
-    with open(path, "r", encoding="utf-8") as f:
-        data = json.load(f)
+    with open(path, "rb") as f:
+        original = f.read()
+    data = json.loads(original.decode("utf-8"))
     
     policies = data.get("policies", {})
     search = policies.get("SearchEngines", {})
@@ -71,15 +72,18 @@ def patch_policies(path):
     policies["SearchEngines"] = search
     data["policies"] = policies
     
-    # Backup original.
+    # Backup original (exact bytes, once).
     backup = path + ".backup"
     if not os.path.exists(backup):
-        with open(backup, "w", encoding="utf-8") as f:
-            json.dump(json.load(open(path, encoding="utf-8")), f, indent=2)
+        with open(backup, "wb") as f:
+            f.write(original)
         print(f"  Backup saved to {backup}")
-    
-    with open(path, "w", encoding="utf-8") as f:
+
+    # Atomic overwrite: a crash mid-write must not corrupt policies.json.
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
+    os.replace(tmp, path)
     print(f"  Patched {path}")
 
 def main():
@@ -90,12 +94,20 @@ def main():
         print("ERROR: Could not find Camoufox policies.json")
         print("Make sure Camoufox is installed.")
         return 1
+    patched = 0
+    failed = 0
     for path in candidates:
         print(f"\nPatching: {path}")
         try:
             patch_policies(path)
+            patched += 1
         except Exception as e:
+            failed += 1
             print(f"  ERROR: {e}")
+    if failed:
+        print(f"\nFAILED: {failed} of {len(candidates)} file(s) could not "
+              "be patched. Search fix is NOT fully applied.")
+        return 1
     print("\nDone! Restart the browser for changes to take effect.")
     return 0
 

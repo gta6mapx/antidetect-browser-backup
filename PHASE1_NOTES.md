@@ -1,5 +1,8 @@
 # Phase 1 — Build Notes
 
+> **Historical build notes (Oct 2026).** States described here (stubs, limits, counts) are superseded by later work — see README.md / SECURITY.md / git log for current behaviour.
+
+
 **Date:** 2026-10-07
 **Status:** Complete (local commit; push handled by parent agent)
 **Team:** 1 coordinator + 3 workers (behavior, geo-sync, detection harness)

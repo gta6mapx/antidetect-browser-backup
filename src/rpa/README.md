@@ -17,7 +17,11 @@ where behavior differs.
 | `src/rpa/engine.py` | Run engine: `fill_field`, `execute_step`, `execute_login_steps`, `run_job`. Takes an injected Playwright `page`. |
 | `src/rpa/recipes.py` | Pydantic `Recipe` / `FlowStep` / `DelayConfig` + SQLite CRUD (`rpa_recipes` table in the profiles DB). |
 | `src/rpa/manager.py` | `RPAManager`: recipe CRUD, `run()` on a profile (daemon thread), `job_status`, `stop_job`, `answer_action`. |
-| `src/rpa/inspector.py` | `inspect_page(page)` — scrape a live page for inputs/selects/textareas/buttons (no-code selector capture). |
+| `src/rpa/inspector.py` | `inspect_page(page)` — scrape a live page for inputs/selects/textareas/buttons/links/editables with generated selectors (values never returned). |
+| `src/rpa/bridge.py` | Workflow-builder activities → runnable recipe conversion + save-time validation. |
+| `src/rpa/job_store.py` | Persisted job state (`rpa_jobs`): status/summary/pending/resume survive restart. |
+| `src/rpa/self_healing.py` | Fallback/repair selector resolution, DB version snapshots, promotion/rollback. |
+| `src/rpa/rpaforge.py` | RPAForge activity catalogue info (executor is our engine). |
 
 ## Recipe format
 
@@ -98,9 +102,31 @@ where behavior differs.
 
 ### Human-in-the-loop
 
-`human_input` fields, captcha handoffs, and `on_error: "ask"` pause the worker
-for up to 5 minutes waiting for an operator answer (`answer_action`). If no
-answer arrives, the row fails with a timeout error.
+`human_input` fields, captcha handoffs, repair approvals, and
+`on_error: "ask"` pause the worker for up to 5 minutes waiting for an
+operator answer (`answer_action`). If no answer arrives, the row fails
+with a timeout error. Answers are never logged.
+
+Pending-action payload contract (what `job_status` returns and the
+dashboard must render):
+
+```jsonc
+{
+  "type": "captcha" | "human_input" | "step_error" | "repair_approval",
+  "question": "human-readable prompt",        // always present
+  "input_type": "text" | "choice",
+  "options": ["approve", "reject"],           // choice types; [] for text
+  "error_text": "...",                        // step_error only
+  "label": "step label",                      // step_error only
+  "old_selector": "...", "new_selector": "...",  // repair_approval only
+  "image_b64": "...", "image_mime": "image/png"  // captcha only, live
+                                                 // in-memory payload only
+}
+```
+
+The UI must show the captcha image, the error text, and option buttons
+for choice types (free-text `approve`/`retry` also works). An empty
+answer is a valid answer.
 
 ## Usage
 
@@ -131,7 +157,10 @@ watch job status, answer pending prompts).
    upstream launched its own stock headless Chromium per run. The engine keeps
    a documented stock-Chromium fallback when no page is injected.
 2. **Storage**: recipes in SQLite (`rpa_recipes`), not flat JSON files.
-3. **Job store**: in-process registry; no disk log files, no `job_store.py`.
+3. **Job store**: in-process registry plus write-through SQLite
+   persistence (`job_store.py`, `rpa_jobs` table). Logs stay in memory;
+   status/summary/pending-action/resume-row persist. Captcha images are
+   in-memory only, never persisted or logged.
 4. **Inspector**: runs against a live profile page; the subprocess +
    string-templated script is gone.
 5. **Auth**: upstream's unsalted-SHA-256 `auth.py` is dropped; our dashboard

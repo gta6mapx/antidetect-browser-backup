@@ -110,14 +110,20 @@ def test_users_endpoints_crud_and_guards(gui):
 
     from fastapi import HTTPException
 
-    # Duplicate -> 409; bad role -> 400.
+    # Duplicate -> 409; bad role -> 400; short password -> 400.
+    # (Valid-length passwords here so each guard is isolated: the
+    # >=8 rule is checked before the duplicate lookup.)
     with pytest.raises(HTTPException) as exc:
         create_fn(srv.UserCreateBody(
-            username="teammate", password="x", role="member"))
+            username="teammate", password="pw-12345", role="member"))
     assert exc.value.status_code == 409
     with pytest.raises(HTTPException) as exc:
         create_fn(srv.UserCreateBody(
-            username="other", password="x", role="root"))
+            username="other", password="pw-12345", role="root"))
+    assert exc.value.status_code == 400
+    with pytest.raises(HTTPException) as exc:
+        create_fn(srv.UserCreateBody(
+            username="other", password="x", role="member"))
     assert exc.value.status_code == 400
 
     # Role change works for a member; the last admin can be neither

@@ -10,10 +10,16 @@ Design
 - Only the SHA-256 hash of the token is stored, in the ``api_keys`` SQLite
   table next to the users database (honors ``ANTIDETECT_HOME`` via
   ``src.paths``).
-- Scope model: ``profiles:read`` (GET), ``profiles:write`` (create),
-  ``profiles:launch`` (launch/stop). ``profiles:write`` implies
-  ``profiles:read``; ``admin`` implies everything and is reserved for key
-  issuance/rotation management.
+- Scope model: ``profiles:read`` (GET only — no active probing),
+  ``profiles:write`` (create/edit/delete incl. PERMANENT delete, cookie
+  import/export-to-file, answering human handoffs requested by a
+  DIFFERENT key), ``profiles:launch`` (launch/stop),
+  ``profiles:drive`` (full in-page control: eval, storage/cookie
+  readout via page JS, screenshots, uploads — treat a drive key as
+  full account access, per the operator's Dec-7 full-access rule for
+  authorized AI; never hand one to a lesser-trusted agent).
+  ``profiles:write``/``launch``/``drive`` imply ``profiles:read``;
+  ``admin`` implies everything and is never grantable to a key.
 - Verification is constant-time (``hmac.compare_digest``) to avoid leaking
   key identity through timing.
 
@@ -30,6 +36,7 @@ import hmac
 import os
 import secrets
 import sqlite3
+import threading
 import time
 
 from src import paths as _paths
@@ -90,6 +97,18 @@ def _new_token() -> str:
     return _TOKEN_PREFIX + secrets.token_urlsafe(_TOKEN_BYTES)
 
 
+def _locked(fn):
+    """Serialize shared-connection use across threads (one conn,
+    check_same_thread=False: concurrent callers must not interleave
+    statements/commits)."""
+    import functools
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return fn(self, *args, **kwargs)
+    return wrapper
+
+
 class ApiKeyStore:
     """SQLite-backed API key store (hashed tokens only).
 
@@ -100,9 +119,14 @@ class ApiKeyStore:
 
     def __init__(self, db_path: str | None = None):
         self.db_path = db_path or _api_db_path()
+        self._lock = threading.RLock()
         os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        try:
+            os.chmod(self.db_path, 0o600)
+        except OSError:
+            pass
         self._conn.execute(
             """
             CREATE TABLE IF NOT EXISTS api_keys (
@@ -118,6 +142,14 @@ class ApiKeyStore:
             """
         )
         self._conn.commit()
+        # D14 migration: optional expiry (NULL = never expires,
+        # the historical behaviour for existing keys).
+        cols = [r[1] for r in self._conn.execute(
+            "PRAGMA table_info(api_keys)")]
+        if "expires_at" not in cols:
+            self._conn.execute(
+                "ALTER TABLE api_keys ADD COLUMN expires_at TEXT")
+            self._conn.commit()
 
     # -- helpers ------------------------------------------------------
     @staticmethod
@@ -140,6 +172,8 @@ class ApiKeyStore:
             "scopes": scopes,
             "created_at": row["created_at"],
             "last_used_at": row["last_used_at"],
+            "expires_at": (row["expires_at"]
+                           if "expires_at" in row.keys() else None),
             "revoked": bool(row["revoked"]),
         }
 
@@ -149,7 +183,9 @@ class ApiKeyStore:
         return record
 
     # -- issuance -----------------------------------------------------
-    def issue(self, name: str, scopes: list | tuple = (SCOPE_READ,)) -> tuple:
+    @_locked
+    def issue(self, name: str, scopes: list | tuple = (SCOPE_READ,),
+              expires_days: float | None = None) -> tuple:
         """Create a key and return ``(raw_token, public_record)``.
 
         The raw token is returned **only here**; it is never stored or
@@ -161,7 +197,11 @@ class ApiKeyStore:
         name = (name or "").strip()
         if not name:
             raise ValueError("key name must be a non-empty string")
-        scopes = list(scopes or [])
+        scopes = list(dict.fromkeys(scopes or []))
+        if not scopes:
+            raise ValueError("at least one scope is required")
+        if expires_days is not None and not (0 < float(expires_days) <= 3650):
+            raise ValueError("expires_days must be in (0, 3650]")
         for scope in scopes:
             if scope not in GRANTABLE_SCOPES:
                 raise ValueError(
@@ -175,10 +215,16 @@ class ApiKeyStore:
         import json
 
         try:
+            expires_at = None
+            if expires_days:
+                expires_at = time.strftime(
+                    "%Y-%m-%dT%H:%M:%SZ",
+                    time.gmtime(time.time() + expires_days * 86400))
             cur = self._conn.execute(
                 "INSERT INTO api_keys (name, key_hash, prefix, scopes, "
-                "created_at) VALUES (?, ?, ?, ?, ?)",
-                (name, key_hash, prefix, json.dumps(scopes), self._now()),
+                "created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (name, key_hash, prefix, json.dumps(scopes),
+                 self._now(), expires_at),
             )
         except sqlite3.IntegrityError as exc:
             raise ValueError(
@@ -190,6 +236,7 @@ class ApiKeyStore:
         return token, self._row_to_public(row)
 
     # -- verification -------------------------------------------------
+    @_locked
     def verify_bearer(self, token: str) -> dict | None:
         """Verify a ``Authorization: Bearer <token>`` value.
 
@@ -200,25 +247,38 @@ class ApiKeyStore:
         if not isinstance(token, str) or not token.startswith(_TOKEN_PREFIX):
             return None
         digest = _hash_token(token)
-        rows = self._conn.execute(
-            "SELECT * FROM api_keys WHERE revoked = 0").fetchall()
-        for row in rows:
-            if hmac.compare_digest(row["key_hash"], digest):
-                self._conn.execute(
-                    "UPDATE api_keys SET last_used_at = ? WHERE id = ?",
-                    (self._now(), row["id"]),
-                )
-                self._conn.commit()
-                return self._row_to_record(row)
-        return None
+        # Indexed lookup by hash (D14: was a full-table scan with a
+        # write on every verify). Hash equality on a SHA-256 of a
+        # high-entropy token is not a timing oracle for the token.
+        row = self._conn.execute(
+            "SELECT * FROM api_keys WHERE revoked = 0 "
+            "AND key_hash = ?", (digest,)).fetchone()
+        if row is None or not hmac.compare_digest(
+                row["key_hash"], digest):
+            return None
+        expires_at = (row["expires_at"]
+                      if "expires_at" in row.keys() else None)
+        if expires_at and expires_at <= self._now():
+            return None
+        # Throttle last_used writes to once a minute per key.
+        last = row["last_used_at"] or ""
+        if last < time.strftime(
+                "%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 60)):
+            self._conn.execute(
+                "UPDATE api_keys SET last_used_at = ? WHERE id = ?",
+                (self._now(), row["id"]))
+            self._conn.commit()
+        return self._row_to_record(row)
 
     # -- management ---------------------------------------------------
+    @_locked
     def list(self) -> list:
         """All keys, newest first (hashes never included)."""
         rows = self._conn.execute(
             "SELECT * FROM api_keys ORDER BY id DESC").fetchall()
         return [self._row_to_public(r) for r in rows]
 
+    @_locked
     def revoke(self, name_or_id) -> bool:
         """Revoke a key by name or id. Returns True when a key was revoked."""
         if isinstance(name_or_id, int):
@@ -235,6 +295,7 @@ class ApiKeyStore:
         self._conn.commit()
         return cur.rowcount > 0
 
+    @_locked
     def get(self, name_or_id) -> dict | None:
         """Public record for one key, or None."""
         if isinstance(name_or_id, int):
@@ -252,14 +313,15 @@ class ApiKeyStore:
 # Admin-only issuance facade (dashboard RBAC boundary)
 # ---------------------------------------------------------------------------
 
-def issue_api_key(store: ApiKeyStore, name: str, scopes, actor_role: str):
+def issue_api_key(store: ApiKeyStore, name: str, scopes, actor_role: str,
+                  expires_days=None):
     """Issue an API key; **admin role required**.
 
     :raises PermissionError: when ``actor_role`` is not ``"admin"``.
     """
     if actor_role != "admin":
         raise PermissionError("API key issuance requires the admin role")
-    return store.issue(name, scopes)
+    return store.issue(name, scopes, expires_days=expires_days)
 
 
 def revoke_api_key(store: ApiKeyStore, name_or_id, actor_role: str) -> bool:

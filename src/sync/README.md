@@ -18,14 +18,19 @@ replay logic) was written clean-room for this project's stack.
 ## Architecture
 
 - **Session thread.** `SyncManager.create()` spawns one `_SyncSession`
-  thread per session. The thread launches the master + all followers via
-  `src.browser.launcher.launch_profile` and drives every page itself:
-  Playwright objects are thread-affine, so creating and using them on one
-  thread avoids cross-thread errors (the same constraint that made nazak
-  open all its CDP sessions on one pump thread).
+  thread per session. Camoufox sessions share one entered
+  `sync_playwright()` via `launch_profile_on`; Patchright followers each
+  get an owner thread launching via the engine (a second
+  `sync_playwright()` on one thread raises). Playwright objects stay
+  thread-affine. A session whose master fails to launch, whose capture
+  cannot install, or whose master dies ends itself and frees its
+  profiles — it never pumps as a zombie.
 - **Capture.** On the master we install, per browser context:
   `context.expose_binding("__nse_ev", cb)` + `context.add_init_script(CAPTURE_JS)`
-  (plus an immediate `evaluate` on the current page). The script reports only
+  (plus an immediate `evaluate`). Patchright silently drops
+  `add_init_script`, so capture is re-injected on navigation/load and
+  re-verified by the pump every 250ms; `status.capture_state`
+  (ready/degraded/failed) reports the truth. The script reports only
   `isTrusted` gestures — real user input — as `{t:'click'|'key'|'wheel', …}`.
   Clicks carry an element selector path (id-first, `nth-of-type` steps; class
   names are avoided because they churn between sessions). The binding
@@ -45,9 +50,8 @@ replay logic) was written clean-room for this project's stack.
   replayed by assigning to an input's `value` (that bypasses key events and
   is a known bot signal — this fixes a weakness in nazak's approach, which
   appended to `value`).
-- **Echo guard:** after dispatching to a follower it is muted for 0.8 s, so
-  its own reaction to the injected action can never be re-captured and
-  fanned back out.
+- **No echo path:** capture is installed only on the master, so follower
+  reactions cannot be re-captured.
 - **Failure isolation:** a dispatch exception is logged, the follower's
   failure counter grows, and after 5 consecutive failures it is marked
   `degraded` (it keeps being tried). A single bad follower never raises and
@@ -87,11 +91,12 @@ browser only.
 
 ## Limitations
 
-- Our launcher drives vendored Camoufox (Firefox) through Playwright's sync
-  API, so there is **no CDP endpoint** — nazak's `connect_over_cdp` worker
-  attachments were replaced by driving the launcher's `page` objects
-  directly. Consequence: the session launches its *own* browser instances;
-  it cannot attach to profiles already running in the GUI.
+- Both engines are supported, same-engine sessions only (Camoufox via
+  the shared-Playwright launcher path, Patchright via per-follower
+  owner threads). There is **no CDP endpoint** — the session launches
+  its *own* browser instances; it cannot attach to profiles already
+  running in the GUI. Startup URLs / saved tabs are honored on both
+  engines.
 - Replay targets each follower's main page (`launched.page`); extra tabs
   opened mid-session are not mirrored into.
 - Scroll position sync relies on wheel deltas, not absolute positions, so

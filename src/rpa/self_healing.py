@@ -298,7 +298,13 @@ def _denormalize(spec: SelectorSpec) -> Any:
 # happen during repair. That is the sandbox guarantee.
 
 def _probe_locator(page, spec: SelectorSpec, timeout_ms: int = 1500) -> Tuple[bool, str]:
-    """Return (found, error). Read-only: uses count()/wait_for(state=attached)."""
+    """Return (found, error). Read-only probe.
+
+    F7/M4: ``timeout_ms`` was unused and hidden/disabled elements
+    counted as healed, after which the action burned its full timeout.
+    Now: wait up to ``timeout_ms`` for attachment, then require the
+    first match to be visible and enabled when the page can say so.
+    """
     try:
         if spec.kind == "css":
             loc = page.locator(spec.value)
@@ -314,9 +320,27 @@ def _probe_locator(page, spec: SelectorSpec, timeout_ms: int = 1500) -> Tuple[bo
         else:
             return False, f"unknown selector kind {spec.kind!r}"
         n = loc.count()
-        if n and n > 0:
-            return True, ""
-        return False, "no matching element"
+        if not n:
+            try:
+                loc.first.wait_for(state="attached",
+                                   timeout=max(0, int(timeout_ms)))
+                n = loc.count()
+            except Exception:
+                return False, "no matching element"
+        if not n:
+            return False, "no matching element"
+        first = loc.first
+        for check, label in (("is_visible", "hidden"),
+                             ("is_enabled", "disabled")):
+            fn = getattr(first, check, None)
+            if fn is None:
+                continue
+            try:
+                if fn() is False:
+                    return False, "matching element is %s" % label
+            except Exception:
+                pass  # unknown never blocks healing
+        return True, ""
     except Exception as e:  # noqa: BLE001 — probe must never raise
         return False, f"{type(e).__name__}: {e}"
 
@@ -450,12 +474,22 @@ class RecipeVersionStore:
 
     def snapshot(self, recipe: SelfHealingRecipe) -> int:
         """Store the recipe's current YAML as its declared version.
-        Returns the version stored."""
+
+        F7/M4: an existing snapshot is never overwritten and the
+        current pointer never moves backwards — constructing a runner
+        used to clobber v{version}.yaml and reset current on every run.
+        Returns the version stored (or already present).
+        """
         d = self._recipe_dir(recipe.name)
         v = recipe.version
-        with open(os.path.join(d, f"v{v}.yaml"), "w", encoding="utf-8") as fh:
-            fh.write(recipe.to_yaml())
-        self._write_json(os.path.join(d, "current.json"), {"version": v})
+        path = os.path.join(d, f"v{v}.yaml")
+        if not os.path.exists(path):
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(recipe.to_yaml())
+        current = self.current_version(recipe.name)
+        if current is None or v > current:
+            self._write_json(os.path.join(d, "current.json"),
+                             {"version": v})
         return v
 
     def current_version(self, name: str) -> Optional[int]:
@@ -503,7 +537,10 @@ class RecipeVersionStore:
             updated = True
         if not updated:
             raise KeyError(f"step {patch.step_id!r} not in recipe")
-        recipe.meta["version"] = patch.base_version + 1
+        # Never clobber an existing newer version (F7/M4).
+        existing = self.list_versions(patch.recipe_name)
+        recipe.meta["version"] = max(
+            [patch.base_version] + existing) + 1
         self.snapshot(recipe)
         self.reset_failures(patch.recipe_name)
         return recipe
@@ -762,41 +799,54 @@ class SelfHealingRunner:
             self._log(f"    {'✓' if ok else '✗'} [{step['id']}] {action}")
             return ok
 
-        spec, tried = self._resolve(step)
-        if spec is None:
-            # All selectors failed → snapshot + sandbox repair attempt.
-            err = "all selectors failed: " + "; ".join(
-                f"{a.source} ({a.error})" for a in tried)
-            self._capture_snapshot(step, tried, err)
-            patch = self._attempt_repair(step)
-            if patch is not None and self.promote_repairs:
-                self.recipe = self.versions.promote_patch(patch)
-                self._log(f"    ⬆ promoted repair → recipe v{self.recipe.version}")
-                # Retry the step once with the repaired selector from the
-                # new recipe version (not the stale step object).
-                fresh = next(s for s in self.recipe.steps
-                             if s["id"] == step["id"])
-                return self.run_step(fresh)
+        # Try each declared selector in order: a probe hit whose action
+        # then fails (intercepted click, covered element) falls through
+        # to the next fallback and finally to repair (F7/M4 — the
+        # standalone runner used to snapshot and give up).
+        tried: List[AttemptRecord] = []
+        last_error = ""
+        for spec in self.recipe.selectors_for(step):
+            label_sel = _selector_label(spec)
+            found, err = _probe_locator(self.page, spec)
+            rec = AttemptRecord(selector=label_sel, source=spec.source,
+                                ok=found, error=err)
+            tried.append(rec)
+            self.attempts.append(rec)
+            if not found:
+                self._log(f"    ✗ [{step['id']}] {spec.source} missed: "
+                          f"{label_sel} ({err})")
+                continue
+            engine_selector = (spec.value if spec.kind in ("css", "xpath")
+                               else _playwright_selector_string(spec))
+            activity = _step_to_activity(step, engine_selector)
+            ok, _ = self.step_executor(self.page, activity, self.delay,
+                                       self.job_id)
+            if ok:
+                self._log(f"    ✓ [{step['id']}] via {spec.source}: "
+                          f"{label_sel}")
+                return True
+            last_error = "action failed via %s (%s)" % (spec.source,
+                                                        label_sel)
+            self._log(f"    ✗ [{step['id']}] {last_error}; trying next")
+        err = last_error or ("all selectors failed: " + "; ".join(
+            f"{a.source} ({a.error})" for a in tried))
+        self._capture_snapshot(step, tried, err)
+        patch = self._attempt_repair(step)
+        if patch is not None and self.promote_repairs:
+            self.recipe = self.versions.promote_patch(patch)
+            self._log(f"    ⬆ promoted repair → recipe v{self.recipe.version}")
+            fresh = next(s for s in self.recipe.steps
+                         if s["id"] == step["id"])
+            return self.run_step(fresh)
+        if patch is not None:
+            # Approved-by-config is off, but the validated repair can
+            # still be used for THIS run only when the caller opted in
+            # via promote_repairs; otherwise report honestly.
             self._log(f"    ✗ [{step['id']}] FAILED "
-                      f"({'repair proposed' if patch else 'no repair found'})")
+                      f"(repair proposed, not promoted)")
             return False
-
-        # Selector resolved — delegate the action to the existing engine.
-        engine_selector = (spec.value if spec.kind in ("css", "xpath")
-                           else None)
-        activity = _step_to_activity(step, engine_selector)
-        if engine_selector is None:
-            # ARIA/text/testid selectors: express as Playwright selector
-            # strings the engine's locator path understands.
-            activity["selector"] = _playwright_selector_string(spec)
-        ok, _ = self.step_executor(self.page, activity, self.delay, self.job_id)
-        if not ok:
-            # Selector probed fine but the action itself failed (e.g. click
-            # intercepted). Snapshot it, but there is nothing to repair at
-            # the selector level.
-            self._capture_snapshot(
-                step, tried, "action failed after selector resolved")
-        return ok
+        self._log(f"    ✗ [{step['id']}] FAILED (no repair found)")
+        return False
 
     # ── full run ──────────────────────────────────────────────
 
@@ -879,3 +929,219 @@ def rollback_recipe(name: str, to_version: Optional[int] = None,
                     work_dir: Optional[str] = None) -> SelfHealingRecipe:
     """Revert a recipe to a previous working version."""
     return RecipeVersionStore(work_dir).rollback(name, to_version)
+
+
+# ──────────────────────────────────────────────────────────────
+# Engine-facing selector resolution (improvement #4 wiring)
+# ──────────────────────────────────────────────────────────────
+# Placement pattern: Healenium (EPAM, Apache-2.0) puts healing inside the
+# element-lookup path; this is our own implementation of that placement —
+# the RPA engine calls resolve_selector() when a primary selector misses,
+# before its on_error policy decides the row's fate.
+
+def resolve_selector(page, primary, fallbacks=None, heal_hints=None):
+    """Resolve ``primary`` against ``page``, healing if it misses.
+
+    Order: primary probe → each ``fallbacks`` entry in order → deterministic
+    repair candidates derived from ``heal_hints`` (text/role re-query) and
+    the primary's shape (attribute/XPath variations). Every probe is
+    read-only (the sandbox guarantee above).
+
+    Returns ``(selector, patch, attempts)``:
+      - ``selector``: Playwright selector string that probed present, or
+        None when nothing matched.
+      - ``patch``: a :class:`RepairPatch` when the winning selector came
+        from *repair* (not author-declared primary/fallbacks), else None.
+        The caller decides approval/promotion (``promote_repairs``).
+      - ``attempts``: list of :class:`AttemptRecord`, in probe order.
+    """
+    attempts: List[AttemptRecord] = []
+    if not primary:
+        return None, None, attempts
+    try:
+        primary_spec = _normalize_selector(primary, "primary")
+    except RecipeValidationError:
+        return None, None, attempts
+    specs = [primary_spec]
+    for n, fb in enumerate(fallbacks or []):
+        try:
+            specs.append(_normalize_selector(fb, f"fallback[{n}]"))
+        except RecipeValidationError:
+            continue
+    for spec in specs:
+        found, err = _probe_locator(page, spec)
+        attempts.append(AttemptRecord(
+            selector=_selector_label(spec), source=spec.source,
+            ok=found, error=err))
+        if found:
+            return _playwright_selector_string(spec), None, attempts
+    # All declared selectors missed → sandbox repair.
+    step = {"primary": primary_spec, "repair": dict(heal_hints or {})}
+    for strategy, spec, reason in _repair_candidates(step):
+        found, err = _probe_locator(page, spec)
+        attempts.append(AttemptRecord(
+            selector=_selector_label(spec), source=spec.source,
+            ok=found, error=err))
+        if not found:
+            continue
+        patch = RepairPatch(
+            patch_id=f"heal-{int(time.time() * 1000)}-{strategy}",
+            recipe_name="", base_version=0, step_id="",
+            strategy=strategy,
+            proposed={"kind": spec.kind, "value": spec.value},
+            reason=reason,
+            created_at=datetime.now().isoformat(timespec="seconds"),
+            sandbox_validated=True)
+        return _playwright_selector_string(spec), patch, attempts
+    return None, None, attempts
+
+
+class DbRecipeVersionStore:
+    """Version-store adapter for DB recipes (``rpa_recipes`` table).
+
+    The file-backed :class:`RecipeVersionStore` only understands YAML
+    recipes; production recipes live in SQLite (src/rpa/recipes.py). This
+    adapter gives them the same snapshot / promote / rollback semantics:
+    snapshots land in ``rpa_recipe_versions`` (same DB file), promotion
+    rewrites the live recipe via ``recipes.update_recipe`` with the
+    repaired selector installed and the old one demoted to ``fallbacks``
+    (never lost), and rollback restores a snapshot the same way.
+
+    A promotion patch is a plain dict (engine-recorded):
+    ``{step_id, old_selector, new_selector, strategy, target}`` where
+    ``target`` is ``"submit"`` (the step's submit_selector), ``"wait"``
+    (wait_for_selector), ``"activity"`` (a builder step's own
+    ``selector``) or ``"field"`` (the field_mapping whose selector
+    equals ``old_selector``; also matches an activity step selector).
+    """
+
+    def __init__(self, db_path: Optional[str] = None):
+        self.db_path = db_path
+        self._ensure_table()
+
+    def _connect(self):
+        from src.rpa import recipes as _recipes
+        return _recipes._connect(self.db_path)
+
+    def _ensure_table(self):
+        with self._connect() as conn:
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS rpa_recipe_versions (
+                       recipe_id TEXT NOT NULL,
+                       version INTEGER NOT NULL,
+                       recipe_json TEXT NOT NULL,
+                       created_at TEXT NOT NULL,
+                       PRIMARY KEY (recipe_id, version)
+                   )""")
+            conn.commit()
+
+    # -- snapshots ------------------------------------------------------
+    def snapshot(self, recipe_id: str) -> int:
+        """Snapshot the live DB recipe as the next version. Returns it."""
+        from src.rpa import recipes as _recipes
+        recipe = _recipes.get_recipe(recipe_id, self.db_path)
+        versions = self.list_versions(recipe_id)
+        version = (max(versions) + 1) if versions else 1
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO rpa_recipe_versions"
+                " (recipe_id, version, recipe_json, created_at)"
+                " VALUES (?, ?, ?, ?)",
+                (recipe_id, version, json.dumps(recipe),
+                 datetime.now().isoformat(timespec="seconds")))
+            conn.commit()
+        return version
+
+    def list_versions(self, recipe_id: str) -> List[int]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT version FROM rpa_recipe_versions"
+                " WHERE recipe_id = ? ORDER BY version",
+                (recipe_id,)).fetchall()
+        return [int(r[0]) for r in rows]
+
+    def load_version(self, recipe_id: str, version: int) -> Dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT recipe_json FROM rpa_recipe_versions"
+                " WHERE recipe_id = ? AND version = ?",
+                (recipe_id, version)).fetchone()
+        if row is None:
+            raise KeyError(
+                f"no snapshot of recipe {recipe_id!r} at version {version}")
+        return json.loads(row[0])
+
+    # -- promote / rollback ---------------------------------------------
+    def promote_patch(self, recipe_id: str,
+                      patch: Dict[str, Any]) -> Dict[str, Any]:
+        """Install a validated repair into the live DB recipe.
+
+        Snapshots the pre-promotion recipe first (rollback always
+        possible), then rewrites the targeted selector; the old selector
+        is demoted to the front of the relevant ``fallbacks`` list.
+        Returns the updated recipe dict.
+        """
+        from src.rpa import recipes as _recipes
+        if not patch.get("new_selector"):
+            raise ValueError("patch needs new_selector")
+        self.snapshot(recipe_id)
+        recipe = _recipes.get_recipe(recipe_id, self.db_path)
+        step_id = patch.get("step_id")
+        old = patch.get("old_selector") or ""
+        new = patch["new_selector"]
+        target = patch.get("target") or "field"
+        updated = False
+        for step in recipe.get("flow", []):
+            if step_id and step.get("step_id") != step_id:
+                continue
+            if target == "submit" and step.get("submit_selector") == old:
+                step["submit_selector"] = new
+                fbs = list(step.get("submit_fallbacks") or [])
+                if old and old not in fbs:
+                    fbs.insert(0, old)
+                step["submit_fallbacks"] = fbs
+                updated = True
+            elif target == "wait" and step.get("wait_for_selector") == old:
+                step["wait_for_selector"] = new
+                fbs = list(step.get("wait_fallbacks") or [])
+                if old and old not in fbs:
+                    fbs.insert(0, old)
+                step["wait_fallbacks"] = fbs
+                updated = True
+            elif target in ("field", "activity") \
+                    and step.get("selector") == old:
+                # Builder/activity step: selector lives on the step
+                # itself, field_mappings is empty (F7/H3 — promotion
+                # used to KeyError for exactly these recipes).
+                step["selector"] = new
+                fbs = list(step.get("fallbacks") or [])
+                if old and old not in fbs:
+                    fbs.insert(0, old)
+                step["fallbacks"] = fbs
+                updated = True
+            elif target == "field":
+                for fm in step.get("field_mappings", []):
+                    if fm.get("selector") == old:
+                        fm["selector"] = new
+                        fbs = list(fm.get("fallbacks") or [])
+                        if old and old not in fbs:
+                            fbs.insert(0, old)
+                        fm["fallbacks"] = fbs
+                        updated = True
+            if updated:
+                break
+        if not updated:
+            raise KeyError(
+                f"patch target {target}:{old!r} not in recipe {recipe_id!r}")
+        return _recipes.update_recipe(recipe_id, recipe, self.db_path)
+
+    def rollback(self, recipe_id: str,
+                 to_version: Optional[int] = None) -> Dict[str, Any]:
+        """Restore a snapshot into the live recipe (default: latest)."""
+        from src.rpa import recipes as _recipes
+        versions = self.list_versions(recipe_id)
+        if not versions:
+            raise KeyError(f"no snapshots for recipe {recipe_id!r}")
+        version = to_version if to_version is not None else max(versions)
+        recipe = self.load_version(recipe_id, version)
+        return _recipes.update_recipe(recipe_id, recipe, self.db_path)

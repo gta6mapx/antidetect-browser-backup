@@ -131,13 +131,21 @@ def _get_persona_or_fail(pm, name):
     return persona
 
 
-def _mask_secrets(persona):
-    """Deep-copy a persona with any proxy password replaced by '***'."""
-    masked = copy.deepcopy(persona)
-    proxy = masked.get("proxy")
-    if isinstance(proxy, dict) and "password" in proxy:
-        proxy["password"] = "***"
-    return masked
+_SECRET_KEYS = frozenset({
+    "password", "passwd", "cookie_json", "cookies", "cookie",
+    "change_ip_url", "token", "secret", "api_key", "authorization",
+    "storage_state", "session_storage", "local_storage"})
+
+
+def _mask_secrets(value):
+    """Deep-copy with every secret-shaped value masked, at any depth
+    (proxy password, cookie_json, token-bearing change_ip_url)."""
+    if isinstance(value, dict):
+        return {k: ("***" if k in _SECRET_KEYS and v else
+                    _mask_secrets(v)) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_mask_secrets(v) for v in value]
+    return copy.deepcopy(value)
 
 
 def _validate_persona(persona):
@@ -258,10 +266,13 @@ def cmd_profile_show(args):
 
 
 def cmd_profile_delete(args):
-    """Delete a profile; report deleted vs not-found."""
+    """Delete a profile: trash by default (recoverable), permanent
+    only with --permanent. The dashboard Delete button is permanent;
+    this verb now says which one it did."""
     pm = _profile_manager()
+    permanent = bool(getattr(args, "permanent", False))
     try:
-        deleted = pm.delete(args.name)
+        deleted = pm.delete(args.name, permanent=permanent)
     except Exception as exc:
         lowered = str(exc).lower()
         if "not found" in lowered or "no such" in lowered:
@@ -270,35 +281,93 @@ def cmd_profile_delete(args):
         _fail("profile delete failed: %s" % exc)
     if deleted is False:
         print("profile '%s' not found" % args.name)
+    elif permanent:
+        print("permanently deleted profile '%s'" % args.name)
     else:
-        print("deleted profile '%s'" % args.name)
+        print("moved profile '%s' to trash (restore from dashboard; "
+              "--permanent deletes for good)" % args.name)
 
 
 def cmd_profile_launch(args):
     """Launch a profile's browser and wait for Ctrl+C, then close cleanly."""
     pm = _profile_manager()
     persona = _get_persona_or_fail(pm, args.name)
+    if persona.get("deleted_at") is not None:
+        _fail("profile '%s' is in trash; restore it first" % args.name)
+    try:
+        from src.proxy.geo_check import launch_geo_gate
+        _allowed, _result = launch_geo_gate(persona, manager=pm)
+        if not _allowed:
+            _fail("geo check refused launch: %s"
+                  % "; ".join((_result or {}).get("warnings") or []))
+    except SystemExit:
+        raise
+    except Exception:
+        pass
     launch_profile = _launch_function(persona)
     try:
-        browser = launch_profile(persona, headless=args.headless)
-    except TypeError:
+        from src.security.binary_integrity import verify_binary
+        _engine = (persona.get("engine") or "camoufox").lower()
+        if verify_binary(_engine).get("status") == "mismatch":
+            _fail("browser executable failed SHA-256 verification; "
+                  "re-download the browser before launching")
+    except SystemExit:
+        raise
+    except Exception:
+        pass
+    # Phase 3 / B3+B4: CLI takes the profile lock like every other
+    # surface; the launch wrappers' relay monitor watchdogs it.
+    from src.profiles.locks import (
+        ProfileLockedError, acquire_profile_lock)
+    try:
+        profile_lock = acquire_profile_lock(
+            args.name, owner="cli",
+            engine=persona.get("engine") or "camoufox")
+    except ProfileLockedError as exc:
+        _fail(str(exc))
+    try:
         try:
-            browser = launch_profile(persona)
+            browser = launch_profile(persona, headless=args.headless)
+        except TypeError:
+            try:
+                browser = launch_profile(persona)
+            except Exception as exc:
+                _fail("launch failed: %s" % exc)
         except Exception as exc:
             _fail("launch failed: %s" % exc)
-    except Exception as exc:
-        _fail("launch failed: %s" % exc)
-    print("launched, press Ctrl+C")
-    try:
-        while True:
-            time.sleep(1)
-    except KeyboardInterrupt:
-        print("\nclosing...")
-    finally:
+        print("launched, press Ctrl+C")
         try:
-            browser.close()
-        except Exception:
-            pass
+            while True:
+                time.sleep(1)
+                if getattr(browser, "relay_dead_reason", None):
+                    print(browser.relay_dead_reason)
+                    break
+                if getattr(browser, "proxy_status", None) \
+                        == "proxy dead":
+                    print("proxy upstream dead (fail-closed); "
+                          "waiting for recovery or Ctrl+C")
+                    # Print once per transition is enough; the
+                    # monitor keeps the status current.
+                    browser.proxy_status = "proxy dead (reported)"
+        except KeyboardInterrupt:
+            print("\nclosing...")
+        finally:
+            try:
+                browser.close()
+            except Exception:
+                pass
+            # Exit proof before lock release (same rule as GUI):
+            # if the browser tree survives close, finish it and
+            # only then free the profile dir.
+            try:
+                from src.profiles.lifecycle import capture_process_tree
+                tree = capture_process_tree(browser)
+                if tree is not None and not tree.is_dead():
+                    tree.finish(grace_s=5.0)
+            except Exception:
+                pass
+    finally:
+        profile_lock.release()
 
 
 # --------------------------------------------------------------------------- #
@@ -308,7 +377,9 @@ def cmd_profile_launch(args):
 def cmd_warmup(args):
     """Run a warm-up scenario on a profile (never launches anything at import)."""
     pm = _profile_manager()
-    _get_persona_or_fail(pm, args.profile)
+    _persona = _get_persona_or_fail(pm, args.profile)
+    if _persona.get("deleted_at") is not None:
+        _fail("profile '%s' is in trash; restore it first" % args.profile)
     try:
         from src.warmup import WarmupRunner
     except Exception as exc:
@@ -365,8 +436,21 @@ def cmd_proxy_list(args):
 
 
 def cmd_proxy_delete(args):
-    """Delete a proxy; report deleted vs not-found."""
+    """Delete a proxy (refuses while any profile, incl. trashed,
+    uses it); report deleted vs not-found."""
     proxm = _proxy_manager()
+    try:
+        for persona in _profile_manager().list(include_deleted=True):
+            proxy = persona.get("proxy") or {}
+            if proxy.get("name") == args.name:
+                _fail("proxy '%s' is in use by profile '%s'%s"
+                      % (args.name, persona.get("name"),
+                         " (in trash)" if persona.get("deleted_at")
+                         else ""))
+    except SystemExit:
+        raise
+    except Exception:
+        pass
     try:
         deleted = proxm.delete(args.name)
     except Exception as exc:
@@ -503,9 +587,18 @@ def _prompt_key(prompt):
 def cmd_key_rotate(args):
     """Rotate the master encryption key: re-encrypt proxy passwords, then
     swap the key file. Key values are never printed or logged."""
-    old_key = (args.old_key or "").strip() or _prompt_key("current master key: ")
-    new_key = (args.new_key or "").strip() or _prompt_key("new master key: ")
-    if not args.new_key:
+    if args.old_key or args.new_key:
+        print("warning: keys on the command line land in shell "
+              "history and process lists; prefer the hidden prompt "
+              "or ANTIDETECT_OLD_KEY/ANTIDETECT_NEW_KEY env vars",
+              file=sys.stderr)
+    old_key = ((args.old_key or "").strip()
+               or os.environ.get("ANTIDETECT_OLD_KEY", "").strip()
+               or _prompt_key("current master key: "))
+    new_key = ((args.new_key or "").strip()
+               or os.environ.get("ANTIDETECT_NEW_KEY", "").strip()
+               or _prompt_key("new master key: "))
+    if not args.new_key and not os.environ.get("ANTIDETECT_NEW_KEY"):
         confirm = _prompt_key("confirm new master key: ")
         if confirm != new_key:
             _fail("new keys do not match")
@@ -545,9 +638,24 @@ def cmd_key_rotate(args):
         _fail("re-encryption succeeded (%d password(s)) but the key file "
               "could not be replaced: %s — restore from %s if needed"
               % (rotated, exc, backup_path))
-    print("rotated %d encrypted proxy password(s)" % rotated)
-    print("master key replaced; previous key backed up to %s" % backup_path)
-    print("delete the backup once you have verified the new key works")
+    print("rotated %d encrypted value(s)" % rotated)
+    # Verify the new key round-trips, then remove the old-key backup
+    # (it must not sit beside the DBs indefinitely).
+    try:
+        from src.security.crypto import decrypt_value, encrypt_value
+        assert decrypt_value(encrypt_value("verify")) == "verify"
+        if os.path.exists(backup_path) and not getattr(
+                args, "keep_backup", False):
+            os.unlink(backup_path)
+            print("master key replaced and verified; old-key backup "
+                  "deleted")
+        else:
+            print("master key replaced; previous key backed up to %s "
+                  "— delete it once verified" % backup_path)
+    except Exception:
+        print("master key replaced; previous key backed up to %s "
+              "— delete it once you have verified the new key works"
+              % backup_path)
 
 
 # --------------------------------------------------------------------------- #
@@ -587,16 +695,38 @@ def _remove_sync_pidfile(session_id):
 
 
 def _sync_pid_alive(pid):
-    """True if a process with ``pid`` exists (POSIX kill 0 probe)."""
+    """True if a process with ``pid`` exists. Windows-safe: os.kill
+    (pid, 0) is not a probe there (it can terminate), so use
+    OpenProcess/GetExitCodeProcess via ctypes."""
+    if os.name == "nt":
+        try:
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong(0)
+                ok = kernel32.GetExitCodeProcess(
+                    handle, ctypes.byref(code))
+                return bool(ok) and code.value == 259  # STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True  # exists, owned by someone else
+        return True
     except OSError:
         return False
     return True
+
+
+def _sync_stopfile_path(session_id):
+    return _sync_pidfile_path(session_id) + ".stop"
 
 
 def _sync_manager():
@@ -635,13 +765,21 @@ def cmd_sync_start(args):
     _write_sync_pidfile(session_id, args.master, followers)
     print("sync session %s: master=%s followers=%s (press Ctrl+C to stop)"
           % (session_id, args.master, ", ".join(followers)))
+    stopfile = _sync_stopfile_path(session_id)
     try:
         while True:
             time.sleep(1)
+            if os.path.exists(stopfile):
+                print("\nstop requested; stopping sync session...")
+                break
     except KeyboardInterrupt:
         print("\nstopping sync session...")
     finally:
         _remove_sync_pidfile(session_id)
+        try:
+            os.unlink(stopfile)
+        except OSError:
+            pass
         try:
             final = mgr.stop(session_id)
         except Exception:
@@ -709,13 +847,17 @@ def cmd_sync_stop(args):
             _remove_sync_pidfile(sid)
             gone += 1
             continue
+        # Cross-platform stop: request file the start loop polls
+        # (SIGINT to another process is unsupported on Windows and
+        # a reused pid could signal an unrelated process).
         try:
-            os.kill(pid, signal.SIGINT)  # start loop treats it as Ctrl+C
+            with open(_sync_stopfile_path(sid), "w") as fh:
+                fh.write("stop\n")
             stopped += 1
-            print("stop signal sent to session %s (pid %d)" % (sid, pid))
+            print("stop requested for session %s (pid %d)" % (sid, pid))
         except OSError as exc:
-            print("could not signal session %s: %s" % (sid, exc),
-                  file=sys.stderr)
+            print("could not request stop for session %s: %s"
+                  % (sid, exc), file=sys.stderr)
     if not stopped and not gone:
         _fail("nothing was stopped")
     if gone and not stopped:
@@ -969,8 +1111,11 @@ def build_parser():
     p_show.add_argument("--name", required=True)
     p_show.set_defaults(func=cmd_profile_show)
 
-    p_delete = p_subs.add_parser("delete", help="delete a profile")
+    p_delete = p_subs.add_parser(
+        "delete", help="move a profile to trash (--permanent: erase)")
     p_delete.add_argument("--name", required=True)
+    p_delete.add_argument("--permanent", action="store_true",
+                          help="permanently delete incl. session data")
     p_delete.set_defaults(func=cmd_profile_delete)
 
     p_launch = p_subs.add_parser("launch", help="launch a profile's browser")
@@ -1114,7 +1259,10 @@ def build_parser():
     p_key.add_argument("--old-key", default=None,
                        help="current master key (else: hidden prompt)")
     p_key.add_argument("--new-key", default=None,
-                       help="new master key (else: hidden prompt)")
+                       help="new master key (else: env/prompt; argv "
+                            "leaks into history/ps)")
+    p_key.add_argument("--keep-backup", action="store_true",
+                       help="keep the old-key .bak after verification")
     p_key.set_defaults(func=cmd_key_rotate)
 
     # rpa --------------------------------------------------------------- #

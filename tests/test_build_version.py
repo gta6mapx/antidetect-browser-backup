@@ -59,12 +59,15 @@ def test_resolve_returns_git_short_sha_in_repo():
     expected = subprocess.run(
         ["git", "rev-parse", "--short", "HEAD"], cwd=ROOT,
         capture_output=True, text=True, timeout=5).stdout.strip()
-    assert sha == expected
-    assert _SHA_RE.match(sha)
+    # Phase 5 / E16: a dirty tree is labelled, never a bare SHA.
+    assert sha in (expected, expected + "+dirty")
+    assert _SHA_RE.match(sha.replace("+dirty", ""))
 
 
 def test_resolve_unknown_outside_a_repo(tmp_path):
-    assert build_info.resolve_build_commit(root=str(tmp_path)) == "unknown"
+    # E16: a ZIP install (no .git) is labelled as such, not "unknown".
+    assert build_info.resolve_build_commit(root=str(tmp_path)) == \
+        "zip (no git)"
 
 
 def test_resolve_unknown_when_git_missing(monkeypatch):
@@ -117,7 +120,7 @@ def test_me_endpoint_carries_build(gui):
         user={"username": "someone", "role": "admin"}))
     payload = me(request)
     assert payload["build"] == build_info.get_build_commit()
-    assert _SHA_RE.match(payload["build"])  # this test runs in the repo
+    assert _SHA_RE.match(payload["build"].replace("+dirty", ""))
 
 
 # ---------------------------------------------------------------------------
@@ -142,7 +145,10 @@ def test_app_js_wires_footer_to_me_build():
 
 def test_run_bat_checks_port_before_starting():
     bat = _read("pc/run.bat")
-    assert 'findstr /C:":8765"' in bat
+    # Exact port match (trailing space) + LISTENING only: 18765 /
+    # 87650 or a TIME_WAIT socket must not read as "dashboard up".
+    assert 'findstr /C:":8765 "' in bat
+    assert 'findstr /C:"LISTENING"' in bat
     assert "PORT_BUSY" in bat
     # The check must come before the server start line.
     assert bat.index("PORT_BUSY") < bat.index("python -m src.gui.server")
@@ -153,11 +159,15 @@ def test_run_bat_checks_port_before_starting():
 
 def test_update_bat_warns_when_dashboard_running():
     bat = _read("pc/update.bat")
-    assert 'findstr /C:":8765"' in bat
-    assert "WARNING: Dashboard ABHI CHAL RAHA HAI" in bat
-    # The warning must come before the hard reset it protects.
-    assert bat.index("WARNING: Dashboard ABHI CHAL RAHA HAI") < \
-        bat.index("git reset --hard")
+    assert 'findstr /C:":8765 "' in bat
+    assert 'findstr /C:"LISTENING"' in bat
+    # E16: update REFUSES under a live dashboard (was warn+proceed).
+    assert "UPDATE REFUSED" in bat
+    assert bat.index("UPDATE REFUSED") < bat.index("git reset --hard")
+    # prev-sha is written only after a successful fetch, and the
+    # success banner only after pip + HEAD verification.
+    assert bat.index("git fetch") < bat.index("> .prev-sha.txt")
+    assert bat.index("pip install") < bat.index("UPDATE COMPLETE!")
 
 
 @pytest.mark.parametrize("rel", ["pc/run.bat", "pc/update.bat"])

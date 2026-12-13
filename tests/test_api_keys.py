@@ -146,7 +146,7 @@ def test_register_list_unregister(webhook_store):
         events=[api_webhooks.EVENT_PROFILE_LAUNCHED])
     assert rec["url"] == "https://x.example/hook"
     assert rec["events"] == ["profile.launched"]
-    assert "secret" not in rec  # never returned
+    assert rec.get("secret")  # returned once at register (bug #9 fix); list must strip it
     assert len(webhook_store.list()) == 1
     assert webhook_store.unregister(rec["id"]) is True
     assert webhook_store.list() == []
@@ -192,7 +192,9 @@ def test_fire_delivers_signed_payload(webhook_store):
         assert body["event"] == "profile.stopped"
         assert body["profile"] == "demo"
         assert "at" in body
-        expected = api_webhooks.sign_payload(row["secret"], hit["body"])
+        from src.security.crypto import decrypt_value
+        expected = api_webhooks.sign_payload(
+            decrypt_value(row["secret"]), hit["body"])
         assert hit["headers"].get("X-Webhook-Signature") == expected
     finally:
         server.shutdown()

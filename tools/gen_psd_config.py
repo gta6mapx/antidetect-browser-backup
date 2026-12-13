@@ -21,6 +21,7 @@ via src/paths.py) and prints a ready-to-install browser definition to stdout:
 
 import argparse
 import os
+import re
 import shlex
 import sys
 
@@ -99,6 +100,13 @@ def main(argv: list[str] | None = None) -> int:
         help="Only print the number of profile dirs found (no definition).",
     )
     args = ap.parse_args(argv)
+
+    # The name lands in a bash-sourced file (comments + BROWSERS=()
+    # hint) and a /usr/share/psd/browsers/ filename: allow only a
+    # plain identifier, never newlines or shell metacharacters.
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", args.browser_name):
+        ap.error("--browser-name must be a plain identifier "
+                 "(letters, digits, '.', '_', '-')")
 
     dirs = find_profile_dirs()
 

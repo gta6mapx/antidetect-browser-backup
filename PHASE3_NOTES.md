@@ -1,5 +1,8 @@
 # Phase 3 Notes — AdsPower-style GUI + high-entropy persona generator
 
+> **Historical build notes (Oct 2026).** States described here (stubs, limits, counts) are superseded by later work — see README.md / SECURITY.md / git log for current behaviour.
+
+
 ## What was built (coordinator + 3 workers)
 
 ### 1. GUI backend — `src/gui/server.py` (Worker A)

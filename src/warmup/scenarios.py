@@ -20,10 +20,11 @@ from src.warmup.engine import ScenarioStep, WarmupScenario
 BUILTIN_SCENARIOS: list[WarmupScenario] = [
     WarmupScenario(
         id="scen_ecom_trust",
-        name="E-Commerce & Google Ads Trust Booster",
+        name="E-Commerce browsing",
         description=(
-            "Organic Google searches, product page visits, and natural dwell "
-            "times to maximize cookie trust score."
+            "Google searches and marketplace visits with dwell/scroll. "
+            "Browsing activity only — no trust score is measured or "
+            "promised."
         ),
         niche="ecommerce",
         steps=[
@@ -62,10 +63,10 @@ BUILTIN_SCENARIOS: list[WarmupScenario] = [
     ),
     WarmupScenario(
         id="scen_youtube_viewer",
-        name="YouTube & Shorts Audience Warmup",
+        name="YouTube browsing",
         description=(
-            "Search YouTube, watch video previews, scroll recommendations to "
-            "build a real viewer footprint."
+            "YouTube homepage, search and a timed watch pause. "
+            "Activity only — no audience/trust outcome is measured."
         ),
         niche="tech",
         steps=[
@@ -86,8 +87,9 @@ BUILTIN_SCENARIOS: list[WarmupScenario] = [
             ),
             ScenarioStep(
                 "watch_youtube",
-                {"watch_seconds": 15, "topic": "technology"},
-                "Watch video session with natural pauses",
+                {"watch_seconds": 15, "topic": "technology",
+                 "url": "https://www.youtube.com/results?search_query=tech+review"},
+                "Play a video and watch for the timed pause",
             ),
             ScenarioStep(
                 "dwell",
@@ -98,10 +100,10 @@ BUILTIN_SCENARIOS: list[WarmupScenario] = [
     ),
     WarmupScenario(
         id="scen_crypto_web3",
-        name="Crypto & Web3 Investor Farming",
+        name="Crypto browsing",
         description=(
-            "Search DeFi protocols, market prices on CoinMarketCap, and tech "
-            "whitepapers."
+            "CoinMarketCap visit and crypto searches with dwell. "
+            "Activity only."
         ),
         niche="crypto",
         steps=[
@@ -129,10 +131,11 @@ BUILTIN_SCENARIOS: list[WarmupScenario] = [
     ),
     WarmupScenario(
         id="scen_finance_banking",
-        name="Finance & High-CPC Banking Footprint",
+        name="Finance browsing",
         description=(
-            "Accumulate highest Tier-1 advertising cookies in banking, credit, "
-            "and ETF investments."
+            "Finance searches and an Investopedia visit with dwell. "
+            "Activity only — no advertising-cookie outcome is "
+            "measured or promised."
         ),
         niche="finance",
         steps=[
@@ -154,7 +157,7 @@ BUILTIN_SCENARIOS: list[WarmupScenario] = [
             ScenarioStep(
                 "dwell",
                 {"min_sec": 8, "max_sec": 15},
-                "Accumulate high-CPC finance tracking cookies",
+                "Dwell on finance page",
             ),
         ],
     ),
@@ -194,3 +197,64 @@ def get_scenario(alias_or_id: str) -> WarmupScenario:
         raise KeyError(
             "unknown scenario %r; expected one of %s" % (alias_or_id, sorted(SCENARIO_ALIASES))
         ) from None
+
+
+# Per-profile variation pools (Phase 5 / E14): every profile used to
+# run byte-identical queries/URLs — the opposite of the anti-farm
+# intent. The runner picks from these pools with a per-profile,
+# per-run RNG so two profiles (and two runs) differ.
+VARIANT_POOLS = {
+    "scen_ecom_trust": {
+        "queries": [
+            "best noise cancelling headphones 2026 review",
+            "wireless earbuds comparison 2026",
+            "mechanical keyboard buying guide",
+            "standing desk reviews 2026",
+            "air fryer vs oven pros cons",
+            "best budget smartphone camera 2026",
+        ],
+        "urls": [
+            "https://www.amazon.com/s?k=wireless+headphones",
+            "https://www.amazon.com/s?k=mechanical+keyboard",
+            "https://www.amazon.com/s?k=standing+desk",
+            "https://www.ebay.com/sch/i.html?_nkw=wireless+earbuds",
+        ],
+    },
+    "scen_youtube_viewer": {
+        "queries": [
+            "site:youtube.com tech review 2026",
+            "site:youtube.com cooking basics",
+            "site:youtube.com travel documentary",
+            "site:youtube.com science explained",
+        ],
+        "urls": [
+            "https://www.youtube.com",
+            "https://www.youtube.com/feed/trending",
+            "https://www.youtube.com/feed/subscriptions",
+        ],
+    },
+    "scen_crypto_web3": {
+        "queries": [
+            "bitcoin halving historical price cycle 2026",
+            "ethereum staking explained",
+            "defi risks beginners guide",
+            "stablecoin regulation news 2026",
+        ],
+        "urls": [
+            "https://coinmarketcap.com",
+            "https://www.coingecko.com",
+        ],
+    },
+    "scen_finance_banking": {
+        "queries": [
+            "best high yield savings accounts rates 2026",
+            "index fund vs etf difference",
+            "emergency fund how much",
+            "credit score improvement tips",
+        ],
+        "urls": [
+            "https://www.investopedia.com",
+            "https://www.nerdwallet.com",
+        ],
+    },
+}

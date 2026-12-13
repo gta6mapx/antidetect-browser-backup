@@ -195,15 +195,15 @@ class TestStats:
         with tempfile.TemporaryDirectory() as tmp:
             pool, _, _ = make_pool(tmp)
             stats = pool.pool_stats()
-            assert stats == {"total": 3, "healthy": 3, "benched": 0,
-                             "pinned": 0}
+            assert stats == {"total": 3, "healthy": 0, "unchecked": 3, "benched": 0,
+                             "pinned": 0}  # never-checked != healthy (deep10 F5)
             pool.pin("client-a", "px-http")
             for _ in range(FAIL_STREAK_BENCH):
                 pool.record_result("px-socks5", False)
             stats = pool.pool_stats()
             assert stats["total"] == 3
             assert stats["benched"] == 1
-            assert stats["healthy"] == 2
+            assert stats["healthy"] == 0 and stats["unchecked"] == 2
             assert stats["pinned"] == 1
 
     def test_manager_sticky_pool_property(self):

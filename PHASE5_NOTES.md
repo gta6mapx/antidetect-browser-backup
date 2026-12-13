@@ -1,5 +1,8 @@
 # Phase 5 — Migration + Cookies (notes)
 
+> **Historical build notes (Oct 2026).** States described here (stubs, limits, counts) are superseded by later work — see README.md / SECURITY.md / git log for current behaviour.
+
+
 Date: 2026-10-08. Commit: (see git log)
 
 ## What was integrated (all open-source, not written from scratch)

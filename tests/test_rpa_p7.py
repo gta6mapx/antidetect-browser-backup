@@ -181,6 +181,11 @@ def check(name, cond, detail=""):
     else:
         FAILED.append((name, detail))
         print("FAIL: %s %s" % (name, detail))
+        # Raise so pytest actually fails: previously check() only
+        # recorded the failure, so all 13 test_* functions passed
+        # under pytest even if every check failed. Standalone main()
+        # catches per test and still reports the full tally.
+        raise AssertionError("check failed: %s %s" % (name, detail))
 
 
 SAMPLE_RECIPE = {
@@ -500,18 +505,26 @@ def test_manager_offline():
         except KeyError:
             check("manager: resolve unknown raises", True)
 
-        # run() with a missing profile must fail cleanly (no browser touched)
-        job_id = mgr.run(rid, "no-such-profile")
-        import time as _t
-        for _ in range(50):
-            st = mgr.job_status(job_id)
-            if st["status"] in ("done", "error", "stopped"):
-                break
-            _t.sleep(0.2)
-        check("manager: bad profile -> error status",
-              st["status"] == "error", st["status"])
-        check("manager: error summary mentions profile",
-              "no-such-profile" in str(st["summary"].get("error", "")), st["summary"])
+        # run() with a missing profile must fail cleanly (no browser
+        # touched): either synchronously with KeyError naming the
+        # profile, or as a job that lands in error status.
+        try:
+            job_id = mgr.run(rid, "no-such-profile")
+        except KeyError as exc:
+            check("manager: bad profile -> error status", True)
+            check("manager: error summary mentions profile",
+                  "no-such-profile" in str(exc), str(exc))
+        else:
+            import time as _t
+            for _ in range(50):
+                st = mgr.job_status(job_id)
+                if st["status"] in ("done", "error", "stopped"):
+                    break
+                _t.sleep(0.2)
+            check("manager: bad profile -> error status",
+                  st["status"] == "error", st["status"])
+            check("manager: error summary mentions profile",
+                  "no-such-profile" in str(st["summary"].get("error", "")), st["summary"])
 
         try:
             mgr.job_status("nope")
@@ -538,19 +551,23 @@ def test_manager_offline():
 # ---------------------------------------------------------------------------
 
 def main():
-    test_recipe_crud()
-    test_recipe_validation()
-    test_fill_field_text_with_value_map()
-    test_fill_field_checkbox_literal()
-    test_fill_field_char_delay_types()
-    test_execute_step()
-    test_execute_login_steps()
-    test_run_job_injected_page_no_browser_launch()
-    test_run_job_with_csv_data()
-    test_pending_action_registry()
-    test_stop_request()
-    test_inspector()
-    test_manager_offline()
+    for fn in (test_recipe_crud,
+               test_recipe_validation,
+               test_fill_field_text_with_value_map,
+               test_fill_field_checkbox_literal,
+               test_fill_field_char_delay_types,
+               test_execute_step,
+               test_execute_login_steps,
+               test_run_job_injected_page_no_browser_launch,
+               test_run_job_with_csv_data,
+               test_pending_action_registry,
+               test_stop_request,
+               test_inspector,
+               test_manager_offline):
+        try:
+            fn()
+        except AssertionError:
+            pass  # already recorded in FAILED by check()
 
     print("\n%d passed, %d failed" % (len(PASSED), len(FAILED)))
     for name, detail in FAILED:

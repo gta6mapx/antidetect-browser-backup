@@ -8,21 +8,24 @@ directories: :func:`restore_profile` refuses to touch a non-empty live
 session dir (raises :class:`FileExistsError` instead of overwriting), and
 :func:`session_health` is strictly read-only.
 
-Profile names are restricted to ``[A-Za-z0-9_-]`` so they map safely to
-directory names; anything else raises :class:`ValueError`.
+SECURITY: legacy zips are a PLAINTEXT live session (0600);
+anyone with the file has the logins. Prefer the encrypted
+profile backup for transport.
+
+Profile names must pass :func:`src.paths.validate_profile_name`
+(Phase 1 / C2 — the same rule as profile creation, so a real profile
+named e.g. "gta6 germany" can be backed up); anything else raises
+:class:`ValueError`.
 """
 
 import src._vendor  # noqa: F401  (first import: keep vendored path setup)
 
 import os
-import re
 import shutil
 import zipfile
 from datetime import datetime, timezone
 
 from src import paths as _paths
-
-_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 # Session fingerprints used by session_health(): presence of any one of
 # these means the profile dir holds real browser state.
@@ -33,14 +36,10 @@ def _sanitize(name: str) -> str:
     """Validate a profile name for safe use as a directory name.
 
     Raises:
-        ValueError: If ``name`` is not a non-empty string matching
-            ``[A-Za-z0-9_-]+``.
+        ValueError: If ``name`` fails the shared profile-name rule
+            (:func:`src.paths.validate_profile_name`).
     """
-    if not isinstance(name, str) or not _NAME_RE.match(name):
-        raise ValueError(
-            f"profile name must match [A-Za-z0-9_-]+, got {name!r}"
-        )
-    return name
+    return _paths.validate_profile_name(name)
 
 
 def _profile_dir(name: str) -> str:
@@ -60,7 +59,7 @@ def backup_profile(name: str) -> str:
     """Zip a profile's session dir into its backups tree.
 
     Args:
-        name: Profile name (``[A-Za-z0-9_-]+``).
+        name: Profile name (shared profile-name rule).
 
     Returns:
         Absolute path of the created ``<UTC timestamp>.zip`` under
@@ -75,6 +74,20 @@ def backup_profile(name: str) -> str:
     src = _profile_dir(name)
     if not os.path.isdir(src):
         raise FileNotFoundError(f"no profile dir for {name!r}: {src}")
+    # Phase 4 / C13: legacy CLI backup takes the profile lock like
+    # the hardened lane (never copy a live session dir).
+    from src.profiles.locks import ProfileLockedError, acquire_profile_lock
+    try:
+        _lock = acquire_profile_lock(name, owner="backup-legacy")
+    except ProfileLockedError as exc:
+        raise RuntimeError(str(exc))
+    try:
+        return _backup_profile_locked(name, src)
+    finally:
+        _lock.release()
+
+
+def _backup_profile_locked(name, src):
     root = _backup_root(name)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     zip_path = os.path.join(root, f"{stamp}.zip")
@@ -84,10 +97,17 @@ def backup_profile(name: str) -> str:
     while os.path.exists(zip_path):
         counter += 1
         zip_path = base[:-4] + f"-{counter}.zip"
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+    fd = os.open(zip_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as fh, zipfile.ZipFile(
+            fh, "w", zipfile.ZIP_DEFLATED) as zf:
         for dirpath, _dirnames, filenames in os.walk(src):
+            _dirnames[:] = [d for d in _dirnames
+                            if not os.path.islink(
+                                os.path.join(dirpath, d))]
             for fn in filenames:
                 full = os.path.join(dirpath, fn)
+                if os.path.islink(full) or not os.path.isfile(full):
+                    continue  # never follow symlinks out of the dir
                 arc = os.path.relpath(full, src)
                 zf.write(full, arc)
             if not filenames and not _dirnames:
@@ -95,6 +115,10 @@ def backup_profile(name: str) -> str:
                 arc = os.path.relpath(dirpath, src)
                 if arc != ".":
                     zf.writestr(arc + "/", "")
+    try:
+        os.chmod(zip_path, 0o600)
+    except OSError:
+        pass
     return os.path.abspath(zip_path)
 
 
@@ -111,7 +135,7 @@ def restore_profile(name: str, backup_path: str) -> str:
     already exists AND is non-empty, :class:`FileExistsError` is raised.
 
     Args:
-        name: Profile name (``[A-Za-z0-9_-]+``).
+        name: Profile name (shared profile-name rule).
         backup_path: Path to a ``.zip`` inside the backups tree
             (``~/.antidetect-browser/backups/``). Path traversal is
             rejected.
@@ -138,6 +162,38 @@ def restore_profile(name: str, backup_path: str) -> str:
     if not zipfile.is_zipfile(backup_path):
         raise ValueError(f"not a valid zip file: {backup_path!r}")
 
+    # New-format archives belong to profile_backup.restore_backup;
+    # extracting one here produced a wrong-shaped profile (C13).
+    with zipfile.ZipFile(backup_path, "r") as _zf:
+        _names = _zf.namelist()
+        if "manifest.json" in _names and any(
+                n.startswith("data/") for n in _names):
+            raise ValueError(
+                "this is a new-format profile backup; restore it "
+                "from the dashboard Backups panel, not the legacy "
+                "session restore")
+        if len(_names) != len(set(_names)) or len(_names) != len(
+                {n.casefold() for n in _names}):
+            raise ValueError(
+                "backup archive has duplicate/case-colliding members")
+        _total = sum(i.file_size for i in _zf.infolist())
+        if _total > 2 * 1024 ** 3 or len(_names) > 200_000:
+            raise ValueError("backup archive exceeds size/member limits")
+        for _info in _zf.infolist():
+            if (_info.external_attr >> 16) & 0o170000 == 0o120000:
+                raise ValueError("backup archive contains a symlink")
+    from src.profiles.locks import ProfileLockedError, acquire_profile_lock
+    try:
+        _lock = acquire_profile_lock(name, owner="restore-legacy")
+    except ProfileLockedError as exc:
+        raise RuntimeError(str(exc))
+    try:
+        return _restore_profile_locked(name, backup_path)
+    finally:
+        _lock.release()
+
+
+def _restore_profile_locked(name, backup_path):
     target = _profile_dir(name)
     if os.path.isdir(target) and os.listdir(target):
         raise FileExistsError(
@@ -145,8 +201,22 @@ def restore_profile(name: str, backup_path: str) -> str:
             "refusing to overwrite. Delete or move it first if you really "
             "mean to replace it."
         )
+    _target_existed = os.path.isdir(target)
     os.makedirs(target, exist_ok=True)
 
+    try:
+        return _extract_legacy(target, backup_path)
+    except BaseException:
+        # Roll back a partial extraction so retry is possible (C13:
+        # a half-extracted dir used to refuse every retry). Only
+        # when the dir was new/empty before — never delete a
+        # pre-existing session.
+        if not _target_existed:
+            shutil.rmtree(target, ignore_errors=True)
+        raise
+
+
+def _extract_legacy(target, backup_path):
     with zipfile.ZipFile(backup_path, "r") as zf:
         for member in zf.namelist():
             # Zip-slip guard: every member must stay inside the target dir.
@@ -157,10 +227,16 @@ def restore_profile(name: str, backup_path: str) -> str:
                 raise ValueError(
                     f"zip member escapes target dir: {member!r}"
                 )
+            if os.path.islink(dest):
+                raise ValueError(
+                    f"restore target is a symlink: {member!r}")
             if member.endswith("/"):
                 os.makedirs(dest, exist_ok=True)
             else:
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
+                if os.path.islink(dest):
+                    raise ValueError(
+                        f"restore target is a symlink: {member!r}")
                 with zf.open(member, "r") as src_fh, open(dest, "wb") as dst_fh:
                     shutil.copyfileobj(src_fh, dst_fh)
     return os.path.abspath(target)
@@ -173,7 +249,7 @@ def list_backups(name: str) -> "list[str]":
     dir at all yet). Never raises for missing dirs.
 
     Args:
-        name: Profile name (``[A-Za-z0-9_-]+``).
+        name: Profile name (shared profile-name rule).
     """
     _sanitize(name)
     root = os.path.join(_paths.backups_dir(), name)
@@ -194,7 +270,7 @@ def session_health(name: str) -> dict:
     Strictly read-only: never deletes, modifies, or repairs anything.
 
     Args:
-        name: Profile name (``[A-Za-z0-9_-]+``).
+        name: Profile name (shared profile-name rule).
 
     Returns:
         ``{'ok': bool, 'size_mb': float, 'detail': str}`` where ``ok`` is
@@ -215,6 +291,8 @@ def session_health(name: str) -> dict:
     total = 0
     markers = set()
     for dirpath, dirnames, filenames in os.walk(target):
+        dirnames[:] = [d for d in dirnames
+                       if not os.path.islink(os.path.join(dirpath, d))]
         rel = os.path.relpath(dirpath, target)
         if "Cookies" in filenames:
             markers.add("Cookies")

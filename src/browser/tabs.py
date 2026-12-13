@@ -26,6 +26,8 @@ callers can rely on these helpers not raising.
 import json
 import os
 import re
+import secrets
+import time
 from datetime import datetime, timezone
 
 #: File (inside a profile's user_data_dir) holding the saved open tabs.
@@ -35,7 +37,15 @@ TABS_FILENAME = "tabs.json"
 MAX_TABS = 25
 
 #: Per-navigation timeout (ms) for startup / restored tabs.
-NAV_TIMEOUT_MS = 15000
+NAV_TIMEOUT_MS = 8000
+
+#: Overall restore budget (seconds). Phase 3 / B9: sequential
+#: 15s x 25 tabs could block launch ~6 minutes before the owner
+#: loop/watchdog even started. Restore now stops opening further
+#: tabs once the budget is spent (logged, tabs stay saved for the
+#: next launch) and each navigation's timeout is capped by the
+#: remaining budget.
+RESTORE_BUDGET_S = 30.0
 
 _SPLIT_RE = re.compile(r"[;\r\n]+")
 
@@ -80,6 +90,8 @@ def normalize_startup_urls(value) -> list:
             continue
         seen.add(url)
         urls.append(url)
+        if len(urls) >= MAX_TABS:
+            break
     return urls
 
 
@@ -129,6 +141,8 @@ def collect_tab_urls(pages) -> list:
         url = (url or "").strip() if isinstance(url, str) else ""
         if not url or url == "about:blank" or url in seen:
             continue
+        if not url.lower().startswith(("http://", "https://")):
+            continue
         seen.add(url)
         urls.append(url)
         if len(urls) >= MAX_TABS:
@@ -136,46 +150,99 @@ def collect_tab_urls(pages) -> list:
     return urls
 
 
-def save_tabs(user_data_dir, urls) -> bool:
-    """Write ``urls`` to ``tabs.json`` in ``user_data_dir``.
+def save_tabs(user_data_dir, urls, allow_empty=False) -> bool:
+    """Write ``urls`` to ``tabs.json`` in ``user_data_dir`` atomically.
 
-    Returns True on success. Any failure is swallowed (returns False):
-    persisting tabs is best-effort and must never break ``close()``.
+    Phase 3 / B9: (1) an empty ``urls`` never overwrites a non-empty
+    saved set unless ``allow_empty`` — closing after an X-close/crash
+    (pages already gone) or a partway-failed launch used to erase the
+    previous session's tabs; (2) the write is tmp-file + fsync +
+    ``os.replace`` so a crash mid-write cannot corrupt the JSON.
+    Returns True on success. Any failure is swallowed (returns
+    False): persisting tabs is best-effort and must never break
+    ``close()``.
     """
     path = tabs_file_path(user_data_dir)
     if not path:
         return False
+    urls = list(urls or [])[:MAX_TABS]
+    if not urls and not allow_empty:
+        saved = load_saved_tabs(user_data_dir)
+        if saved:
+            print("[TABS] empty snapshot ignored; keeping %d saved tab(s)"
+                  % len(saved))
+            return False
+    tmp = "%s.tmp-%s" % (path, secrets.token_hex(6))
     try:
         payload = {
-            "tabs": list(urls or [])[:MAX_TABS],
+            "tabs": urls,
             "saved_at": datetime.now(timezone.utc).isoformat(),
         }
-        with open(path, "w", encoding="utf-8") as fh:
+        with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
         return True
     except Exception as exc:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
         print("[TABS] could not save tabs.json: %s" % exc)
         return False
+
+
+# URLs that restore failed/timed out on, per profile dir (M3): a close
+# snapshot must not erase a tab that never got restored this launch.
+_PENDING_RESTORE = {}
+
+
+def _pending_key(user_data_dir):
+    return os.path.abspath(user_data_dir) if user_data_dir else None
 
 
 def snapshot_tabs(context_or_pages, user_data_dir) -> bool:
     """Snapshot the open pages' URLs to ``tabs.json``. Never raises.
 
-    ``context_or_pages`` may be a Playwright ``BrowserContext`` (its
-    ``.pages`` is read) or a plain iterable of pages.
+    Empty-snapshot rule: only pages that are provably live AND whose
+    URL is readable count as "user blanked every tab". Pages whose
+    ``url`` raises, or that report closed, are a dying browser
+    (X-close/crash race, M4) — the saved set is kept. Tabs whose
+    restore failed this launch (M3) are merged back so a close
+    snapshot cannot permanently lose them.
     """
     try:
         pages = getattr(context_or_pages, "pages", None)
         if pages is None:
             pages = context_or_pages
-        return save_tabs(user_data_dir, collect_tab_urls(pages))
+        pages = list(pages or [])
+        readable_live = 0
+        for page in pages:
+            try:
+                if hasattr(page, "is_closed") and page.is_closed():
+                    continue
+                _ = page.url
+                readable_live += 1
+            except Exception:
+                continue
+        urls = collect_tab_urls(pages)
+        pending = _PENDING_RESTORE.pop(_pending_key(user_data_dir), [])
+        for url in pending:
+            if url not in urls and len(urls) < MAX_TABS:
+                urls.append(url)
+        if not urls and pages and readable_live == 0:
+            # Dying browser: never erase saved tabs (M4).
+            return save_tabs(user_data_dir, [], allow_empty=False)
+        return save_tabs(user_data_dir, urls,
+                         allow_empty=bool(readable_live) and not urls)
     except Exception as exc:
         print("[TABS] tab snapshot failed: %s" % exc)
         return False
 
 
 def open_startup_and_saved_tabs(context, initial_page, startup_urls,
-                                user_data_dir=None):
+                                user_data_dir=None, restore_tabs=True):
     """Open startup URLs, then restore saved tabs. Never raises.
 
     Args:
@@ -197,10 +264,20 @@ def open_startup_and_saved_tabs(context, initial_page, startup_urls,
     """
     try:
         startup = normalize_startup_urls(startup_urls)
-        saved = load_saved_tabs(user_data_dir) if user_data_dir else []
-        urls = startup + [u for u in saved if u not in startup]
+        saved = (load_saved_tabs(user_data_dir)
+                 if user_data_dir and restore_tabs is not False else [])
+        urls = (startup + [u for u in saved if u not in startup])[:MAX_TABS]
         if not urls:
             return initial_page
+        failed = []
+
+        def _record_pending():
+            if failed and user_data_dir:
+                key = _pending_key(user_data_dir)
+                merged = list(dict.fromkeys(
+                    _PENDING_RESTORE.get(key, []) + failed))
+                _PENDING_RESTORE[key] = merged[:MAX_TABS]
+        deadline = time.monotonic() + RESTORE_BUDGET_S
 
         try:
             pages = list(context.pages)
@@ -216,7 +293,14 @@ def open_startup_and_saved_tabs(context, initial_page, startup_urls,
             used.add(id(page))
             return page
 
-        for url in urls:
+        for index, url in enumerate(urls):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                print("[TABS] restore budget %.0fs spent; %d tab(s) "
+                      "left for next launch"
+                      % (RESTORE_BUDGET_S, len(urls) - index))
+                failed.extend(u for u in urls[index:] if u in saved)
+                break
             # Already open (e.g. session restore): claim it, don't
             # navigate again.
             already = None
@@ -259,18 +343,34 @@ def open_startup_and_saved_tabs(context, initial_page, startup_urls,
                     except Exception as exc:
                         print("[TABS] could not open new page for "
                               "%s: %s" % (url, exc))
+                        if url in saved:
+                            failed.append(url)
                         continue
             _claim(target)
             try:
+                remaining_ms = int(max(
+                    250.0, (deadline - time.monotonic()) * 1000))
                 target.goto(url, wait_until="domcontentloaded",
-                            timeout=NAV_TIMEOUT_MS)
+                            timeout=min(NAV_TIMEOUT_MS, remaining_ms))
             except Exception as exc:
                 # A dead startup URL must never fail the launch.
-                print("[TABS] startup navigation failed for %s: %s"
-                      % (url, exc))
+                # But target-closed means the BROWSER died during
+                # startup navigation — say so loudly; this was the
+                # only trace of Husnain's auto-close (Dec 12).
+                if "has been closed" in str(exc) \
+                        or "TargetClosed" in type(exc).__name__:
+                    print("[TABS] BROWSER DIED during startup "
+                          "navigation to %s: %s" % (url, exc),
+                          flush=True)
+                else:
+                    print("[TABS] startup navigation failed for "
+                          "%s: %s" % (url, exc), flush=True)
+                if url in saved:
+                    failed.append(url)
                 continue
             if first_page is None:
                 first_page = target
+        _record_pending()
         return first_page or initial_page
     except Exception as exc:
         print("[TABS] opening startup/saved tabs failed: %s" % exc)

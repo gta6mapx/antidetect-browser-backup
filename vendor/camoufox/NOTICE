@@ -1,0 +1,9 @@
+The vendored code in this directory is the Camoufox *Python library*
+(upstream pythonlib/), licensed MIT — see LICENSE in this directory
+(copied 2026-12-13 from vendor/upstream/camoufox-repo-main.tar.gz,
+camoufox-main/pythonlib/LICENSE; it was missing from the vendored
+copy before).
+
+The Camoufox *browser binary* (downloaded separately by
+setup_browser.py, not vendored in git) is a Firefox fork under
+MPL-2.0 — see camoufox-main/LICENSE in the same upstream tarball.

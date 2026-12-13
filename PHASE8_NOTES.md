@@ -1,5 +1,8 @@
 # Phase 8 — Theme + Team + Hardening
 
+> **Historical build notes (Oct 2026).** States described here (stubs, limits, counts) are superseded by later work — see README.md / SECURITY.md / git log for current behaviour.
+
+
 **Date:** Oct 8, 2026 | **Team:** coordinator + 2 workers (theme+RBAC / hardening)
 
 ## 1. Light theme

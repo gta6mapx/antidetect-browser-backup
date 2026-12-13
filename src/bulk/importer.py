@@ -15,10 +15,18 @@ values stay strings, except ``hardware_concurrency``, ``device_memory``,
 ``touch_points`` and ``color_depth``, which are converted to ``int`` when
 possible.  Blank cells are treated as "not set".
 
-Precedence for ``client_tag``/``template`` on each row: the row's own column
-(if non-blank) beats the ``bulk_import()`` argument; the argument beats the
-template's field.  For ``os``: row beats template beats ``'windows'``.
-Explicit CSV override columns always beat template fields.
+Precedence on each row: the row's own ``template`` column (its fields
+ARE loaded and applied, M7) beats the ``bulk_import()`` template
+argument.  For ``client_tag``: row beats template beats the argument.
+For ``os``: row beats template beats ``'windows'``.  Explicit CSV
+override columns always beat template fields.
+
+Export round-trip (M7, fail-closed): a profile with an embedded
+proxy exports its ``proxy_name`` after ensuring that proxy exists in
+the proxy store (registering an unnamed embedded proxy under a
+stable name; credentials stay encrypted in the store, never in the
+CSV).  Re-import therefore restores the proxy — it can never
+silently become a direct profile.
 
 Templates are plain JSON files under ``~/.antidetect-browser/templates/``.
 """
@@ -36,14 +44,35 @@ def _template_dir() -> str:
 _TEMPLATE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 # CSV columns with reserved meaning; everything else is a persona override.
-_RESERVED_COLUMNS = ("name", "os", "proxy_name", "client_tag", "template")
+_RESERVED_COLUMNS = ("name", "os", "proxy_name", "client_tag", "template",
+                     "proxy", "engine", "tags", "group_name", "remark",
+                     "platform_acct", "startup_urls")
+
+#: Persona override columns a CSV may set, with coercion. Anything
+#: else is an ERROR row (C17: arbitrary columns used to become
+#: persona overrides verbatim — canvas_seed/cookie_json honoured,
+#: structured fields corrupted to strings).
+_OVERRIDE_TYPES = {
+    "timezone": str, "locale": str, "user_agent": str,
+    "platform": str, "webgl_vendor": str, "webgl_renderer": str,
+    "hardware_concurrency": int, "device_memory": int,
+    "touch_points": int, "color_depth": int,
+    "timezone_mode": str, "language_mode": str, "webrtc_mode": str,
+    "location_mode": str, "screen_mode": str, "fonts_mode": str,
+    "webgl_mode": str, "webgpu_mode": str, "ext_mode": str,
+}
+_BOOL_FIELDS = ("noise_canvas", "noise_webgl", "noise_audio",
+                "noise_mediadevice", "noise_clientrects",
+                "noise_speech", "random_fingerprint")
 
 # Override fields that should be integers when the CSV gives a number.
 _INT_FIELDS = ("hardware_concurrency", "device_memory", "touch_points",
                "color_depth")
 
-_EXPORT_COLUMNS = ("name", "os", "client_tag", "template", "timezone",
-                   "locale")
+_EXPORT_COLUMNS = ("name", "os", "engine", "client_tag", "template",
+                   "timezone", "locale", "proxy_name", "tags",
+                   "group_name", "remark", "platform_acct",
+                   "startup_urls")
 
 
 def _template_path(name):
@@ -104,16 +133,32 @@ def _cell(row, column):
 
 
 def _coerce_override(key, value):
-    """Convert numeric override fields to int when possible.
+    """Coerce one override cell to its field type or raise.
 
-    :return: ``int(value)`` for the known numeric fields when the value
-        parses as an integer, otherwise the original string unchanged.
+    ``screen: 800x600`` becomes the dict shape personas carry;
+    bool strings become real bools ("false" was truthy); unknown
+    columns raise so preview and import agree it is an error.
     """
-    if key in _INT_FIELDS:
+    if key == "screen":
+        m = re.match(r"^(\d+)\s*x\s*(\d+)$", str(value).strip())
+        if not m:
+            raise ValueError("screen must look like 1920x1080")
+        return {"width": int(m.group(1)), "height": int(m.group(2))}
+    if key in _BOOL_FIELDS:
+        v = str(value).strip().lower()
+        if v in ("1", "true", "yes", "on"):
+            return True
+        if v in ("0", "false", "no", "off"):
+            return False
+        raise ValueError("%s must be true/false" % key)
+    if key not in _OVERRIDE_TYPES:
+        raise ValueError(
+            "unknown CSV column '%s' (not a persona field)" % key)
+    if _OVERRIDE_TYPES[key] is int:
         try:
             return int(value)
         except (TypeError, ValueError):
-            return value
+            raise ValueError("%s must be a number" % key)
     return value
 
 
@@ -126,6 +171,18 @@ def _row_to_item(row, template_fields, arg_client_tag, arg_template,
     name = _cell(row, "name")
     if not name:
         raise ValueError("missing required 'name' column value")
+
+    # M7: a per-row template's fields are actually loaded (they
+    # used to be recorded/previewed but never applied). Row
+    # template beats the function-argument template; an unknown
+    # row template is a row error, never silently ignored.
+    row_template = _cell(row, "template")
+    if row_template:
+        try:
+            template_fields = dict(get_template(row_template))
+        except KeyError:
+            raise ValueError(
+                "unknown template '%s'" % row_template)
 
     # Reserved columns: row value (non-blank) beats template field beats
     # function argument / default.
@@ -140,16 +197,36 @@ def _row_to_item(row, template_fields, arg_client_tag, arg_template,
     proxy = None
     proxy_name = (_cell(row, "proxy_name")
                   or str(template_fields.get("proxy_name") or "").strip())
-    if proxy_name:
+    proxy_cell = _cell(row, "proxy")
+    if proxy_cell and proxy_name:
+        raise ValueError("give either proxy or proxy_name, not both")
+    if proxy_cell:
+        from src.proxy.bulk_tools import parse_proxy_lines
+        parsed, _bad = parse_proxy_lines(proxy_cell)
+        if not parsed:
+            raise ValueError("unparseable proxy value")
+        proxy = parsed[0]
+    elif proxy_name:
         try:
             proxy = proxy_manager.get(proxy_name)
         except KeyError:
             raise ValueError("unknown proxy_name '%s'" % proxy_name)
+    engine = _cell(row, "engine") or str(
+        template_fields.get("engine") or "").strip() or "camoufox"
+    from src.engines import normalize_engine_name
+    engine = normalize_engine_name(engine)  # raises on unknown
+    tags = [t.strip() for t in re.split(r"[,;|]", _cell(row, "tags"))
+            if t.strip()]
+    from src.profiles.manager import ProfileManager as _PM
+    _PM._normalize_tags(tags)  # length validation, shared with create
 
     # Template fields are the base overrides; explicit non-blank CSV columns
     # win over them.  Reserved columns never become overrides.
-    overrides = {k: v for k, v in template_fields.items()
-                 if k not in _RESERVED_COLUMNS}
+    overrides = {}
+    for k, v in template_fields.items():
+        if k in _RESERVED_COLUMNS:
+            continue
+        overrides[k] = _coerce_override(k, v) if isinstance(v, str) else v
     for column, value in row.items():
         if column in _RESERVED_COLUMNS or column is None:
             continue
@@ -157,17 +234,130 @@ def _row_to_item(row, template_fields, arg_client_tag, arg_template,
         if value:
             overrides[column] = _coerce_override(column, value)
 
-    return {
+    item = {
         "name": name,
         "os": os_name,
         "proxy": proxy,
         "client_tag": client_tag,
         "template": template_name,
+        "engine": engine,
+        "tags": tags or None,
         **overrides,
     }
+    for key in ("group_name", "remark", "platform_acct"):
+        value = _cell(row, key)
+        if value:
+            item[key] = value
+    startup = _cell(row, "startup_urls")
+    if startup:
+        item["startup_urls"] = [
+            u.strip() for u in re.split(r"[\s;|]+", startup)
+            if u.strip().startswith(("http://", "https://"))]
+    return item
 
 
-def bulk_import(csv_path, client_tag=None, template=None, db_path=None):
+def _read_csv_rows(csv_path):
+    """Rows with normalized headers (case/space) + delimiter sniff.
+
+    ``;``-delimited and ``Name``/`` name `` headers used to import
+    as nameless/unknown columns (C17).
+    """
+    with open(csv_path, newline="", encoding="utf-8-sig") as fh:
+        sample = fh.read(8192)
+        fh.seek(0)
+        first = sample.splitlines()[0] if sample.splitlines() else ""
+        delimiter = "\t" if "\t" in first else (
+            ";" if first.count(";") > first.count(",") else ",")
+        reader = csv.DictReader(fh, delimiter=delimiter)
+        rows = []
+        for raw in reader:
+            row = {}
+            for key, value in raw.items():
+                if key is None:
+                    continue
+                row[str(key).strip().lower()] = value
+            rows.append(row)
+        return rows
+
+
+def bulk_import_preview(csv_path, client_tag=None, template=None,
+                        db_path=None, profile_manager=None,
+                        proxy_manager=None):
+    """Dry-run a CSV bulk import without creating anything (#17).
+
+    Returns ``{"dry_run": True, "rows": [...], "summary": {...}}``
+    where each row is ``{"row": n, "name": ..., "action":
+    "create"|"skip_duplicate"|"error", "os": ..., "client_tag": ...,
+    "proxy_name": ..., "error": str|None}`` — the exact per-row
+    outcome :func:`bulk_import` would produce (duplicate detection
+    includes duplicates WITHIN the file, which bulk_create would
+    skip on the second occurrence). No profile is created and no
+    proxy is written; only reads happen.
+    """
+    from src.profiles.manager import ProfileManager
+    from src.proxy.manager import ProxyManager  # lazy: avoids cycles
+
+    pm = profile_manager or ProfileManager(db_path=db_path)
+    px = proxy_manager or ProxyManager()
+    template_fields = dict(get_template(template)) if template else {}
+    # Live profiles only: a trashed name is reusable on create.
+    existing = {p.get("name") for p in pm.list()}
+    seen_in_file = set()
+    rows = []
+    summary = {"create": 0, "skip_duplicate": 0, "error": 0, "total": 0}
+    for index, row in enumerate(_read_csv_rows(csv_path), start=1):
+        if True:
+            summary["total"] += 1
+            name = _cell(row, "name")
+            try:
+                item = _row_to_item(row, template_fields, client_tag,
+                                    template, px)
+            except ValueError as exc:
+                rows.append({"row": index, "name": name,
+                             "action": "error", "error": str(exc)})
+                summary["error"] += 1
+                continue
+            proxy = item.get("proxy") or {}
+            entry = {
+                "row": index,
+                "name": item["name"],
+                "os": item.get("os"),
+                "client_tag": item.get("client_tag"),
+                "template": item.get("template"),
+                "proxy_name": (proxy.get("name") if proxy else None),
+                "engine": item.get("engine"),
+                "error": None,
+            }
+            from src import paths as _paths2
+            try:
+                _paths2.validate_profile_name(item["name"])
+                _name_error = None
+            except ValueError as exc:
+                _name_error = str(exc)
+            if _name_error:
+                entry["action"] = "error"
+                entry["error"] = _name_error
+                summary["error"] += 1
+            elif item["name"] in existing \
+                    or item["name"] in seen_in_file:
+                entry["action"] = "skip_duplicate"
+                summary["skip_duplicate"] += 1
+            elif item.get("os") not in ("windows", "macos", "linux"):
+                entry["action"] = "error"
+                entry["error"] = "os must be one of windows/macos/linux"
+                summary["error"] += 1
+            else:
+                entry["action"] = "create"
+                summary["create"] += 1
+                # Only a row that will actually create blocks a
+                # later same-name row (duplicate-after-error, C17).
+                seen_in_file.add(item["name"])
+            rows.append(entry)
+    return {"dry_run": True, "rows": rows, "summary": summary}
+
+
+def bulk_import(csv_path, client_tag=None, template=None, db_path=None,
+                dry_run=False, profile_manager=None, proxy_manager=None):
     """Import profiles from a CSV file; never raises on row errors.
 
     :param csv_path: path to the CSV file (see module docstring for format).
@@ -183,24 +373,36 @@ def bulk_import(csv_path, client_tag=None, template=None, db_path=None):
         ``{'name': ..., 'error': str}`` dicts, one per bad row.  Only file
         level problems (missing/unreadable CSV) raise.
     """
+    if dry_run:
+        # M7: injected managers must reach the preview — it used
+        # to preview against the real DB instead.
+        return bulk_import_preview(
+            csv_path, client_tag=client_tag, template=template,
+            db_path=db_path, profile_manager=profile_manager,
+            proxy_manager=proxy_manager)
     from src.profiles.manager import ProfileManager
     from src.proxy.manager import ProxyManager  # lazy: avoids import cycles
 
-    profile_manager = ProfileManager(db_path=db_path)
-    proxy_manager = ProxyManager()
+    profile_manager = profile_manager or ProfileManager(db_path=db_path)
+    proxy_manager = proxy_manager or ProxyManager()
     template_fields = dict(get_template(template)) if template else {}
 
     result = {"created": 0, "skipped": [], "errors": []}
     items = []
-    with open(csv_path, newline="", encoding="utf-8-sig") as fh:
-        for row in csv.DictReader(fh):
-            try:
-                items.append(_row_to_item(row, template_fields, client_tag,
-                                          template, proxy_manager))
-            except ValueError as exc:
-                result["errors"].append(
-                    {"name": _cell(row, "name"), "error": str(exc)})
+    for row in _read_csv_rows(csv_path):
+        try:
+            items.append(_row_to_item(row, template_fields, client_tag,
+                                      template, proxy_manager))
+        except ValueError as exc:
+            result["errors"].append(
+                {"name": _cell(row, "name"), "error": str(exc)})
 
+    for item in items:
+        if item.get("group_name"):
+            try:
+                profile_manager.create_group(item["group_name"])
+            except ValueError:
+                pass
     outcome = profile_manager.bulk_create(items)
     result["created"] += outcome["created"]
     result["skipped"].extend(outcome["skipped"])
@@ -208,7 +410,8 @@ def bulk_import(csv_path, client_tag=None, template=None, db_path=None):
     return result
 
 
-def bulk_export(csv_path, client_tag=None, db_path=None):
+def bulk_export(csv_path, client_tag=None, db_path=None,
+                profile_manager=None, proxy_manager=None):
     """Export profiles to a CSV file.
 
     :param csv_path: destination path (parent directories are created).
@@ -216,15 +419,45 @@ def bulk_export(csv_path, client_tag=None, db_path=None):
         exported; otherwise all profiles are exported.
     :param db_path: profiles database path; defaults to
         ``~/.antidetect-browser/profiles.db``.
+    :param profile_manager/proxy_manager: injectable stores (tests).
     :return: number of rows written (excluding the header).
+
+    Fail-closed round-trip (M7): every embedded proxy is ensured in
+    the proxy store and exported by its stored ``proxy_name`` —
+    credentials never enter the CSV, and re-import restores the
+    proxy instead of silently creating a direct profile. A proxy
+    that cannot be registered (invalid/unreadable credentials)
+    fails the export loudly rather than exporting a blank.
     """
     from src.profiles.manager import ProfileManager
+    from src.proxy.manager import ProxyManager
 
-    profile_manager = ProfileManager(db_path=db_path)
+    profile_manager = profile_manager or ProfileManager(db_path=db_path)
+    proxy_manager = proxy_manager or ProxyManager()
     if client_tag is not None:
         profiles = profile_manager.list_by_tag(client_tag)
     else:
         profiles = profile_manager.list()
+
+    # Resolve every proxy BEFORE writing anything: a failure must
+    # not leave a half-written CSV that re-imports as direct.
+    from src.proxy.bulk_tools import BulkProxyTools, _validate_target
+    registrar = BulkProxyTools(proxy_manager, profile_manager)
+    export_names = {}
+    for persona in profiles:
+        proxy = persona.get("proxy") or {}
+        if not proxy or not proxy.get("host"):
+            export_names[persona.get("name")] = ""
+            continue
+        invalid = _validate_target(proxy)
+        if invalid:
+            raise ValueError(
+                "profile '%s' has an unexportable proxy (%s); "
+                "export refused rather than writing a blank "
+                "proxy_name that would re-import as direct"
+                % (persona.get("name"), invalid))
+        stored = registrar._register_target(dict(proxy))
+        export_names[persona.get("name")] = stored["name"]
 
     parent = os.path.dirname(os.path.abspath(csv_path))
     os.makedirs(parent, exist_ok=True)
@@ -232,9 +465,15 @@ def bulk_export(csv_path, client_tag=None, db_path=None):
         writer = csv.DictWriter(fh, fieldnames=_EXPORT_COLUMNS)
         writer.writeheader()
         for persona in profiles:
+            values = dict(persona)
+            values["proxy_name"] = export_names.get(
+                persona.get("name"), "")
+            values["tags"] = ";".join(persona.get("tags") or [])
+            values["startup_urls"] = ";".join(
+                persona.get("startup_urls") or [])
             writer.writerow({
-                column: (persona.get(column)
-                         if persona.get(column) is not None else "")
+                column: (values.get(column)
+                         if values.get(column) is not None else "")
                 for column in _EXPORT_COLUMNS
             })
     return len(profiles)

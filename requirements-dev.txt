@@ -1,0 +1,4 @@
+# Development/test dependencies (improvement #18): pytest lives here,
+# not in the runtime requirements.txt installed on the PC.
+-r requirements.txt
+pytest==9.1.1

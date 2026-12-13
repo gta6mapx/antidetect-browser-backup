@@ -18,6 +18,8 @@ import hmac
 import json
 import os
 import secrets
+import tempfile
+import threading
 import time
 
 from src import paths as _paths
@@ -34,30 +36,143 @@ COOKIE_NAME = "ad_session"
 SESSION_TTL_HOURS = 12
 
 
-def get_or_create_secret() -> bytes:
-    """Return the session signing secret, creating it (0o600) on first use."""
-    secret_path = _secret_path()
-    if os.path.exists(secret_path):
-        with open(secret_path, "rb") as fh:
-            return fh.read().strip()
-    os.makedirs(os.path.dirname(secret_path), exist_ok=True)
-    secret = secrets.token_bytes(32)
-    fd = os.open(secret_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+_secret_lock = threading.Lock()
+
+
+def _read_secret(secret_path):
     try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(secret)
-    except BaseException:
+        with open(secret_path, "rb") as fh:
+            data = fh.read().strip()
+    except OSError:
+        return None
+    if not data:
+        return None
+    # Current format: 64 hex chars. Legacy format: raw 32 bytes
+    # (whose leading/trailing whitespace bytes .strip() could eat —
+    # one more reason the hex form replaced it).
+    if len(data) == 64:
         try:
-            os.close(fd)
-        except OSError:
+            return bytes.fromhex(data.decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
             pass
-        raise
-    os.chmod(secret_path, 0o600)
-    return secret
+    return data
+
+
+def get_or_create_secret() -> bytes:
+    """Return the session signing secret, creating it (0o600) on first use.
+
+    First write is atomic (improvement #19): the secret is written to a
+    temp file in the same directory, fsynced, then ``os.replace``d into
+    place, all under a process lock with a re-read inside it. A
+    concurrent first-boot caller therefore never observes a missing,
+    empty or half-written secret (the old O_EXCL create-then-write
+    left a window where a second reader saw an empty file and minted
+    tokens signed with a different/empty secret -> spurious 401s).
+    Cross-process first boots converge too: the loser of the replace
+    race re-reads and returns the winner's secret.
+    """
+    secret_path = _secret_path()
+    existing = _read_secret(secret_path)
+    if existing is not None:
+        return existing
+    with _secret_lock:
+        existing = _read_secret(secret_path)
+        if existing is not None:
+            return existing
+        parent = os.path.dirname(secret_path) or "."
+        os.makedirs(parent, exist_ok=True)
+        secret = secrets.token_bytes(32)
+        fd, tmp_path = tempfile.mkstemp(prefix=".session-", dir=parent)
+        try:
+            os.chmod(tmp_path, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(secret.hex().encode("ascii"))
+                fh.flush()
+                os.fsync(fh.fileno())
+            # Another process may have won while we wrote: keep theirs
+            # so every process signs with the same secret.
+            existing = _read_secret(secret_path)
+            if existing is not None:
+                return existing
+            os.replace(tmp_path, secret_path)
+            tmp_path = None
+            try:
+                os.chmod(secret_path, 0o600)
+            except OSError:
+                pass
+            # Return what is on disk (a racing replace may have
+            # landed after ours).
+            return _read_secret(secret_path) or secret
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+
+_revoked_nonces = {}
+_revoked_lock = threading.Lock()
+_revoked_loaded_for = None
+
+
+def _revoked_path():
+    return os.path.join(os.path.dirname(_secret_path()),
+                        ".revoked_sessions.json")
+
+
+def _load_revoked():
+    """Load persisted logout denylist (survives dashboard restart)."""
+    global _revoked_loaded_for
+    path = _revoked_path()
+    if _revoked_loaded_for == path:
+        return
+    _revoked_loaded_for = path
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        now = int(time.time())
+        if isinstance(data, dict):
+            _revoked_nonces.update(
+                {str(k): int(v) for k, v in data.items()
+                 if int(v) > now})
+    except Exception:
+        pass
+
+
+def _save_revoked():
+    try:
+        path = _revoked_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(_revoked_nonces, fh)
+        os.replace(tmp, path)
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def revoke_token(token: str | None) -> None:
+    """Denylist one token (logout actually revokes, D7)."""
+    if not token:
+        return
+    payload = verify_session_token(token, _check_revoked=False)
+    if payload and payload.get("n"):
+        with _revoked_lock:
+            _load_revoked()
+            _revoked_nonces[payload["n"]] = payload.get("exp", 0)
+            now = int(time.time())
+            for nonce in [n for n, exp in _revoked_nonces.items()
+                          if exp < now]:
+                _revoked_nonces.pop(nonce, None)
+            _save_revoked()
 
 
 def create_session_token(username: str,
-                         ttl_hours: float = SESSION_TTL_HOURS) -> str:
+                         ttl_hours: float = SESSION_TTL_HOURS,
+                         session_version: int = 0) -> str:
     """Create a signed session token for ``username``.
 
     Args:
@@ -74,6 +189,7 @@ def create_session_token(username: str,
         "u": username,
         "exp": int(time.time()) + int(ttl_hours * 3600),
         "n": secrets.token_hex(8),
+        "v": int(session_version or 0),
     }
     body = base64.urlsafe_b64encode(
         json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -83,7 +199,8 @@ def create_session_token(username: str,
     return body + "." + sig
 
 
-def verify_session_token(token: str | None) -> dict | None:
+def verify_session_token(token: str | None,
+                         _check_revoked: bool = True) -> dict | None:
     """Verify a token.
 
     Returns:
@@ -110,4 +227,9 @@ def verify_session_token(token: str | None) -> dict | None:
         return None
     if not payload.get("u"):
         return None
+    if _check_revoked:
+        with _revoked_lock:
+            _load_revoked()
+            if payload.get("n") in _revoked_nonces:
+                return None
     return payload

@@ -258,3 +258,144 @@ def test_launched_profile_close_stops_relay(upstream_port):
     profile.close()
     with pytest.raises(OSError):
         socket.create_connection(("127.0.0.1", local["port"]), timeout=3)
+
+
+# ---------------------------------------------------------------------------
+# Resilience regressions (Windows relay crash, Dec 12 2026)
+# ---------------------------------------------------------------------------
+
+def test_status_running_reflects_real_thread_life(upstream_port):
+    proxy = {"type": "socks5", "host": "127.0.0.1", "port": upstream_port,
+             "username": USER, "password": PASSWORD}
+    relay = LocalProxyRelay(proxy)
+    relay.start()
+    try:
+        assert relay.is_alive() is True
+        assert relay.status()["running"] is True
+        # Simulate the Dec 12 thread death: status must stop claiming
+        # a live relay (it used to key on port is not None).
+        relay._dead = True
+        assert relay.is_alive() is False
+        st = relay.status()
+        assert st["running"] is False
+        assert st["dead"] is True
+    finally:
+        relay.stop()
+    assert relay.is_alive() is False
+    assert relay.status()["running"] is False
+
+
+def test_relay_survives_client_connection_resets(upstream_port, echo_port):
+    """Abrupt client RSTs must not kill the relay loop."""
+    proxy = {"type": "socks5", "host": "127.0.0.1", "port": upstream_port,
+             "username": USER, "password": PASSWORD}
+    local, relay = relay_for(proxy)
+    try:
+        for _ in range(30):
+            sock = socket.create_connection(("127.0.0.1", local["port"]),
+                                            timeout=3)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                            struct.pack("ii", 1, 0))  # RST on close
+            sock.sendall(b"\x05\x01\x00garbage")
+            sock.close()
+        # Relay still serves a real roundtrip afterwards.
+        got = _socks5_noauth_roundtrip(local["port"], "127.0.0.1",
+                                       echo_port, b"after-resets")
+        assert got == b"ECHO:after-resets"
+        assert relay.is_alive() is True
+    finally:
+        relay.stop()
+
+
+def test_relay_stop_with_active_connection_is_clean(upstream_port,
+                                                    echo_port):
+    proxy = {"type": "socks5", "host": "127.0.0.1", "port": upstream_port,
+             "username": USER, "password": PASSWORD}
+    local, relay = relay_for(proxy)
+    sock = socket.create_connection(("127.0.0.1", local["port"]),
+                                    timeout=3)
+    try:
+        sock.sendall(b"\x05\x01\x00")
+        relay.stop()  # must not hang or raise with a live connection
+        assert relay._thread is None
+    finally:
+        sock.close()
+        relay.stop()
+
+
+def test_loop_exception_handler_swallows_resets(upstream_port):
+    import asyncio as _asyncio
+    relay = LocalProxyRelay({"type": "socks5", "host": "127.0.0.1",
+                             "port": upstream_port, "username": USER,
+                             "password": PASSWORD})
+    loop = _asyncio.new_event_loop()
+    try:
+        # Must not raise / not delegate to default handler.
+        relay._loop_exception_handler(
+            loop, {"exception": ConnectionResetError("reset")})
+        relay._loop_exception_handler(
+            loop, {"exception": ConnectionAbortedError("aborted")})
+        assert relay._loop_errors == 2
+    finally:
+        loop.close()
+
+
+def test_task_factory_keeps_strong_references(upstream_port):
+    import asyncio as _asyncio
+    import gc
+    relay = LocalProxyRelay({"type": "socks5", "host": "127.0.0.1",
+                             "port": upstream_port, "username": USER,
+                             "password": PASSWORD})
+    loop = _asyncio.new_event_loop()
+    try:
+        loop.set_task_factory(relay._task_factory)
+
+        async def _sleep():
+            await _asyncio.sleep(60)
+
+        async def _spawn():
+            _asyncio.ensure_future(_sleep())  # reference dropped
+
+        loop.run_until_complete(_spawn())
+        gc.collect()
+        # pproxy's fire-and-forget tasks must survive GC while pending.
+        assert len(relay._tasks) == 1
+        for task in list(relay._tasks):
+            task.cancel()
+        loop.run_until_complete(
+            _asyncio.gather(*relay._tasks, return_exceptions=True))
+    finally:
+        loop.close()
+
+
+def test_supervisor_restarts_dead_loop_on_same_port(upstream_port):
+    """A loop death after start triggers a same-port restart."""
+    import time as _time
+
+    class _FlakyRelay(LocalProxyRelay):
+        calls = 0
+
+        def _serve_once(self):
+            type(self).calls += 1
+            if type(self).calls == 1:
+                self.port = 0  # placeholder; start() unblocks below
+                self._started.set()
+                raise RuntimeError("simulated loop death")
+            # Second attempt: pretend to serve until stopped.
+            self.port = 34567
+            while not self._stopping.is_set():
+                _time.sleep(0.05)
+
+    relay = _FlakyRelay({"type": "socks5", "host": "127.0.0.1",
+                         "port": upstream_port, "username": USER,
+                         "password": PASSWORD})
+    relay.start()
+    try:
+        deadline = _time.time() + 5
+        while _time.time() < deadline and relay.port != 34567:
+            _time.sleep(0.05)
+        assert relay.port == 34567
+        assert relay._restarts >= 1
+        assert relay.is_alive() is True
+    finally:
+        relay.stop()

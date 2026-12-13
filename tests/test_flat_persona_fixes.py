@@ -116,7 +116,7 @@ def test_export_import_round_trip_preserves_proxy_and_fingerprint(client):
     item["name"] = "imported-p"
     resp = tc.post("/api/profiles/import", json={"profiles": [item]})
     assert resp.status_code == 201, resp.text
-    assert resp.json()["created"] == ["imported-p"]
+    assert [c["name"] for c in resp.json()["created"]] == ["imported-p"]
 
     got = srv._profile_manager.get("imported-p")
     proxy = got["proxy"]
@@ -130,18 +130,21 @@ def test_export_import_round_trip_preserves_proxy_and_fingerprint(client):
     assert proxy["password"] == PROXY["password"]
     # Fingerprint fields survived the round trip.
     assert got["user_agent"] == src["user_agent"]
-    assert got["canvas_seed"] == src["canvas_seed"]
+    # canvas_seed is NOT importable (identity override): the import
+    # is a fresh identity, never a clone of the source canvas.
+    assert got["canvas_seed"] and got["canvas_seed"] != src["canvas_seed"]
     assert got["hardware_concurrency"] == 13
     assert got["screen"] == {"width": 2222, "height": 1333}
     assert got["os"] == "linux"
     assert got["engine"] == "patchright"
     assert got["client_tag"] == "client-a"
-    # Column-backed keys restored (backup restore: session included).
+    # Column-backed keys restored; cookie_json excluded by default
+    # export (C5 — not a plaintext credential bundle).
     assert got["platform_acct"] == "acct@example.com"
     assert got["remark"] == "source remark"
     assert got["startup_urls"] == ["https://example.com/start"]
     assert got["group_name"] == "grp-1"
-    assert got["cookie_json"] == src["cookie_json"]
+    assert not got["cookie_json"]
 
 
 def test_import_registers_unknown_named_proxy_without_password(client):
@@ -157,7 +160,7 @@ def test_import_registers_unknown_named_proxy_without_password(client):
     }
     resp = tc.post("/api/profiles/import", json={"profiles": [item]})
     assert resp.status_code == 201, resp.text
-    assert resp.json()["created"] == ["fresh-p"]
+    assert [c["name"] for c in resp.json()["created"]] == ["fresh-p"]
     stored = srv._proxy_manager.get("px-new")
     assert stored["host"] == "198.51.100.7"
     assert stored["port"] == 8080
@@ -173,33 +176,32 @@ def test_import_registers_unknown_named_proxy_without_password(client):
 # Copy-from-profile
 # ---------------------------------------------------------------------------
 
-def test_copy_clones_flat_persona_faithfully(client):
+def test_copy_fresh_identity_no_session(client):
+    # Phase 4 / C7: copy = clone. Fresh fingerprint identity, no
+    # session/account state, proxy only on explicit opt-in.
     srv, tc = client
     src = _seed_source(srv)
     resp = tc.post("/api/profiles",
                    json={"name": "copy-p", "copy_from": "src-p"})
     assert resp.status_code == 201, resp.text
-
+    assert resp.json()["clone"]["session_copied"] is False
     got = srv._profile_manager.get("copy-p")
-    # Fingerprint fields (flat top level), incl. platform as a string.
-    for key in ("user_agent", "platform", "canvas_seed", "screen",
-                "viewport", "webgl_vendor", "webgl_renderer", "fonts",
-                "hardware_concurrency", "device_memory", "timezone",
-                "locale", "color_depth", "touch_points"):
-        assert got[key] == src[key], key
+    assert got["canvas_seed"] != src["canvas_seed"]
+    assert got["user_agent"] != src["user_agent"]
     assert got["os"] == "linux"
     assert got["engine"] == "patchright"
     assert got["client_tag"] == "client-a"
-    # Proxy association cloned (same named proxy dict).
-    assert got["proxy"]["name"] == "px-de"
-    assert got["proxy"]["host"] == PROXY["host"]
-    # Column-backed keys cloned.
-    assert got["platform_acct"] == "acct@example.com"
-    assert got["remark"] == "source remark"
-    assert got["startup_urls"] == ["https://example.com/start"]
     assert got["group_name"] == "grp-1"
-    # The stored session is NOT inherited by a copy.
+    assert not got.get("proxy")  # not shared by default
+    assert not got.get("platform_acct")
+    assert not got.get("remark")
+    assert not got.get("startup_urls")
     assert not got["cookie_json"]
+    # Explicit opt-in shares the source proxy.
+    resp = tc.post("/api/profiles", json={
+        "name": "copy-px", "copy_from": "src-p", "copy_proxy": True})
+    assert resp.status_code == 201, resp.text
+    assert srv._profile_manager.get("copy-px")["proxy"]["name"] == "px-de"
 
 
 def test_copy_with_remark_source_does_not_500_or_duplicate(client):
@@ -268,23 +270,23 @@ def test_extension_upload_zip_end_to_end(client, tmp_path):
         files={"file": ("my-ext.zip", _zip_bytes(), "application/zip")})
     assert resp.status_code == 200, resp.text
     item = resp.json()
-    assert item["name"] == "my-ext"
-    assert item["filename"] == "my-ext.zip"
+    assert item["name"] == "t"  # manifest name wins (C12)
+    assert item["filename"] == "t.zip"
     assert item["enabled"] is True
 
     # It landed where the feature intends: the profile's extensions
     # dir + manifest (see src/extensions/manager.py).
     from src.extensions.manager import list_extensions
-    assert [e["name"] for e in list_extensions("ext-p")] == ["my-ext"]
+    assert [e["name"] for e in list_extensions("ext-p")] == ["t"]
     ext_file = os.path.join(str(tmp_path), "profiles", "ext-p",
-                            "extensions", "my-ext.zip")
+                            "extensions", "t.zip")
     assert os.path.isfile(ext_file)
     with open(ext_file, "rb") as fh:
         assert fh.read() == _zip_bytes()
 
     resp = tc.get("/api/profiles/ext-p/extensions")
     assert resp.status_code == 200
-    assert resp.json()["extensions"][0]["name"] == "my-ext"
+    assert resp.json()["extensions"][0]["name"] == "t"
 
 
 def test_extension_upload_rejects_bad_type_and_unknown_profile(client):

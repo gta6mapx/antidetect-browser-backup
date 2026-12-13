@@ -46,8 +46,10 @@ class TestRpaBridge:
             {"name": "Click", "params": {"selector": "#b"}},
         ])
         assert recipe["engine"] == "rpaforge"
-        assert len(recipe["steps"]) == 1
-        assert recipe["steps"][0]["type"] == "click"
+        # E12: builder output is a runnable Recipe (flow), not the
+        # old steps shape validation always rejected.
+        assert len(recipe["flow"]) == 1
+        assert recipe["flow"][0]["type"] == "click"
 
 
 class TestCacheClean:

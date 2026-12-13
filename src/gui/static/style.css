@@ -9,6 +9,8 @@
  * Aliases (--bg-panel, --text-dim, --border, --accent, --accent-2) let
  * components use stable names; translucent derived colors are also
  * variables so both themes stay consistent. */
+/* hidden must win over component display rules (ps-row etc.) */
+[hidden] { display: none !important; }
 :root {
   --bg: #0B0B10; --bg2: #101017;
   --surface: #15151F; --surface2: #1C1C2A;
@@ -207,6 +209,8 @@ button { font-family: inherit; }
 .ps-status-dot.starting { background: var(--amber); animation: amberpulse 1.2s ease-in-out infinite; }
 .ps-status-dot.downloading { background: var(--amber); animation: amberpulse 0.6s ease-in-out infinite; }
 .ps-status-dot.stopped { background: var(--grey); }
+.ps-status-dot.stopping { background: var(--amber); animation: amberpulse 1.2s ease-in-out infinite; }
+.ps-status-dot.exit_unconfirmed { background: var(--red); }
 .ps-status-label { font-size: 11px; color: var(--muted); text-transform: capitalize; margin-left: 8px; }
 .ps-name { font-weight: 600; font-size: 13px; }
 .ps-name-row { display: flex; align-items: center; gap: 10px; }
@@ -223,9 +227,6 @@ button { font-family: inherit; }
 .ps-bulk-result { margin: 8px 0; padding: 8px 10px; border: 1px solid var(--line-soft); border-radius: 8px; font-size: 12px; }
 .ps-bulk-bar { display: flex; align-items: center; gap: 8px; padding: 6px 12px; background: var(--bg-soft); border: 1px solid var(--line-soft); border-radius: 10px; }
 .ps-bulk-bar[hidden] { display: none; }
-.ps-checklist { display: flex; flex-direction: column; gap: 6px; max-height: 180px; overflow-y: auto; padding: 8px; border: 1px solid var(--line-soft); border-radius: 8px; }
-.ps-checkitem { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }
-.ps-checkitem input:disabled + * { opacity: 0.4; }
 .ps-checkrow label { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }
 .ps-sync-status { display: flex; align-items: center; gap: 10px; padding: 10px 12px; background: var(--bg-soft); border: 1px solid var(--line-soft); border-radius: 10px; margin-bottom: 12px; }
 .ps-os { font-size: 11px; font-weight: 600; color: var(--lilac); background: var(--violet-dim); padding: 3px 9px; border-radius: 6px; text-transform: capitalize; }
@@ -405,11 +406,6 @@ select.ps-in { cursor: pointer; }
 .ps-tab.active { color: var(--accent); border-bottom-color: var(--accent); }
 .ps-tabpane { display: none; padding-top: 4px; }
 .ps-tabpane.active { display: block; }
-.ps-kv { margin: 0; padding: 0; font-size: 13px; }
-.ps-kv-row { display: flex; gap: 14px; padding: 5px 0; border-bottom: 1px solid var(--line); }
-.ps-kv-row:last-child { border-bottom: none; }
-.ps-kv-k { flex: 0 0 150px; color: var(--muted); font-weight: 600; }
-.ps-kv-v { flex: 1; min-width: 0; overflow-wrap: anywhere; font-family: ui-monospace, monospace; font-size: 12px; line-height: 1.5; }
 .ps-hint { font-size: 12px; color: var(--muted); margin: 6px 0 0; }
 
 /* General tab: OS pills + counters (AdsPower-style) */
@@ -545,11 +541,6 @@ select.ps-in { cursor: pointer; }
   0% { background-position: -200% 0; }
   100% { background-position: 200% 0; }
 }
-.ps-loading {
-  background: linear-gradient(90deg, var(--surface) 25%, var(--surface2) 50%, var(--surface) 75%);
-  background-size: 200% 100%;
-  animation: shimmer 1.5s infinite;
-}
 
 /* Toast: slide in */
 @keyframes toastIn {
@@ -566,18 +557,6 @@ select.ps-in { cursor: pointer; }
 .ps-dot-live { animation: pulse 2s infinite; }
 #stat-running-ic.pulse { animation: pulse 2s infinite; }
 
-/* Sidebar items: hover slide */
-.ps-nav-item {
-  transition: all 0.2s ease;
-  position: relative;
-}
-.ps-nav-item:hover { transform: translateX(3px); }
-.ps-nav-item.active::before {
-  content: ""; position: absolute; left: 0; top: 20%; bottom: 20%;
-  width: 3px; border-radius: 2px;
-  background: linear-gradient(180deg, var(--accent), var(--accent-2));
-  box-shadow: 0 0 8px var(--accent-glow);
-}
 
 /* Overview rows: hover highlight */
 .ps-ov-row {
@@ -841,7 +820,7 @@ html[data-theme="light"] .ps-drawer-h { background: linear-gradient(180deg, #FFF
 /* "lit from above" inner highlight on cards & controls */
 .ps-stat-ic, .ps-x, .ps-os-pill, .ps-platform-chip, .ps-check, .ps-detect-card,
 .ps-user-chip, .ps-search, .ps-group-row, .ps-bulk-bar, .ps-sync-status,
-.ps-checklist, .ps-bulk-result, .ps-pill, .ps-tag {
+.ps-bulk-result, .ps-pill, .ps-tag {
   box-shadow: var(--top-hi);
 }
 .ps-stat-ic {
@@ -1441,45 +1420,6 @@ html[data-theme="light"] ::selection { background: rgba(109,92,232,.20); color: 
 }
 
 /* =====================================================================
- * OPTIONAL index.html TWEAKS (pure-markup fixes; CSS above works without
- * them, but these remove real defects worth a one-line edit each)
- * =====================================================================
- *
- * 1) DUPLICATE "Advanced" tab in the New Profile anchor tabs
- *    (#new-tabs). Two buttons share data-tab="advanced"; the first one
- *    renders a dead duplicate tab.
- *    OLD:
- *          <button class="ps-tab" data-tab="advanced">Advanced</button>
- *          <button class="ps-tab" data-tab="fingerprint">Fingerprint</button>
- *          <button class="ps-tab" data-tab="advanced">Advanced</button>
- *    NEW (delete the first Advanced line):
- *          <button class="ps-tab" data-tab="fingerprint">Fingerprint</button>
- *          <button class="ps-tab" data-tab="advanced">Advanced</button>
- *
- * 2) Loading-row colspan is wrong: the table has 11 columns
- *    (checkbox, No., ID, Group, Name, IP, Last opened, Platform, Tags,
- *    Remark, Action) but the placeholder row spans only 9.
- *    OLD:
- *              <tr><td colspan="9"><div class="ps-empty">Loading profiles&hellip;</div></td></tr>
- *    NEW:
- *              <tr><td colspan="11"><div class="ps-empty">Loading profiles&hellip;</div></td></tr>
- *
- * 3) HEADS-UP for the JS owner (no CSS impact): several IDs are declared
- *    TWICE, so getElementById only ever sees the first one —
- *      id="modal-sync"   (Action Sync overlay AND Synchronizer overlay)
- *      id="sync-master" / id="sync-followers" / id="sync-typing"
- *      id="btn-sync-stop"
- *      id="modal-rpa"    (RPA recipes overlay AND Phase-7 RPA overlay)
- *    Recommend renaming the second set (e.g. modal-sync2, sync2-master
- *    ...) together with the JS references. Layout does not depend on them.
- *
- * 4) Optional nicety: the two inline <div style="flex:1"></div> spacers
- *    (in .ps-stats and .ps-toolbar) could become <div class="ps-spacer">
- *    with `.ps-spacer { flex: 1; }` — zero visual change, cleaner markup.
- *    Not required for anything above.
- */
-
-/* =====================================================================
  * Layer 3: INTERACTIONS — micro-interactions, hover/press/focus,
  * loading + empty states, toasts, motion
  * ===================================================================== */
@@ -1501,7 +1441,7 @@ html[data-theme="light"] ::selection { background: rgba(109,92,232,.20); color: 
  * 7. Inputs: focus glow ring, placeholder shrink on focus, error state
  *    (.invalid / [aria-invalid="true"]) with red ring + shake.
  * 8. Loading: .ps-skeleton (shimmer, usable on any block), .ps-btn.loading
- *    (spinner replaces icon, click blocked), .ps-progress thin bar.
+ *    (spinner replaces icon, click blocked).
  * 9. Empty states: designed via .ps-empty icon treatment + spacing.
  * 10. Toasts: refined enter (slide+fade+scale), exit class (.leaving),
  *     colored icon dot via ::before, stacked lift on hover.
@@ -1714,21 +1654,6 @@ select.ps-in:focus { box-shadow: 0 0 0 3px var(--focus-ring); }
 @keyframes ix-skeleton { 0% { background-position: 180% 0; } 100% { background-position: -80% 0; } }
 /* Skeleton rows inside the table keep row height */
 .ps-table tr.ps-skeleton-row td { padding: 13px; }
-/* Thin progress bar (downloads / long ops) */
-.ps-progress {
-  height: 4px; border-radius: 3px; background: var(--line-soft); overflow: hidden; position: relative;
-}
-.ps-progress > i, .ps-progress > span {
-  display: block; height: 100%; width: 0%;
-  border-radius: 3px;
-  background: linear-gradient(90deg, var(--violet), var(--violet-deep));
-  box-shadow: 0 0 8px var(--accent-glow);
-  transition: width .25s var(--ix-ease-out);
-}
-.ps-progress.indeterminate > i, .ps-progress.indeterminate > span {
-  width: 40%; animation: ix-progress-slide 1.2s var(--ix-ease-out) infinite;
-}
-@keyframes ix-progress-slide { 0% { margin-left: -40%; } 100% { margin-left: 100%; } }
 
 /* ------------------------------------------------------------------ 7. Empty states (pure CSS design) */
 .ps-empty {
@@ -1855,7 +1780,7 @@ input[type="checkbox"]:disabled { opacity: .45; cursor: not-allowed; transform: 
 .ps-mono { transition: color .14s; }
 .ps-mono:hover { color: var(--lilac); }
 /* Stat cards: refined lift (keeps existing transition from style.css) */
-.ps-stat { border-radius: 12px; padding: 6px 8px; margin: -6px -8px; }
+.ps-stat { border-radius: 12px; }
 .ps-stat .ps-stat-ic { transition: transform .18s var(--ix-spring), color .16s, border-color .16s, box-shadow .18s; }
 .ps-stat:hover .ps-stat-ic { transform: translateY(-2px) scale(1.06); box-shadow: 0 6px 16px var(--accent-glow); }
 
@@ -1988,3 +1913,44 @@ html[data-theme="light"] .ps-table tbody tr:hover {
 .ps-bulk-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .ps-warn { color: var(--amber); font-weight: 600; }
 .px-status.warn { color: var(--amber); }
+
+/* =====================================================================
+ * Deep10 F2 fixes (logic/reachability only — AdsPower-style UI kept)
+ * ===================================================================== */
+/* H5: sidebar nav scrolls, Tags folder block always reachable.
+   Nav used to push .ps-folders below the 100vh fold at 900px. */
+.ps-side { overflow: hidden; }
+.ps-brand, .ps-side .ps-side-foot { flex: none; }
+.ps-nav { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+.ps-folders {
+  flex: 0 0 auto; height: min(260px, 34vh); min-height: 110px;
+  overflow-y: auto; margin-top: 14px;
+}
+/* L2: classes used by JS templates that had no styles */
+.ps-error {
+  color: var(--red); font-size: 11px; font-weight: 600;
+  border: 1px solid var(--red-line, var(--red)); border-radius: 6px;
+  padding: 1px 6px; white-space: nowrap;
+}
+.ps-table-wrap { overflow-x: auto; }
+.ps-glist-row {
+  display: flex; align-items: center; gap: 10px;
+  padding: 8px 4px; border-bottom: 1px solid var(--line-soft);
+}
+.ps-gname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ps-gcount { color: var(--dim); font-size: 12px; }
+.ps-check-row { font-size: 13px; }
+.ps-pager-info { color: var(--dim); }
+/* L2: analytics/scraper views get the same page padding as new-profile */
+#view-analytics, #view-scraper { padding: 24px var(--sp-6, 24px) 48px; }
+/* L2: the big empty-state icon belongs to full-page/table empties,
+   not inline status boxes in modals (warmup/health/lists). */
+.ps-empty { padding: 20px 16px; }
+.ps-empty::before { content: none; display: none; }
+td .ps-empty, #analytics-body .ps-empty, #scraper-body .ps-empty {
+  padding: 64px 32px;
+}
+td .ps-empty::before, #analytics-body .ps-empty::before,
+#scraper-body .ps-empty::before {
+  content: "◍"; display: flex;
+}

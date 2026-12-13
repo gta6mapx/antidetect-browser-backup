@@ -14,70 +14,69 @@ profile pages.
 """
 
 import os
-import sys
 
-# Make vendored RPAForge importable.
-_VENDOR = os.path.join(os.path.dirname(os.path.dirname(
-    os.path.abspath(__file__))), "..", "vendor", "rpaforge")
-for _sub in ("core", "libraries"):
-    _p = os.path.join(_VENDOR, _sub)
-    # The packages use src layout: vendor/rpaforge/core/src/rpaforge
-    _src = os.path.join(_VENDOR, "core" if _sub == "core" else "libraries")
-    # Actually vendored as vendor/rpaforge/core/ (= src/rpaforge)
-    if _p not in sys.path:
-        # We vendored src/rpaforge directly, so add parent.
-        parent = os.path.dirname(_p.rstrip("/"))
-        # No - we copied src/rpaforge to vendor/rpaforge/core,
-        # so vendor/rpaforge needs to be on path with proper package names.
-        pass
+# Vendored RPAForge tree (activity catalogue reference only; the
+# executor is our own engine — see get_engine_info).
+_VENDOR = os.path.normpath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..",
+    "vendor", "rpaforge"))
 
 RPAFORGE_AVAILABLE = False
 RPAFORGE_ERROR = None
 
 try:
-    # Vendored layout: vendor/rpaforge/core/ contains rpaforge package files
-    # directly, so we need import hooks. Simpler: check for key modules.
-    import importlib.util
     _core_init = os.path.join(_VENDOR, "core", "__init__.py")
-    _lib_init = os.path.join(_VENDOR, "libraries", "__init__.py")
-    # The vendored dirs ARE the packages (we copied src/rpaforge/* into them).
-    # Create proper package structure via sys.path manipulation.
-    if os.path.exists(_core_init) or os.path.isdir(os.path.join(_VENDOR, "core", "engine")):
-        RPAFORGE_AVAILABLE = True
+    RPAFORGE_AVAILABLE = os.path.exists(_core_init) or os.path.isdir(
+        os.path.join(_VENDOR, "core", "engine"))
 except Exception as e:
     RPAFORGE_ERROR = str(e)
 
 
 def get_engine_info():
-    """Return RPAForge engine capabilities."""
+    """Return what actually executes (Phase 5 / E12 honesty).
+
+    The vendored RPAForge tree is a design/activity reference; the
+    executor is our own engine (src/rpa/engine.py) running activity
+    steps converted by src/rpa/bridge.py. Recorder/debugger/flow
+    control/desktop automation do NOT exist here and are no longer
+    advertised.
+    """
     return {
-        "name": "RPAForge",
-        "version": "vendored",
+        "name": "Workflow activities (RPAForge catalogue, own engine)",
+        "version": "vendored catalogue",
         "license": "Apache-2.0",
         "url": "https://github.com/chelslava/rpaforge",
-        "available": RPAFORGE_AVAILABLE,
+        # The executor (our engine) is always available; the vendored
+        # catalogue is reported separately and honestly.
+        "available": True,
+        "catalogue_vendored": RPAFORGE_AVAILABLE,
         "error": RPAFORGE_ERROR,
+        "executor": "src/rpa/engine.py activity steps",
         "features": [
-            "Visual workflow designer",
-            "Playwright web automation (WebUI)",
-            "Smart selectors with recorder",
-            "Flow control (loops, conditions)",
-            "Variable management",
-            "Error handling & retries",
-            "Desktop UI automation",
-            "Excel/data processing",
-        ] if RPAFORGE_AVAILABLE else [],
+            "Workflow builder (activities -> runnable recipe)",
+            "Playwright web automation on profile pages",
+            "Self-healing selectors (fallbacks/heal hints, opt-in "
+            "promotion with version rollback)",
+            "CSV/XLSX data rows, human handoff, resume",
+        ],
+        "not_available": [
+            "action recorder", "debugger", "loops/conditions",
+            "desktop UI automation",
+        ],
     }
 
 
 def list_webui_activities():
-    """List available WebUI automation activities."""
+    """List executable WebUI activities (15).
+
+    RPAForge's catalogue has 17; Open/Close Browser are handled by
+    profile launch/stop, not step execution, and are not listed.
+    """
     # Core web automation activities from RPAForge WebUI library.
     return [
-        {"name": "Open Browser", "desc": "Launch browser on a profile page"},
         {"name": "Navigate To", "desc": "Go to URL"},
         {"name": "Click", "desc": "Click element by smart selector"},
-        {"name": "Input Text", "desc": "Type into field (human-like)"},
+        {"name": "Input Text", "desc": "Type into field (instant fill; humanize option for human typing)"},
         {"name": "Get Text", "desc": "Extract element text"},
         {"name": "Wait For Element", "desc": "Wait for selector"},
         {"name": "Screenshot", "desc": "Capture page screenshot"},
@@ -90,5 +89,4 @@ def list_webui_activities():
         {"name": "Scroll To", "desc": "Scroll element into view"},
         {"name": "Hover", "desc": "Hover over element"},
         {"name": "Press Key", "desc": "Keyboard input"},
-        {"name": "Close Browser", "desc": "Close automation session"},
     ]

@@ -1,5 +1,8 @@
 # Phase 7 — RPA / Automation Recipes (python_rpa_ui integration)
 
+> **Historical build notes (Oct 2026).** States described here (stubs, limits, counts) are superseded by later work — see README.md / SECURITY.md / git log for current behaviour.
+
+
 **Date:** 2026-10-08 | **Upstream:** anandhu1228/python_rpa_ui @ d00f17902805583a68a1a099983642aa24b00e33, **Apache-2.0** (safe to adapt; attribution in vendor/rpa-studio/ATTRIBUTION.md)
 **Strategy honored:** engine adapted from upstream, zero new third-party deps.
 

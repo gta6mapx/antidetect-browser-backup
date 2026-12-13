@@ -15,10 +15,18 @@ profiles (the default), and a Chromium-appropriate subset
 (:class:`ChromiumConsistencyValidator`) for patchright profiles. The
 Chromium checks assert a Chrome UA (never a ``HeadlessChrome`` token)
 whose major matches the installed Patchright Chromium, platform↔OS
-consistency, and the generic automation-tell expectations; they
-deliberately skip fingerprint-spoof fields (WebGL/fonts) because
-patchright does not spoof them — its posture is honest, internally
-consistent stock-Chromium signals.
+consistency, and the generic automation-tell expectations. Phase 2 /
+A5: they also check the spoofed fields for *impossible* values
+(deviceMemory above Chrome's cap of 8, non-ANGLE WebGL strings real
+Chrome never reports, mac resolutions on Windows) — warn-tier, so an
+existing persona still launches but the dashboard/log say why it
+looks wrong. (The old "patchright does not spoof WebGL/fonts" note
+was stale since the round-2 identity injection.)
+
+Validation runs on the EFFECTIVE persona (mode pills resolved, see
+:mod:`src.fingerprint.effective`): an ip-mode profile whose stored
+locale is stale but whose presented locale derives from the exit
+timezone is coherent and must not hard-block (Phase 2 / A3).
 """
 
 from __future__ import annotations
@@ -87,14 +95,107 @@ _COMMON_RESOLUTIONS = frozenset({
     (1512, 982), (1728, 1117), (2560, 1600), (3840, 2160), (1024, 768),
 })
 
-_VALID_DEVICE_MEMORY = frozenset({0.5, 1, 2, 4, 8, 16, 32, 64})
+_VALID_DEVICE_MEMORY = frozenset({0.25, 0.5, 1, 2, 4, 8, 16, 32, 64})
+#: Real Chrome caps navigator.deviceMemory at 8 (spec buckets top
+#: out there); 16/32 is a value no Chrome can produce (A5).
+_CHROME_DEVICE_MEMORY_MAX = 8
+#: Resolutions that only ship on Apple laptops.
+_MAC_ONLY_RESOLUTIONS = frozenset({(1512, 982), (1728, 1117)})
 _VALID_COLOR_DEPTHS = frozenset({24, 30})
 _VALID_PROXY_TYPES = frozenset({"http", "https", "socks5", "socks4"})
 _VALID_OS_VALUES = frozenset({"windows", "macos", "linux"})
 
 _LOCALE_RE = re.compile(r"^[a-z]{2}-[A-Z]{2}$")
+
+#: Real ISO-639-1 language codes seen in browser locales (subset
+#: broad enough for personas; zz/qq/xx-style fakes fail).
+_KNOWN_LOCALE_LANGS = frozenset(
+    "aa ab ae af ak am an ar as av ay az ba be bg bh bi bm bn bo br bs "
+    "ca ce ch co cr cs cu cv cy da de dv dz ee el en eo es et eu fa ff "
+    "fi fj fo fr fy ga gd gl gn gu gv ha he hi ho hr ht hu hy ia id ie "
+    "ig ii ik io is it iu ja jv ka kg ki kj kk kl km kn ko kr ks ku kv "
+    "kw ky la lb lg li ln lo lt lu lv mg mh mi mk ml mn mr ms mt my na "
+    "nb nd ne ng nl nn no nr nv ny oc oj om or os pa pi pl ps pt qu rm "
+    "rn ro ru rw sa sc sd se sg si sk sl sm sn so sq sr ss st su sv sw "
+    "ta te tg th ti tk tl tn to tr ts tt ty ug uk ur uz ve vi vo wa wo "
+    "xh yi yo za zh zu fil".split())
+_KNOWN_COUNTRIES = frozenset(
+    "AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG "
+    "BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI "
+    "CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH "
+    "ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ "
+    "GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT "
+    "JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS "
+    "LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU "
+    "MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG "
+    "PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG "
+    "SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK "
+    "TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU "
+    "WF WS YE YT ZA ZM ZW".split())
+#: Country centres for the geolocation fallback box (generous).
+_COUNTRY_CENTRES = {
+    "DE": (51.1, 10.4), "CH": (46.8, 8.2), "AT": (47.6, 14.1),
+    "PK": (30.4, 69.3), "IN": (21.1, 78.4), "US": (39.8, -98.6),
+    "GB": (54.0, -2.5), "FR": (46.6, 2.5), "NL": (52.2, 5.3),
+    "UA": (48.4, 31.2), "PL": (51.9, 19.1), "ES": (40.2, -3.6),
+    "IT": (42.8, 12.8), "SE": (62.0, 15.0), "NO": (64.5, 11.5),
+    "DK": (56.3, 9.5), "FI": (63.2, 25.9), "BE": (50.5, 4.5),
+    "IE": (53.4, -8.2), "PT": (39.6, -8.0), "CZ": (49.8, 15.5),
+    "HU": (47.2, 19.5), "RO": (45.9, 25.0), "GR": (39.1, 21.8),
+    "TR": (39.0, 35.2), "AE": (24.2, 54.4), "SG": (1.35, 103.8),
+    "JP": (36.2, 138.3), "KR": (36.4, 127.9), "AU": (-25.3, 133.8),
+    "NZ": (-41.8, 172.8), "CA": (56.1, -106.3), "MX": (23.9, -102.6),
+    "BR": (-14.2, -51.9), "AR": (-38.4, -63.6), "ZA": (-30.6, 22.9),
+    "EG": (26.8, 30.8), "NG": (9.6, 7.5), "KE": (0.5, 37.9),
+    "ID": (-2.2, 118.0), "TH": (15.9, 101.0), "VN": (14.1, 108.3),
+    "PH": (12.9, 121.8), "MY": (4.2, 101.9), "HK": (22.3, 114.2),
+    "TW": (23.7, 121.0), "CN": (35.0, 105.0), "RU": (61.5, 105.3),
+}
 _FIREFOX_RE = re.compile(r"Firefox/(\d+)")
 _CHROME_RE = re.compile(r"Chrome/(\d+)")
+
+
+_VERSION_CACHE: Dict[str, Any] = {}
+_TIMEZONES_CACHE = None
+
+
+def _available_timezones():
+    """available_timezones() walks the tzdb on every call (~0.3s);
+    cache it for the process (M14)."""
+    global _TIMEZONES_CACHE
+    if _TIMEZONES_CACHE is None:
+        _TIMEZONES_CACHE = frozenset(available_timezones())
+    return _TIMEZONES_CACHE
+
+
+def _installed_version(kind: str):
+    """Installed binary version, cached 60s per resolver (M14).
+
+    Validation spawned ``chromium --version`` per persona; bulk
+    validation paid a subprocess each. Keyed by resolver identity
+    so monkeypatching in tests still takes effect.
+    """
+    import sys
+    import time
+    module = sys.modules.get(
+        "src.browser.launcher" if kind == "firefox"
+        else "src.engines.patchright_engine")
+    if module is not None:
+        fn = getattr(module, "installed_firefox_version"
+                     if kind == "firefox"
+                     else "installed_chromium_version")
+    elif kind == "firefox":
+        from src.browser.launcher import installed_firefox_version as fn
+    else:
+        from src.engines.patchright_engine import (
+            installed_chromium_version as fn)
+    hit = _VERSION_CACHE.get(kind)
+    now = time.monotonic()
+    if hit and hit[0] is fn and now - hit[1] < 60:
+        return hit[2]
+    result = fn()
+    _VERSION_CACHE[kind] = (fn, now, result)
+    return result
 
 
 def _result(name: str, passed: bool, detail: str) -> Dict[str, Any]:
@@ -143,6 +244,10 @@ class ConsistencyValidator:
         major = int(m.group(1))
         if major < 100:
             return _result(name, False, f"Firefox major version {major} < 100")
+        rv = re.search(r"rv:(\d+)\.0", ua)
+        if rv and int(rv.group(1)) != major:
+            return _result(name, False,
+                           f"rv:{rv.group(1)}.0 != Firefox/{major}")
         return _result(name, True, f"Firefox major version {major} is sane")
 
     def check_platform_matches_os(self, persona: Dict[str, Any]) -> Dict[str, Any]:
@@ -179,6 +284,10 @@ class ConsistencyValidator:
         else:
             ok = False
             detail = f"unknown os value: {os_name!r}"
+        if ok:
+            match = self.check_webgl_vendor_renderer_match(persona)
+            if not match["passed"]:
+                return _result(name, False, match["detail"])
         return _result(name, ok, detail)
 
     def check_webgl_renderer_os_consistent(self, persona: Dict[str, Any]) -> Dict[str, Any]:
@@ -190,12 +299,29 @@ class ConsistencyValidator:
             return _result(name, False, f"'Direct3D' renderer only valid on windows, got os={os_name!r}")
         if "Apple GPU" in renderer and os_name != "macos":
             return _result(name, False, f"'Apple GPU' renderer only valid on macos, got os={os_name!r}")
-        if "ANGLE" in renderer and os_name not in ("windows", "linux"):
+        if os_name == "macos" and "NVIDIA" in renderer:
+            # No NVIDIA GPU has shipped in a Mac since 2013 / no
+            # drivers since Mojave (M3: mac+RTX passed every check).
+            return _result(name, False,
+                           f"NVIDIA renderer impossible on macos: {renderer!r}")
+        if os_name == "macos" and "Adreno" in renderer:
+            return _result(name, False,
+                           f"Adreno renderer impossible on macos: {renderer!r}")
+        engine = str(persona.get("engine") or getattr(self, "engine", "")
+                     or "").lower()
+        if "ANGLE" in renderer and os_name == "macos" \
+                and engine not in ("patchright", "chromium", "chrome"):
+            # Firefox/macOS reports "Apple M*"; Chrome/macOS reports
+            # ANGLE Metal — only the former contradicts ANGLE.
             return _result(name, False, f"ANGLE renderer not expected on os={os_name!r}")
         return _result(name, True, f"renderer {renderer!r} consistent with os={os_name!r}")
 
     def check_fonts_os_sane(self, persona: Dict[str, Any]) -> Dict[str, Any]:
-        """Font list must be non-empty and contain OS-typical fonts."""
+        """Font list must be OS-typical and free of cross-OS markers.
+
+        M3: one marker used to pass a list full of the other OS's
+        fonts, and Linux accepted anything.
+        """
         name = "fonts_os_sane"
         fonts = self._get(persona, "fonts")
         os_name = self._get(persona, "os")
@@ -203,16 +329,36 @@ class ConsistencyValidator:
             return _result(name, False, "font list is empty or missing")
         font_set = set(fonts)
         if os_name == "windows":
+            cross = font_set & _APPLE_ONLY_FONTS
+            if cross:
+                return _result(name, False,
+                               f"Apple-only fonts on windows: {sorted(cross)}")
             hit = font_set & _WINDOWS_ONLY_FONTS
             if hit:
                 return _result(name, True, f"windows-only font present: {sorted(hit)[0]!r}")
             return _result(name, False, "no Windows-only font (e.g. Calibri, Segoe UI) in list")
         if os_name == "macos":
+            cross = font_set & _WINDOWS_ONLY_FONTS
+            if cross:
+                return _result(name, False,
+                               f"Windows-only fonts on macos: {sorted(cross)}")
             hit = font_set & _APPLE_ONLY_FONTS
             if hit:
                 return _result(name, True, f"Apple font present: {sorted(hit)[0]!r}")
             return _result(name, False, "no Apple font (e.g. Helvetica, Geneva) in list")
         if os_name == "linux":
+            cross = font_set & {"Segoe UI", "Calibri", "San Francisco",
+                                "SF Pro", "Geneva"}
+            if cross:
+                return _result(name, False,
+                               f"cross-OS marker fonts on linux: {sorted(cross)}")
+            linux_markers = {"DejaVu Sans", "Liberation Sans",
+                             "Noto Sans", "Ubuntu", "Cantarell",
+                             "FreeSans", "Droid Sans", "Roboto"}
+            if not (font_set & linux_markers):
+                return _result(name, False,
+                               "no Linux-typical font (DejaVu/Liberation/"
+                               "Noto/Ubuntu) in list")
             return _result(name, True, f"{len(fonts)} fonts listed for linux")
         return _result(name, False, f"unknown os value: {os_name!r}")
 
@@ -220,26 +366,48 @@ class ConsistencyValidator:
         """Timezone must be a real IANA zone name."""
         name = "timezone_valid"
         tz = self._get(persona, "timezone")
-        if isinstance(tz, str) and tz in available_timezones():
+        if isinstance(tz, str) and tz in _available_timezones():
             return _result(name, True, f"{tz!r} is a valid IANA timezone")
         return _result(name, False, f"{tz!r} is not a valid IANA timezone")
 
     def check_locale_format(self, persona: Dict[str, Any]) -> Dict[str, Any]:
-        """Locale must match xx-XX form (e.g. en-US)."""
+        """Locale must be a real xx-XX locale (M3: zz-ZZ passed)."""
         name = "locale_format"
         locale = self._get(persona, "locale") or ""
-        if _LOCALE_RE.match(locale):
-            return _result(name, True, f"locale {locale!r} format OK")
-        return _result(name, False, f"locale {locale!r} does not match xx-XX format")
+        if not _LOCALE_RE.match(locale):
+            return _result(name, False, f"locale {locale!r} does not match xx-XX format")
+        lang, country = locale.split("-")
+        if lang not in _KNOWN_LOCALE_LANGS:
+            return _result(name, False,
+                           f"locale language {lang!r} is not a real "
+                           f"ISO language")
+        if country not in _KNOWN_COUNTRIES:
+            return _result(name, False,
+                           f"locale country {country!r} is not a real "
+                           f"ISO country")
+        languages = self.check_languages_coherent(persona)
+        if not languages["passed"]:
+            return _result(name, False, languages["detail"])
+        return _result(name, True, f"locale {locale!r} format OK")
 
     def check_timezone_locale_region(self, persona: Dict[str, Any]) -> Dict[str, Any]:
-        """Country from locale should match country mapped from timezone."""
+        """Country from locale should match country mapped from timezone.
+
+        Runs on the effective persona (validate() resolves modes), so
+        ip-mode derivation is what is checked, not a stale stored
+        locale. Country lookup uses the full tzdb table (A9), not
+        just the bounding-box subset.
+        """
         name = "timezone_locale_region"
         tz = self._get(persona, "timezone")
         locale = self._get(persona, "locale") or ""
-        if tz not in _TIMEZONE_COUNTRIES:
+        try:
+            from src.proxy.geosync import country_from_timezone
+            country = country_from_timezone(tz)
+        except Exception:
+            country = None
+        if not country:
             return _result(name, True, f"timezone {tz!r} not in mapping table, skipped")
-        country = _TIMEZONE_COUNTRIES[tz][0]
         parts = locale.split("-")
         locale_country = parts[1] if len(parts) == 2 else ""
         if locale_country == country:
@@ -254,7 +422,31 @@ class ConsistencyValidator:
             return _result(name, True, "no geolocation set")
         tz = self._get(persona, "timezone")
         if tz not in _TIMEZONE_COUNTRIES:
-            return _result(name, True, f"timezone {tz!r} not in mapping table, country unknown")
+            # Fallback (M3): country from the full tzdb table +
+            # generous centre box, instead of skipping entirely
+            # (Berlin coords under Asia/Karachi passed geo).
+            try:
+                from src.proxy.geosync import country_from_timezone
+                country = country_from_timezone(tz)
+            except Exception:
+                country = None
+            centre = _COUNTRY_CENTRES.get(country or "")
+            if centre is None:
+                return _result(name, True,
+                               f"timezone {tz!r} country unknown, skipped")
+            lat = geo.get("latitude") if isinstance(geo, dict) else None
+            lon = geo.get("longitude") if isinstance(geo, dict) else None
+            if not isinstance(lat, (int, float)) \
+                    or not isinstance(lon, (int, float)):
+                return _result(name, False,
+                               f"geolocation missing numeric "
+                               f"latitude/longitude: {geo!r}")
+            if abs(lat - centre[0]) <= 14 and abs(lon - centre[1]) <= 20:
+                return _result(name, True,
+                               f"({lat}, {lon}) plausible for {country}")
+            return _result(name, False,
+                           f"({lat}, {lon}) implausible for timezone "
+                           f"country {country}")
         country, (min_lat, max_lat, min_lon, max_lon) = _TIMEZONE_COUNTRIES[tz]
         lat = geo.get("latitude") if isinstance(geo, dict) else None
         lon = geo.get("longitude") if isinstance(geo, dict) else None
@@ -297,28 +489,47 @@ class ConsistencyValidator:
         sc = self._get(persona, "screen") or {}
         w, h = sc.get("width"), sc.get("height")
         if (w, h) in _COMMON_RESOLUTIONS:
+            dpr = self.check_device_pixel_ratio_sane(persona)
+            if not dpr["passed"]:
+                return _result(name, False, dpr["detail"])
             return _result(name, True, f"screen {w}x{h} is a common resolution")
         return _result(name, False, f"screen {w}x{h} not in common-resolution list")
 
     def check_hardware_concurrency_sane(self, persona: Dict[str, Any]) -> Dict[str, Any]:
-        """hardwareConcurrency must be an int in 2..64."""
+        """hardwareConcurrency int; 2..32 pass, 33..64 warn, else fail."""
         name = "hardware_concurrency_sane"
         hc = self._get(persona, "hardware_concurrency")
         if isinstance(hc, bool) or not isinstance(hc, int):
             return _result(name, False, f"hardware_concurrency must be int, got {hc!r}")
-        if 2 <= hc <= 64:
-            return _result(name, True, f"hardware_concurrency={hc} in 2..64")
+        if 2 <= hc <= 32:
+            coherent = self.check_hardware_gpu_coherent(persona)
+            if not coherent["passed"]:
+                return _result(name, False, coherent["detail"])
+            return _result(name, True, f"hardware_concurrency={hc} in 2..32")
+        if 33 <= hc <= 64:
+            return _result(name, False,
+                           f"hardware_concurrency={hc} is workstation-class; "
+                           f"statistically rare for a desktop persona")
         return _result(name, False, f"hardware_concurrency={hc} outside 2..64")
 
     def check_device_memory_sane(self, persona: Dict[str, Any]) -> Dict[str, Any]:
-        """deviceMemory must be one of the real bucket values."""
+        """deviceMemory must be a real bucket; Chrome caps at 8 (A5)."""
         name = "device_memory_sane"
         dm = self._get(persona, "device_memory")
         if isinstance(dm, bool) or not isinstance(dm, (int, float)):
             return _result(name, False, f"device_memory must be numeric, got {dm!r}")
-        if float(dm) in _VALID_DEVICE_MEMORY:
-            return _result(name, True, f"device_memory={dm} is a valid bucket")
-        return _result(name, False, f"device_memory={dm} not in {sorted(_VALID_DEVICE_MEMORY)}")
+        if float(dm) not in _VALID_DEVICE_MEMORY:
+            return _result(name, False, f"device_memory={dm} not in {sorted(_VALID_DEVICE_MEMORY)}")
+        engine = str(persona.get("engine") or getattr(self, "engine", "")
+                     or "").lower()
+        if engine in ("patchright", "chromium", "chrome") \
+                and float(dm) > _CHROME_DEVICE_MEMORY_MAX:
+            return _result(
+                name, False,
+                f"device_memory={dm} impossible on Chrome "
+                f"(navigator.deviceMemory caps at 8); injection "
+                f"presents 8, regenerate or edit to <=8")
+        return _result(name, True, f"device_memory={dm} is a valid bucket")
 
     def check_touch_points_desktop_zero(self, persona: Dict[str, Any]) -> Dict[str, Any]:
         """Desktop-only product: maxTouchPoints must be 0."""
@@ -364,12 +575,30 @@ class ConsistencyValidator:
         return _result(name, True, f"proxy {ptype}://{host}:{port} shape valid")
 
     def check_proxy_webrtc_managed(self, persona: Dict[str, Any]) -> Dict[str, Any]:
-        """WebRTC leak handling is owned by the launcher when a proxy is set."""
+        """WebRTC mode must not leak around the proxy (M3/M6).
+
+        Was a tautology that always passed with a false detail.
+        ``real`` behind a proxy exposes the non-proxy IP; the
+        forward/replace pills apply proxy-only/blocked policy
+        (nothing is forwarded or replaced -- see webrtc.py).
+        """
         name = "proxy_webrtc_managed"
         proxy = self._get(persona, "proxy")
+        mode = str(persona.get("webrtc_mode") or "proxy").strip().lower()
+        if mode not in ("forward", "replace", "real", "disabled",
+                        "proxy"):
+            return _result(name, False,
+                           f"unknown webrtc_mode {mode!r}")
+        if proxy is not None and mode == "real":
+            return _result(name, False,
+                           "webrtc_mode=real behind a proxy leaks the "
+                           "non-proxy public IP via ICE")
         if proxy is not None:
-            return _result(name, True, "launcher disables WebRTC when proxy is set")
-        return _result(name, True, "no proxy, WebRTC managed as direct")
+            return _result(name, True,
+                           f"webrtc_mode={mode} behind proxy: ICE "
+                           f"confined to proxy path / blocked")
+        return _result(name, True,
+                       f"no proxy, webrtc_mode={mode} direct policy")
 
     def check_name_present(self, persona: Dict[str, Any]) -> Dict[str, Any]:
         """Persona name must be a non-empty string."""
@@ -396,8 +625,7 @@ class ConsistencyValidator:
         """
         name = "ua_matches_installed_browser"
         try:
-            from src.browser.launcher import installed_firefox_version
-            installed = installed_firefox_version()
+            installed = _installed_version("firefox")
         except Exception as exc:  # noqa: BLE001 - version lookup must not fail validation
             return _result(name, True, f"version lookup failed ({exc}); skipped")
         if installed is None:
@@ -449,8 +677,7 @@ class ConsistencyValidator:
         """
         name = "ua_matches_installed_chromium"
         try:
-            from src.engines.patchright_engine import installed_chromium_version
-            installed = installed_chromium_version()
+            installed = _installed_version("chromium")
         except Exception as exc:  # noqa: BLE001 - version lookup must not fail validation
             return _result(name, True, f"version lookup failed ({exc}); skipped")
         if installed is None:
@@ -472,6 +699,82 @@ class ConsistencyValidator:
                         f"UA Chrome/{ua_major} != installed chromium {installed_full} "
                         f"(major {installed_major})")
 
+    def check_webgl_format_coherent(self, persona: Dict[str, Any]) -> Dict[str, Any]:
+        """WebGL strings must be in the format the engine reports (A5).
+
+        Real Chrome always reports ``ANGLE (<vendor>, <gpu> ...)``
+        with vendor ``Google Inc. (<vendor>)`` on every desktop OS.
+        Bare Firefox-style strings (``NVIDIA GeForce RTX 4070/PCIe/
+        SSE2``, vendor ``NVIDIA``) under a Chrome UA are impossible.
+        Firefox personas conversely should not carry the Chrome
+        ``Google Inc. (X)`` vendor form. Empty renderer warns: the
+        injection seed-draws one, so presented != stored.
+        """
+        name = "webgl_format_coherent"
+        vendor = self._get(persona, "webgl_vendor") or ""
+        renderer = self._get(persona, "webgl_renderer") or ""
+        engine = str(persona.get("engine") or getattr(self, "engine", "")
+                     or "").lower()
+        if not renderer:
+            return _result(name, False,
+                           "webgl_renderer empty; presented GPU is a "
+                           "seed-drawn substitute, not the stored value")
+        if engine in ("patchright", "chromium", "chrome"):
+            if not renderer.startswith("ANGLE ("):
+                return _result(name, False,
+                               f"Chrome renderer must be ANGLE-format, "
+                               f"got {renderer!r}")
+            if vendor in ("", "Google Inc."):
+                # spoofer._webgl_vendor repairs this to
+                # "Google Inc. (<angle vendor>)" at injection.
+                return _result(name, True,
+                               "Chrome ANGLE renderer; vendor repaired "
+                               "to Google Inc. (<vendor>) at injection")
+            if not (vendor.startswith("Google Inc. (")
+                    and vendor.endswith(")")):
+                return _result(name, False,
+                               f"Chrome WebGL vendor must be "
+                               f"'Google Inc. (<gpu vendor>)', got {vendor!r}")
+            return _result(name, True, "Chrome ANGLE WebGL format coherent")
+        if vendor.startswith("Google Inc. ("):
+            return _result(name, False,
+                           f"Firefox WebGL vendor is not the Chrome "
+                           f"'Google Inc. (X)' form, got {vendor!r}")
+        return _result(name, True, "Firefox WebGL format coherent")
+
+    def check_screen_os_coherent(self, persona: Dict[str, Any]) -> Dict[str, Any]:
+        """Mac-laptop resolutions on a Windows persona are a tell (A5)."""
+        name = "screen_os_coherent"
+        sc = self._get(persona, "screen") or {}
+        res = (sc.get("width"), sc.get("height"))
+        os_name = self._get(persona, "os")
+        if os_name in ("windows", "linux") and res in _MAC_ONLY_RESOLUTIONS:
+            return _result(name, False,
+                           f"screen {res[0]}x{res[1]} is an Apple-laptop "
+                           f"resolution on a {os_name} persona")
+        if os_name == "macos" and res in ((1536, 864), (1600, 900),
+                                          (1366, 768)):
+            return _result(name, False,
+                           f"screen {res[0]}x{res[1]} is a Windows "
+                           f"scaled resolution on a macos persona")
+        return _result(name, True, f"screen {res} plausible for os={os_name!r}")
+
+    def check_color_depth_os_coherent(self, persona: Dict[str, Any]) -> Dict[str, Any]:
+        """colorDepth 30 is a macOS/retina value; Windows Chrome is 24."""
+        name = "color_depth_os_coherent"
+        cd = self._get(persona, "color_depth")
+        os_name = self._get(persona, "os")
+        if cd == 30 and os_name in ("windows", "linux"):
+            return _result(name, False,
+                           f"color_depth=30 unusual on {os_name} "
+                           f"(desktop Chrome/Firefox report 24)")
+        # Warn-tier home for the reduced-UA check (ua_chrome_sane
+        # is hard-tier; a full-build UA must warn, not block).
+        reduced = self.check_ua_reduced_form(persona)
+        if not reduced["passed"]:
+            return _result(name, False, reduced["detail"])
+        return _result(name, True, f"color_depth={cd} plausible for os={os_name!r}")
+
     def check_webdriver_false(self, persona: Dict[str, Any]) -> Dict[str, Any]:
         """Automation tell ``navigator.webdriver`` must be false.
 
@@ -486,6 +789,125 @@ class ConsistencyValidator:
                             "navigator.webdriver hidden by the engine (no opt-out in persona)")
         return _result(name, False,
                         f"persona declares webdriver={value!r}; engine must hide it")
+
+
+    def check_webgl_vendor_renderer_match(
+            self, persona: Dict[str, Any]) -> Dict[str, Any]:
+        """Vendor token must match the renderer GPU (M3)."""
+        name = "webgl_vendor_renderer_match"
+        vendor = self._get(persona, "webgl_vendor") or ""
+        renderer = self._get(persona, "webgl_renderer") or ""
+        if not renderer:
+            return _result(name, True, "no renderer to match")
+        tokens = ("NVIDIA", "Intel", "AMD", "Qualcomm", "Apple",
+                  "Mesa")
+        renderer_token = next(
+            (t for t in tokens if t in renderer), None)
+        if renderer_token is None:
+            return _result(name, True,
+                           f"renderer {renderer!r} has no vendor token")
+        if renderer_token == "Mesa":
+            ok = any(t in vendor for t in ("Mesa", "Intel", "AMD",
+                                           "Google Inc.", "X.Org"))
+        elif renderer_token in ("Intel", "AMD") and vendor in (
+                "Mesa", "X.Org"):
+            ok = True  # Mesa/X.Org vendor forms on Linux
+        else:
+            ok = renderer_token in vendor or vendor in (
+                "", "Google Inc.")
+        if ok:
+            return _result(name, True,
+                           f"vendor {vendor!r} matches renderer "
+                           f"{renderer_token}")
+        return _result(name, False,
+                       f"vendor {vendor!r} contradicts renderer "
+                       f"GPU {renderer_token} ({renderer!r})")
+
+    def check_languages_coherent(
+            self, persona: Dict[str, Any]) -> Dict[str, Any]:
+        """Explicit languages list must start at the locale (M3/H3)."""
+        name = "languages_coherent"
+        languages = self._get(persona, "languages")
+        if not languages:
+            return _result(name, True,
+                           "no explicit languages; derived from locale")
+        if not isinstance(languages, list):
+            return _result(name, False, "languages must be a list")
+        locale = self._get(persona, "locale") or ""
+        if languages[0] != locale:
+            return _result(name, False,
+                           f"languages[0]={languages[0]!r} != "
+                           f"locale {locale!r} (presented language "
+                           f"would contradict Intl)")
+        if len(set(languages)) != len(languages):
+            return _result(name, False, "languages contains duplicates")
+        bad = [x for x in languages
+               if not re.match(r"^[a-z]{2,3}(-[A-Z]{2})?$", str(x))]
+        if bad:
+            return _result(name, False,
+                           f"malformed language entries: {bad}")
+        return _result(name, True, f"languages {languages} coherent")
+
+    def check_device_pixel_ratio_sane(
+            self, persona: Dict[str, Any]) -> Dict[str, Any]:
+        """DPR, when set, must be a real desktop scaling factor."""
+        name = "device_pixel_ratio_sane"
+        dpr = self._get(persona, "device_pixel_ratio")
+        if dpr is None:
+            return _result(name, True, "DPR derived from screen/OS")
+        if isinstance(dpr, bool) or not isinstance(dpr, (int, float)):
+            return _result(name, False, f"DPR must be numeric, got {dpr!r}")
+        if float(dpr) in (1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 3):
+            return _result(name, True, f"DPR {dpr} plausible")
+        return _result(name, False,
+                       f"DPR {dpr} is not a desktop scaling factor")
+
+    def check_hardware_gpu_coherent(
+            self, persona: Dict[str, Any]) -> Dict[str, Any]:
+        """Cores/memory/screen must be possible with the GPU (M2/M3)."""
+        name = "hardware_gpu_coherent"
+        renderer = self._get(persona, "webgl_renderer") or ""
+        cores = self._get(persona, "hardware_concurrency")
+        memory = self._get(persona, "device_memory")
+        screen = self._get(persona, "screen") or {}
+        os_name = self._get(persona, "os")
+        problems = []
+        if "Adreno" in renderer and cores != 12:
+            problems.append(f"Adreno X1 ships with 12 cores, got {cores}")
+        if "Apple M" in renderer and isinstance(cores, int):
+            if "Max" in renderer and cores < 12:
+                problems.append(f"{renderer} with {cores} cores")
+            elif "Pro" in renderer and cores not in (10, 12):
+                problems.append(f"{renderer} with {cores} cores")
+            elif "Pro" not in renderer and "Max" not in renderer \
+                    and cores not in (8, 10):
+                problems.append(f"{renderer} with {cores} cores")
+        if os_name == "macos" and isinstance(memory, (int, float)) \
+                and memory < 8:
+            problems.append(f"macos deviceMemory {memory} < 8")
+        igpu = any(t in renderer for t in
+                   ("UHD Graphics", "Iris", "Radeon(TM)", "llvmpipe"))
+        if igpu and (screen.get("width"), screen.get("height")) \
+                == (3840, 2160):
+            problems.append("4K screen on integrated GPU")
+        if problems:
+            return _result(name, False, "; ".join(problems))
+        return _result(name, True, "hardware/GPU/screen coherent")
+
+    def check_ua_reduced_form(
+            self, persona: Dict[str, Any]) -> Dict[str, Any]:
+        """Chrome UA must be reduced Chrome/<major>.0.0.0 (M2)."""
+        name = "ua_reduced_form"
+        ua = self._get(persona, "user_agent") or ""
+        m = re.search(r"Chrome/(\d+)\.(\d+)\.(\d+)\.(\d+)", ua)
+        if not m:
+            return _result(name, True, "no full Chrome version in UA")
+        if m.group(2) == "0" and m.group(3) == "0" and m.group(4) == "0":
+            return _result(name, True, "Chrome UA reduced form")
+        return _result(name, False,
+                       f"Chrome UA carries full build "
+                       f"{m.group(0)}; real Chrome UA is reduced "
+                       f"Chrome/{m.group(1)}.0.0.0")
 
     # -- runner ------------------------------------------------------------
 
@@ -543,14 +965,18 @@ CHECK_NAMES: List[str] = [
     "name_present",
     "os_value_valid",
     "ua_matches_installed_browser",
+    "webgl_format_coherent",
+    "screen_os_coherent",
+    "color_depth_os_coherent",
 ]
 
 
 #: Ordered list of check names run for patchright (Chromium) profiles.
 #: Inherits the generic coherence checks from :class:`ConsistencyValidator`
-#: and replaces the Firefox-specific UA checks with Chromium ones. WebGL /
-#: fonts checks are deliberately absent: patchright does not spoof those
-#: signals, so there is nothing engine-specific to assert about them.
+#: and replaces the Firefox-specific UA checks with Chromium ones.
+#: Phase 2 / A5: WebGL/fonts/coherence checks are included (warn
+#: tier) — the identity injection DOES present WebGL, and impossible
+#: values must warn instead of passing silently.
 CHROMIUM_CHECK_NAMES: List[str] = [
     "ua_os_token",
     "ua_chrome_sane",
@@ -573,10 +999,17 @@ CHROMIUM_CHECK_NAMES: List[str] = [
     "os_value_valid",
     "ua_matches_installed_chromium",
     "webdriver_false",
+    "webgl_vendor_matches_os",
+    "webgl_renderer_os_consistent",
+    "webgl_format_coherent",
+    "fonts_os_sane",
+    "screen_os_coherent",
+    "color_depth_os_coherent",
 ]
 
 
 class ChromiumConsistencyValidator(ConsistencyValidator):
+    engine = "patchright"
     """Consistency checks for patchright (Chromium) personas.
 
     Reuses every generic check from :class:`ConsistencyValidator`; only the
@@ -608,6 +1041,112 @@ def validate(profile: Dict[str, Any]) -> List[Dict[str, Any]]:
     engine = ""
     if isinstance(profile, dict):
         engine = str(profile.get("engine") or "").strip().lower()
+    # Gate on the EFFECTIVE persona (A3): mode pills resolved, so an
+    # ip-mode stale stored locale does not hard-block. Idempotent
+    # when the caller already resolved with exit geo.
+    try:
+        from src.fingerprint.effective import resolve_effective_persona
+        profile = resolve_effective_persona(profile)
+    except Exception:
+        pass
     if engine in ("patchright", "chromium", "chrome"):
         return ChromiumConsistencyValidator().validate(profile)
-    return ConsistencyValidator().validate(profile)
+    validator = ConsistencyValidator()
+    validator.engine = engine or "camoufox"
+    return validator.validate(profile)
+
+
+# ---------------------------------------------------------------------------
+# Two-tier launch gate (improvement plan item #9)
+# ---------------------------------------------------------------------------
+
+#: Checks whose failure is an identity CONTRADICTION: launching would
+#: present a self-inconsistent device, so the launch is hard-blocked
+#: (UA<->OS, UA version vs installed binary, timezone<->locale,
+#: viewport>screen, plus structural name/os/proxy-shape sanity).
+HARD_CHECKS = frozenset({
+    "name_present",
+    "os_value_valid",
+    "ua_os_token",
+    "ua_firefox_sane",
+    "ua_chrome_sane",
+    "platform_matches_os",
+    "ua_matches_installed_browser",
+    "ua_matches_installed_chromium",
+    "timezone_valid",
+    "timezone_locale_region",
+    "viewport_within_screen",
+    "proxy_shape_valid",
+})
+
+#: Every other check is statistical/plausibility: warn-only, never blocks.
+# (Derived, so a new check defaults to warn tier until promoted.)
+
+
+class LaunchGateError(ValueError):
+    """Raised when the launch gate hard-blocks a persona.
+
+    Carries the gate verdict dict on ``.verdict`` so callers can show
+    exactly which contradictions blocked the launch.
+    """
+
+    def __init__(self, verdict: Dict[str, Any]):
+        self.verdict = verdict
+        names = ", ".join(f["check"] for f in verdict["hard_failures"])
+        super().__init__(
+            "launch blocked by fingerprint validator (identity "
+            "contradictions: %s). Fix the persona, regenerate the "
+            "fingerprint, or set validator_override=true on the "
+            "profile to launch anyway (logged)." % names)
+
+
+def gate_verdict(profile: Dict[str, Any]) -> Dict[str, Any]:
+    """Two-tier verdict for ``profile`` without raising.
+
+    Returns ``{allowed, hard_failures, warnings, results}`` where
+    ``hard_failures``/``warnings`` are the failing per-check dicts in
+    each tier. Run this on the POST-geosync persona (the persona as it
+    will actually launch).
+    """
+    results = validate(profile)
+    hard = [r for r in results
+            if not r["passed"] and r["check"] in HARD_CHECKS]
+    warnings = [r for r in results
+                if not r["passed"] and r["check"] not in HARD_CHECKS]
+    return {
+        "allowed": not hard,
+        "hard_failures": hard,
+        "warnings": warnings,
+        "results": results,
+    }
+
+
+def enforce_launch_gate(profile: Dict[str, Any], logger=None) -> Dict[str, Any]:
+    """Enforce the two-tier gate before a launch; return the verdict.
+
+    * Hard contradictions raise :class:`LaunchGateError` — unless the
+      persona carries ``validator_override: true`` (per-profile logged
+      override), in which case the launch proceeds and the override is
+      logged loudly.
+    * Statistical failures only log a warning line each.
+    """
+    import logging
+    log = logger or logging.getLogger("src.fingerprints.validator")
+    verdict = gate_verdict(profile)
+    name = profile.get("name") if isinstance(profile, dict) else None
+    for warning in verdict["warnings"]:
+        log.warning("[VALIDATOR] profile=%r warn %s: %s",
+                    name, warning["check"], warning["detail"])
+    if verdict["hard_failures"]:
+        detail = "; ".join("%s: %s" % (f["check"], f["detail"])
+                           for f in verdict["hard_failures"])
+        if isinstance(profile, dict) and profile.get("validator_override"):
+            log.warning("[VALIDATOR] profile=%r OVERRIDE: launching "
+                        "despite identity contradictions: %s",
+                        name, detail)
+            verdict["overridden"] = True
+            verdict["allowed"] = True
+        else:
+            log.error("[VALIDATOR] profile=%r BLOCKED: %s", name, detail)
+            raise LaunchGateError(verdict)
+    return verdict

@@ -28,8 +28,11 @@ import src._vendor  # noqa: F401  (must be first: enables vendored imports)
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
+import threading
+import time
 
 from src import paths as _paths
 from src.engines.base import Engine
@@ -49,6 +52,15 @@ def _registry_root() -> str:
     Linux -> ~/.cache/ms-playwright.
     """
     env = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+    if env == "0":
+        # L7: Playwright package-dir mode.
+        try:
+            import patchright
+            return os.path.join(
+                os.path.dirname(os.path.abspath(patchright.__file__)),
+                "driver", "package", ".local-browsers")
+        except Exception:
+            pass
     if env:
         return env
     home = os.path.expanduser("~")
@@ -79,7 +91,8 @@ def _chromium_revision():
             data = json.load(fh)
         for entry in data.get("browsers", []):
             if entry.get("name") == "chromium":
-                return str(entry.get("revision"))
+                revision = entry.get("revision")
+                return str(revision) if revision else None
     except Exception:
         pass
     return None
@@ -125,6 +138,9 @@ def chromium_executable():
     return None
 
 
+_VERSION_CACHE = {}
+
+
 def installed_chromium_version():
     """Return ``(major, full)`` of the installed Patchright Chromium, or None.
 
@@ -140,9 +156,15 @@ def installed_chromium_version():
     if not exe:
         return None
     try:
+        cache_key = (exe, os.path.getmtime(exe))
+    except OSError:
+        cache_key = (exe, None)
+    if cache_key in _VERSION_CACHE:
+        return _VERSION_CACHE[cache_key]
+    try:
         proc = subprocess.run(
             [exe, "--version"],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, timeout=10,
         )
     except Exception:
         return None
@@ -152,7 +174,9 @@ def installed_chromium_version():
         if not match:
             return None
         full = match.group(0)
-        return (int(match.group(1)), full)
+        result = (int(match.group(1)), full)
+        _VERSION_CACHE[cache_key] = result
+        return result
     except Exception:
         return None
 
@@ -165,29 +189,31 @@ def chromium_binary_present() -> bool:
     return chromium_executable() is not None
 
 
-def ensure_chromium_binary() -> bool:
-    """Download the Patchright Chromium binary if missing (auto-install).
+_ENSURE_LOCK = threading.Lock()
 
-    Returns True when a usable binary exists afterwards.
+
+def ensure_chromium_binary() -> bool:
+    """Download the Patchright Chromium binary if missing.
+
+    L7: one install under a lock (concurrent ensures used to run
+    two 1800s installs); the full Chromium build is what
+    chromium_executable() resolves, so no separate headless-shell
+    install. Returns True when a usable binary exists afterwards.
     """
     if chromium_binary_present():
         return True
-    import subprocess
-    import sys
-    try:
-        subprocess.run(
-            [sys.executable, "-m", "patchright", "install", "chromium",
-             "--only-shell"],
-            check=False, capture_output=True, timeout=1800,
-        )
-        # Full chromium (not just headless shell) for visible launches.
-        subprocess.run(
-            [sys.executable, "-m", "patchright", "install", "chromium"],
-            check=False, capture_output=True, timeout=1800,
-        )
-    except Exception:
-        pass
-    return chromium_binary_present()
+    with _ENSURE_LOCK:
+        if chromium_binary_present():
+            return True
+        try:
+            subprocess.run(
+                [sys.executable, "-m", "patchright", "install",
+                 "chromium"],
+                check=False, capture_output=True, timeout=1800,
+            )
+        except Exception:
+            pass
+        return chromium_binary_present()
 
 
 def install_platform_spoof(context, platform: str) -> None:
@@ -297,7 +323,12 @@ def _playwright_proxy(proxy):
             "unsupported proxy type %r; expected one of %s"
             % (proxy.get("type"), sorted(_PROXY_TYPES))
         )
-    opts = {"server": "%s://%s:%s" % (ptype, proxy["host"], proxy["port"])}
+    host = str(proxy["host"])
+    if ":" in host and not host.startswith("["):
+        host = "[%s]" % host  # IPv6 literal (L3)
+    opts = {"server": "%s://%s:%s" % (ptype, host, proxy["port"])}
+    if proxy.get("password") is not None and not proxy.get("username"):
+        raise ValueError("proxy password without username")
     if proxy.get("username"):
         opts["username"] = proxy["username"]
     if proxy.get("password") is not None:
@@ -305,7 +336,8 @@ def _playwright_proxy(proxy):
     return opts
 
 
-def build_context_kwargs(persona: dict, headless: bool = False) -> dict:
+def build_context_kwargs(persona: dict, headless: bool = False,
+                         debug_port: int = None) -> dict:
     """Build kwargs for ``chromium.launch_persistent_context`` from a persona.
 
     Pure function: performs no I/O and launches nothing.
@@ -321,6 +353,13 @@ def build_context_kwargs(persona: dict, headless: bool = False) -> dict:
             ``locale`` (optional), ``geolocation`` (or None),
             ``proxy`` (dict or None).
         headless: Passed through to the launch.
+        debug_port: Optional CDP remote-debugging port (AdsPower-compat
+            facade only). When set, Chromium is launched with
+            ``--remote-debugging-port`` bound to 127.0.0.1 so external
+            tools can attach via ``connect_over_cdp`` (verified
+            2026-12-12: shared persistent context, external close only
+            disconnects). Never set for normal dashboard launches —
+            a CDP port is full browser control for any local process.
 
     Returns:
         Dict of kwargs ready for
@@ -349,18 +388,75 @@ def build_context_kwargs(persona: dict, headless: bool = False) -> dict:
         kwargs["viewport"] = {"width": int(viewport["width"]),
                               "height": int(viewport["height"])}
 
+    # Desktop-only: never emulate touch (host Chromium reported
+    # maxTouchPoints=10 live; persona injection also pins it to 0).
+    kwargs["has_touch"] = False
+    kwargs["is_mobile"] = False
+
+    # WebRTC policy (persona webrtc_mode, default "proxy"): behind a
+    # proxy, confine ICE to the proxy path so no non-proxy public IP
+    # can leak via srflx candidates.
+    from src.fingerprint.webrtc import chromium_webrtc_args
+    webrtc_args = chromium_webrtc_args(persona)
+    if webrtc_args:
+        kwargs["args"] = list(kwargs.get("args", [])) + webrtc_args
+
+    if persona.get("hardware_acceleration") is False:
+        kwargs["args"] = list(kwargs.get("args", [])) + ["--disable-gpu"]
+
+    if debug_port is not None:
+        port = int(debug_port)
+        if not (1 <= port <= 65535):
+            raise ValueError("debug_port out of range: %r" % (debug_port,))
+        kwargs["args"] = list(kwargs.get("args", [])) + [
+            "--remote-debugging-port=%d" % port,
+            "--remote-debugging-address=127.0.0.1",
+        ]
+
+    # timezone_mode=real presents the host zone: leave unset.
+    # Effective copies carry _timezone_real; a raw persona with the
+    # pill set behaves the same.
     timezone = persona.get("timezone")
-    if timezone:
+    if timezone and not persona.get("_timezone_real") \
+            and str(persona.get("timezone_mode") or "").lower() != "real":
         kwargs["timezone_id"] = timezone
 
-    locale = persona.get("locale")
-    if locale:
-        kwargs["locale"] = locale
+    # Client Hints + Accept-Language coherence (round 2, lane E):
+    # without these, Chromium derives sec-ch-ua* from the real binary
+    # (brand "Chromium", host OS) contradicting the persona UA. The
+    # headers are derived from the same persona source as the JS
+    # userAgentData override, so wire and JS agree. Low-entropy hints
+    # only — high-entropy hints are sent by real Chrome solely after
+    # Accept-CH opt-in.
+    # NOTE: the context ``locale`` option is deliberately NOT set
+    # when headers are derived: Playwright's locale forces a
+    # single-entry Accept-Language that overrides the extra header
+    # (verified live), contradicting the expanded navigator.languages
+    # list. Persona locale instead drives the Accept-Language header
+    # here and navigator.language/languages + Intl defaults via the
+    # document_start identity injection. Caveat: dedicated workers
+    # keep the host language (injection cannot reach them; their
+    # platform already leaks the host OS for cross-OS personas).
+    headers = {}
+    try:
+        from src.fingerprint.client_hints import derive_headers
+        headers = derive_headers(persona)
+    except Exception:
+        headers = {}
+    if headers:
+        kwargs["extra_http_headers"] = headers
+    elif persona.get("locale"):
+        kwargs["locale"] = persona["locale"]
 
+    # Location mode/permission wiring (E4): block provides no
+    # coordinates; permission is granted only on "allow" (the GUI
+    # default "ask" now actually asks instead of pre-granting).
     geo = persona.get("geolocation")
-    if geo:
+    if geo and not persona.get("_location_blocked") \
+            and str(persona.get("location_mode") or "").lower() != "block":
         kwargs["geolocation"] = _normalize_geolocation(geo)
-        kwargs["permissions"] = ["geolocation"]
+        if str(persona.get("location_perm") or "ask").lower() == "allow":
+            kwargs["permissions"] = ["geolocation"]
 
     proxy_opts = _playwright_proxy(persona.get("proxy"))
     if proxy_opts:
@@ -376,16 +472,79 @@ def build_context_kwargs(persona: dict, headless: bool = False) -> dict:
     # Per-profile extensions (Chromium): --load-extension with enabled .crx
     # paths. Best-effort: failures to resolve are ignored (no extensions).
     try:
-        from src.extensions.manager import enabled_extension_paths
-        ext_paths = enabled_extension_paths(name)
-        if ext_paths:
+        from src.extensions.manager import enabled_extension_resolution
+        # ext_mode=none is wired (E4): no extensions load.
+        if str(persona.get("ext_mode") or "").lower() == "none":
+            ext_paths, ext_errors = [], []
+        else:
+            ext_paths, ext_errors = enabled_extension_resolution(
+                name, engine="patchright")
+        # L8: --load-extension is comma-joined with no escaping; a
+        # comma in a path would corrupt every entry. Skip + report
+        # those instead of silently loading nothing.
+        usable = []
+        for path in ext_paths:
+            if "," in path:
+                ext_errors.append({
+                    "name": os.path.basename(path),
+                    "reason": "path contains a comma; Chromium "
+                              "--load-extension cannot represent it"})
+            else:
+                usable.append(path)
+        persona["_extension_errors"] = ext_errors
+        if usable:
             args = list(kwargs.get("args", []))
-            args.append("--load-extension=" + ",".join(ext_paths))
+            args.append("--load-extension=" + ",".join(usable))
             kwargs["args"] = args
-    except Exception:
-        pass
+    except Exception as exc:
+        # Surface, never silently load "no extensions" (C12).
+        print("[EXT] profile '%s': extension resolution failed: %s"
+              % (name, exc), flush=True)
+        persona["_extension_error"] = str(exc)
 
     return kwargs
+
+
+def _apply_webrtc_pref(user_data_dir: str, policy: str) -> None:
+    """Merge ``webrtc.ip_handling_policy`` into profile Preferences.
+
+    Read-modify-write of ``Default/Preferences`` preserving every
+    other key; a corrupt/missing file starts from ``{}`` (Chromium
+    rebuilds the rest). Called before launch while no browser holds
+    the profile.
+    """
+    default_dir = os.path.join(user_data_dir, "Default")
+    os.makedirs(default_dir, exist_ok=True)
+    prefs_path = os.path.join(default_dir, "Preferences")
+    prefs = {}
+    if os.path.isfile(prefs_path):
+        try:
+            with open(prefs_path, encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if isinstance(loaded, dict):
+                prefs = loaded
+            else:
+                raise ValueError("Preferences is not an object")
+        except Exception:
+            # L5: never silently discard every Chromium pref —
+            # quarantine the corrupt file first.
+            backup = "%s.corrupt-%s" % (prefs_path, secrets.token_hex(4))
+            try:
+                os.replace(prefs_path, backup)
+                print("[WEBRTC] corrupt Preferences quarantined as %s"
+                      % backup, flush=True)
+            except OSError:
+                pass
+            prefs = {}
+    webrtc = prefs.get("webrtc")
+    if not isinstance(webrtc, dict):
+        webrtc = {}
+    webrtc["ip_handling_policy"] = policy
+    prefs["webrtc"] = webrtc
+    tmp_path = "%s.tmp-%s" % (prefs_path, secrets.token_hex(6))
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        json.dump(prefs, fh)
+    os.replace(tmp_path, prefs_path)
 
 
 class LaunchedPatchrightProfile:
@@ -413,7 +572,10 @@ class LaunchedPatchrightProfile:
         self._page = page
         self._closed = False
         self._relay = None  # LocalProxyRelay, set by PatchrightEngine
+        self._relay_recorded = False
         self._user_data_dir = user_data_dir
+        #: CDP debug port when launched by the AdsPower-compat facade.
+        self.debug_port = None
 
     @property
     def page(self):
@@ -426,37 +588,57 @@ class LaunchedPatchrightProfile:
         return self._context
 
     def close(self):
-        """Close the profile cleanly: page, context, patchright session.
-
-        Safe to call more than once.
-        """
+        """Close the profile cleanly: page, context, patchright
+        session. Returns True when teardown completed; a failed
+        step leaves the wrapper retryable instead of claiming
+        closed (Phase 3 / B10). Relay stop always runs."""
         if self._closed:
-            return
-        self._closed = True
-        # Persist open tabs (tabs.json) BEFORE tearing anything down,
-        # so the next launch can restore them. Best-effort: the helper
-        # swallows all failures, close() must never break.
+            return True
+        from src.proxy.relay import stop_relay_monitor
+        stop_relay_monitor(self)
         try:
             from src.browser.tabs import snapshot_tabs
             snapshot_tabs(self._context, self._user_data_dir)
         except Exception:
             pass
-        for fn in (self._page.close, self._context.close):
-            try:
-                fn()
-            except Exception:
-                pass
+        # M16: page.close failure alone never wedges close;
+        # context + driver stop decide.
         try:
-            self._playwright.stop()
+            self._page.close()
         except Exception:
             pass
-        # Stop the local authenticated-SOCKS relay, if one was started.
-        if self._relay is not None:
+        ok = True
+        try:
             try:
-                self._relay.stop()
-            except Exception:
-                pass
-            self._relay = None
+                self._context.close()
+            except Exception as exc:
+                ok = False
+                self._close_error = "%s: %s" % (
+                    type(exc).__name__, exc)
+            try:
+                self._playwright.stop()
+            except Exception as exc:
+                ok = False
+                self._close_error = "%s: %s" % (type(exc).__name__, exc)
+        finally:
+            if self._relay is not None:
+                if not self._relay_recorded:
+                    self._relay_recorded = True
+                    try:
+                        from src.proxy.sticky import record_relay_traffic
+                        record_relay_traffic(
+                            getattr(self, "_proxy_name", None),
+                            self._relay)
+                    except Exception:
+                        pass
+                try:
+                    self._relay.stop()
+                except Exception:
+                    pass
+                if ok:
+                    self._relay = None
+        self._closed = ok
+        return ok
 
     def __enter__(self):
         return self
@@ -467,32 +649,124 @@ class LaunchedPatchrightProfile:
 
 
 def _ensure_node():
-    """Point patchright at a Node runtime.
+    """Point patchright at a Node runtime (L6).
 
-    The vendored ``driver/node`` binary (121MB) is intentionally NOT in git
-    (GitHub's blob API rejects it); a backup lives in
-    ``~/workspace/backups/patchright-node-linux-x64``. Patchright honors
-    ``PLAYWRIGHT_NODEJS_PATH``, so if the bundled binary is missing we fall
-    back to a system node — and if neither exists we raise a clear error.
+    A pre-set PLAYWRIGHT_NODEJS_PATH is validated (an invalid one
+    used to be trusted and fail obscurely); bundled driver/node
+    and driver/node.exe are both checked; system node is the
+    fallback. The env var is set only to a validated path.
     """
     import shutil
 
-    if os.environ.get("PLAYWRIGHT_NODEJS_PATH"):
+    preset = os.environ.get("PLAYWRIGHT_NODEJS_PATH")
+    if preset and os.path.isfile(preset) and os.access(preset, os.X_OK):
         return
     root = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
-    bundled = os.path.join(root, "vendor", "patchright", "driver", "node")
-    if os.path.isfile(bundled) and os.access(bundled, os.X_OK):
-        return
+    for bundled in (os.path.join(root, "vendor", "patchright",
+                                 "driver", "node"),
+                    os.path.join(root, "vendor", "patchright",
+                                 "driver", "node.exe")):
+        if os.path.isfile(bundled) and os.access(bundled, os.X_OK):
+            if preset:
+                os.environ["PLAYWRIGHT_NODEJS_PATH"] = bundled
+            return
     system_node = shutil.which("node")
     if system_node:
         os.environ["PLAYWRIGHT_NODEJS_PATH"] = system_node
         return
     raise RuntimeError(
-        "No Node.js runtime for patchright: vendored driver/node is absent "
-        "and no system 'node' found. Restore ~/workspace/backups/"
-        "patchright-node-linux-x64 to vendor/patchright/driver/node, or "
-        "install Node.js, or set PLAYWRIGHT_NODEJS_PATH."
-    )
+        "No Node.js runtime for patchright: vendored driver/node is "
+        "absent, no system 'node' found%s. Restore the vendored "
+        "node, install Node.js, or set a valid "
+        "PLAYWRIGHT_NODEJS_PATH."
+        % (" (preset %r is invalid)" % preset if preset else ""))
+
+
+def _clear_stale_singleton_locks(user_data_dir):
+    """Remove Chromium Singleton* locks left by a killed browser.
+
+    L1: only when no live process references this exact user-data
+    dir (``--user-data-dir=<dir>`` or the bare dir argument).
+    """
+    names = ("SingletonLock", "SingletonCookie", "SingletonSocket")
+    if not any(os.path.islink(os.path.join(user_data_dir, n))
+               or os.path.exists(os.path.join(user_data_dir, n))
+               for n in names):
+        return
+    live = False
+    try:
+        import psutil
+        needle = os.path.normcase(os.path.normpath(user_data_dir))
+        for proc in psutil.process_iter(["pid", "cmdline"]):
+            if proc.info["pid"] == os.getpid():
+                continue
+            for part in proc.info.get("cmdline") or []:
+                candidate = os.path.normcase(
+                    os.path.normpath(str(part).strip('"')))
+                if candidate == needle or candidate.endswith(
+                        "=" + needle) or candidate.startswith(
+                        needle + os.sep):
+                    live = True
+                    break
+            if live:
+                break
+    except Exception:
+        live = True
+    if live:
+        return
+    for name in names:
+        path = os.path.join(user_data_dir, name)
+        try:
+            if os.path.islink(path) or os.path.isfile(path):
+                os.remove(path)
+        except OSError:
+            pass
+
+
+def _resolve_launch_persona(profile):
+    """Effective persona for a Patchright launch (Phase 2 A3/A9/E4).
+
+    random_fingerprint regenerates the fingerprint in memory only
+    (stored persona/cookies/logins untouched; dashboard overview
+    shows the stored base and labels the mode). Ip modes resolve
+    the exit geo through the proxy (or real IP) with a 5-minute
+    cache; failure logs loudly and falls back to stored-timezone
+    derivation. Returns the effective copy.
+    """
+    from src.fingerprint.effective import (
+        needs_exit_geo, resolve_effective_persona, resolve_exit_geo)
+    persona = dict(profile or {})
+    if persona.get("random_fingerprint"):
+        try:
+            from src.fingerprints.generator import generate_persona
+            fresh = generate_persona(
+                persona.get("name") or "profile",
+                os=persona.get("os") or "windows", engine="chromium")
+            for key in ("user_agent", "platform", "screen", "viewport",
+                        "webgl_vendor", "webgl_renderer", "fonts",
+                        "hardware_concurrency", "device_memory",
+                        "color_depth", "canvas_seed", "touch_points"):
+                persona[key] = fresh[key]
+            print("[IDENTITY] profile '%s': random_fingerprint on — "
+                  "fresh in-memory fingerprint this launch"
+                  % persona.get("name"), flush=True)
+        except Exception as exc:
+            print("[IDENTITY] random_fingerprint regeneration "
+                  "failed, using stored fingerprint: %s" % exc,
+                  flush=True)
+    exit_geo = None
+    if needs_exit_geo(persona):
+        exit_geo = resolve_exit_geo(persona)
+        if exit_geo:
+            print("[GEO] profile '%s': exit country=%s timezone=%s"
+                  % (persona.get("name"), exit_geo.get("country"),
+                     exit_geo.get("timezone")), flush=True)
+        else:
+            print("[GEO] profile '%s': exit geo unresolved; "
+                  "deriving from stored timezone %s"
+                  % (persona.get("name"), persona.get("timezone")),
+                  flush=True)
+    return resolve_effective_persona(persona, exit_geo=exit_geo)
 
 
 class PatchrightEngine(Engine):
@@ -518,25 +792,93 @@ class PatchrightEngine(Engine):
         """
         from patchright.sync_api import sync_playwright
 
+        # Binary integrity (D13): Patchright verifies internally
+        # too, not only via GUI/drive wrappers.
+        try:
+            from src.security.binary_integrity import verify_binary
+            _v = verify_binary("patchright")
+            if _v.get("status") == "mismatch":
+                raise RuntimeError(_v.get("remedy") or
+                                   "browser executable hash mismatch")
+        except ImportError:
+            pass
+
+        # Phase 3 / B5+B12: sticky pin / fresh store proxy drives
+        # the launch (fail-closed when the pin is benched).
+        from src.proxy.sticky import resolve_launch_persona
+        profile = resolve_launch_persona(profile)
+        # Phase 2 identity truth: resolve the EFFECTIVE persona
+        # (mode pills + exit geo) and gate/launch on that; the
+        # stored persona is never rewritten by a launch.
+        profile = _resolve_launch_persona(profile)
+        from src.fingerprints.validator import enforce_launch_gate
+        enforce_launch_gate(profile)
         _ensure_node()
         # Authenticated SOCKS proxies cannot go to Playwright directly
         # (it rejects socks+auth for every browser): relay locally and
         # hand the browser the credential-free loopback proxy instead.
         relay = None
+        proxy_name = (profile.get("proxy") or {}).get("name")
         from src.proxy.relay import needs_relay, relay_for
         if needs_relay(profile.get("proxy")):
             local_proxy, relay = relay_for(profile["proxy"])
             profile = dict(profile, proxy=local_proxy)
+        # AdsPower-compat facade: transient debug port on the persona
+        # copy it hands us. Popped so it never persists or leaks into
+        # fingerprint/injection code; absent for every normal launch.
+        debug_port = None
+        if isinstance(profile, dict) and "adspower_debug_port" in profile:
+            profile = dict(profile)
+            debug_port = profile.pop("adspower_debug_port")
         try:
-            kwargs = build_context_kwargs(profile, headless=headless)
+            kwargs = build_context_kwargs(profile, headless=headless,
+                                          debug_port=debug_port)
         except Exception:
             if relay is not None:
                 relay.stop()
             raise
         user_data_dir = kwargs.pop("user_data_dir")
         os.makedirs(user_data_dir, exist_ok=True)
+        _clear_stale_singleton_locks(user_data_dir)
+        # WebRTC policy belt-and-braces: the launch switch plus the
+        # matching profile preference, rewritten every launch so a
+        # mode change never leaves a stale policy behind. Logged so
+        # the console proves which policy a launch actually used
+        # (the inert --force- switch leaked silently, Dec 12 2026).
+        try:
+            from src.fingerprint.webrtc import (
+                chromium_webrtc_pref, webrtc_protection)
+            _apply_webrtc_pref(user_data_dir,
+                               chromium_webrtc_pref(profile))
+            print("[WEBRTC] profile '%s': protection=%s pref=%s "
+                  "args=%s" % (profile.get("name"),
+                               webrtc_protection(profile),
+                               chromium_webrtc_pref(profile),
+                               [a for a in kwargs.get("args", [])
+                                if "webrtc" in a]), flush=True)
+        except Exception as exc:
+            print("[WEBRTC] profile '%s': pref apply failed: %s"
+                  % (profile.get("name"), exc), flush=True)
+            profile["_webrtc_pref_error"] = str(exc)
+        try:
+            from src.fingerprint.client_hints import (
+                accept_language_header, effective_locale)
+            print("[LANG] profile '%s': mode=%s stored_locale=%s "
+                  "effective=%s accept-language=%s"
+                  % (profile.get("name"),
+                     profile.get("language_mode"),
+                     profile.get("locale"),
+                     effective_locale(profile),
+                     accept_language_header(profile)), flush=True)
+        except Exception:
+            pass
 
-        playwright = sync_playwright().start()
+        try:
+            playwright = sync_playwright().start()
+        except Exception:
+            if relay is not None:
+                relay.stop()  # M9: relay must not leak
+            raise
         try:
             context = playwright.chromium.launch_persistent_context(
                 user_data_dir, **kwargs
@@ -549,47 +891,26 @@ class PatchrightEngine(Engine):
             if relay is not None:
                 relay.stop()
             raise
-        # Platform is not a context option, and patchright's add_init_script
-        # is a no-op in this build: use best-effort page-level injection.
-        install_platform_spoof(context, profile["platform"])
-        # Fingerprint noise (fingerprint-toolkit, MIT): canvas/WebGL/audio
-        # spoofing injected at page level, deterministic per profile.
+        # ONE consolidated identity injection (plan #23, rebuilt
+        # round 2 lane E; Phase 2 A7 barrier): existing pages are
+        # injected synchronously, failures raise/record instead of
+        # the old except-pass host-identity launch.
+        from src.fingerprint.injection import (
+            install_consolidated_injection, verify_identity)
         try:
-            from src.fingerprint.noise import injection_script
-            _noise_js = injection_script(profile["name"])
-            _orig_new_page = context.new_page
-
-            def _new_page_with_noise(*a, **kw):
-                pg = _orig_new_page(*a, **kw)
-                try:
-                    pg.add_init_script(_noise_js)
-                except Exception:
-                    pass
-                return pg
-
-            context.new_page = _new_page_with_noise
+            handle = install_consolidated_injection(context, profile)
         except Exception:
-            pass
-        # Comprehensive fingerprint spoofer (browser-fingerprint-spoofer,
-        # MIT): navigator/screen/WebGL/canvas/WebRTC/sensors/timezone/fonts.
-        # Injected at page level, configured from the profile fingerprint.
-        try:
-            from src.fingerprint.spoofer import build_injection_script
-            _spoof_js = build_injection_script(profile.get("fingerprint")
-                                               or profile)
-            _orig_new_page2 = context.new_page
-
-            def _new_page_with_spoof(*a, **kw):
-                pg = _orig_new_page2(*a, **kw)
-                try:
-                    pg.add_init_script(_spoof_js)
-                except Exception:
-                    pass
-                return pg
-
-            context.new_page = _new_page_with_spoof
-        except Exception:
-            pass
+            try:
+                context.close()
+            except Exception:
+                pass
+            try:
+                playwright.stop()
+            except Exception:
+                pass
+            if relay is not None:
+                relay.stop()
+            raise
         try:
             page = context.new_page()
         except Exception:
@@ -604,16 +925,90 @@ class PatchrightEngine(Engine):
             if relay is not None:
                 relay.stop()
             raise
-        # tf-playwright-stealth (MIT): extra anti-detection init scripts
-        # for the Patchright/Chromium engine (Camoufox has its own).
-        try:
-            from playwright_stealth import stealth_sync
-            stealth_sync(page)
-        except Exception:
-            pass
+        # NO generic stealth layer here (Phase 1 / A1): playwright-stealth
+        # ran after the consolidated identity injection, on this first
+        # page only, and overwrote the persona identity (UA-CH brands
+        # v96, platform "Win64", Accept-Language en-AU) while later tabs
+        # stayed persona-correct — whoer in tab 1 never saw the fixes.
+        # Patchright already hides webdriver/CDP tells; the consolidated
+        # injection is the single identity source for every tab.
         launched = LaunchedPatchrightProfile(
             playwright, context, page, user_data_dir=user_data_dir)
         launched._relay = relay
+        launched._proxy_name = proxy_name
+        launched.debug_port = debug_port
+        # M9: attach/verify failures clean up browser+driver+relay.
+        try:
+            from src.proxy.relay import attach_relay_monitor
+            attach_relay_monitor(launched)
+            health = verify_identity(page, profile, handle)
+        except Exception:
+            try:
+                launched.close()
+            except Exception:
+                pass
+            raise
+        # Restored tabs were already loaded before injection could
+        # register document_start: reload http(s) restored pages so
+        # their scripts run under the persona identity (tab URLs
+        # and session/cookies are preserved by reload).
+        reload_deadline = time.monotonic() + 30.0  # M15 budget
+        for restored in list(context.pages):
+            if restored is page:
+                continue
+            remaining_ms = int(
+                (reload_deadline - time.monotonic()) * 1000)
+            if remaining_ms <= 0:
+                health.setdefault("errors", []).append(
+                    "restored-tab reload budget spent; remaining "
+                    "tabs not reloaded")
+                if health.get("status") == "ok":
+                    health["status"] = "drift"
+                break
+            try:
+                url = restored.url or ""
+                if url.startswith(("http://", "https://")):
+                    handle.ensure_page(restored)
+                    restored.reload(
+                        wait_until="domcontentloaded",
+                        timeout=min(15000, remaining_ms))
+            except Exception as exc:
+                health.setdefault("errors", []).append(
+                    "restored-tab reload: %s" % exc)
+                if health.get("status") == "ok":
+                    health["status"] = "drift"
+        launched.identity_health = health
+        launched.readback = health
+        # C5: stored cookie_json applies on first launch, then clears.
+        try:
+            from src.cookies.manager import apply_pending_cookie_json
+            pending = apply_pending_cookie_json(
+                profile, context, "patchright")
+            if pending is not None:
+                launched.pending_cookie_apply = pending
+                if pending.get("error"):
+                    health.setdefault("errors", []).append(
+                        pending["error"])
+        except Exception as exc:
+            health.setdefault("errors", []).append(
+                "pending cookie apply: %s" % exc)
+        try:
+            from src.extensions.manager import apply_extension_health
+            health = apply_extension_health(health, profile)
+            if profile.get("_webrtc_pref_error"):
+                health.setdefault("errors", []).append(
+                    "webrtc pref apply failed: %s"
+                    % profile["_webrtc_pref_error"])
+                if health.get("status") == "ok":
+                    health["status"] = "drift"
+            launched.identity_health = health
+            launched.readback = health
+        except Exception:
+            pass
+        print("[IDENTITY] profile '%s': status=%s drift=%s errors=%s"
+              % (profile.get("name"), health.get("status"),
+                 list((health.get("drift") or {}).keys()),
+                 health.get("errors")), flush=True)
         # Open the profile's startup URLs, then restore the tabs saved
         # by the previous session's close() (tabs.json). The helper
         # reuses existing blank pages first (this launch leaves an
@@ -624,11 +1019,44 @@ class PatchrightEngine(Engine):
             from src.browser.tabs import open_startup_and_saved_tabs
             first_page = open_startup_and_saved_tabs(
                 context, page, profile.get("startup_urls"),
-                user_data_dir=user_data_dir)
+                user_data_dir=user_data_dir,
+                restore_tabs=profile.get("restore_tabs"))
             if first_page is not None:
                 launched._page = first_page
         except Exception as exc:
             print("[TABS] startup tabs failed: %s" % exc)
+        # L12: drop extra initial blank tabs left beside the
+        # launched page (every test launch had [blank, blank]).
+        try:
+            for extra in list(context.pages):
+                if extra is launched._page:
+                    continue
+                try:
+                    if (extra.url or "") in ("", "about:blank"):
+                        extra.close()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        # M10: a browser that died during startup is a failed
+        # launch, never a returned dead wrapper.
+        try:
+            _alive_pages = [pg for pg in context.pages
+                            if not pg.is_closed()]
+        except Exception:
+            _alive_pages = []
+        if not _alive_pages:
+            print("[LAUNCH] profile '%s': BROWSER DIED during "
+                  "startup (no pages left); relay=%s"
+                  % (profile.get("name"),
+                     relay.death_state() if relay is not None
+                     else "none"), flush=True)
+            try:
+                launched.close()
+            except Exception:
+                pass
+            raise RuntimeError(
+                "browser died during startup (no live pages)")
         return launched
 
     def installed_version(self):

@@ -7,23 +7,58 @@ Used for "Based on IP" fingerprint modes: timezone, location, language.
 """
 
 import os
+import threading
 
 _DB_PATH = os.path.join(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__)))),
     "data", "GeoLite2-City.mmdb")
 
 _reader = None
+_reader_mtime = None
+_reader_lock = threading.Lock()
 
 
 def _get_reader():
-    global _reader
-    if _reader is None:
+    """Cached reader, refreshed when the DB file changes on disk.
+
+    The old reader was never refreshed (stale DB until restart)
+    and every lookup serialized under the creation lock.
+    """
+    global _reader, _reader_mtime
+    try:
+        mtime = os.path.getmtime(_DB_PATH)
+    except OSError:
+        mtime = None
+    if _reader is not None and mtime == _reader_mtime:
+        return _reader
+    with _reader_lock:
+        if _reader is not None and mtime == _reader_mtime:
+            return _reader
         if not os.path.exists(_DB_PATH):
             raise FileNotFoundError(
                 "GeoLite2 database not found at %s" % _DB_PATH)
         import geoip2.database
-        _reader = geoip2.database.Reader(_DB_PATH)
+        new_reader = geoip2.database.Reader(_DB_PATH)
+        old_reader, _reader = _reader, new_reader
+        _reader_mtime = mtime
+    if old_reader is not None:
+        try:
+            old_reader.close()
+        except Exception:
+            pass
     return _reader
+
+
+def close_reader():
+    """Close the cached GeoIP reader (tests/shutdown)."""
+    global _reader, _reader_mtime
+    with _reader_lock:
+        reader, _reader, _reader_mtime = _reader, None, None
+    if reader is not None:
+        try:
+            reader.close()
+        except Exception:
+            pass
 
 
 def lookup(ip):
@@ -34,6 +69,7 @@ def lookup(ip):
     """
     try:
         reader = _get_reader()
+        # maxminddb Reader.city is thread-safe; no lock here.
         resp = reader.city(ip)
         return {
             "country_code": resp.country.iso_code,

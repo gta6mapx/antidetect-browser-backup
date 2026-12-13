@@ -17,6 +17,8 @@ from src.rpa.recipes import (
 )
 from src.rpa.inspector import inspect_page, inspect_url
 from src.rpa import engine
+from src.rpa.job_store import JobStore
+from src.rpa.self_healing import DbRecipeVersionStore, resolve_selector
 
 __all__ = [
     "RPAManager",
@@ -31,4 +33,7 @@ __all__ = [
     "inspect_page",
     "inspect_url",
     "engine",
+    "JobStore",
+    "DbRecipeVersionStore",
+    "resolve_selector",
 ]

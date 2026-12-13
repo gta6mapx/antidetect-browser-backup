@@ -13,14 +13,23 @@ class ApiError extends Error {
 
 async function req(method, path, body, opts = {}) {
   let res;
+  // Hard timeout: a hung backend must surface as an error, never as
+  // infinite "loading" (Dec 12 regression — skeleton forever).
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), opts.timeout || 20000);
   try {
     res = await fetch(path, {
       method,
       body,
+      signal: ctrl.signal,
       ...(opts.raw ? {} : { headers: { "Content-Type": "application/json" } }),
     });
   } catch (e) {
+    if (e && e.name === "AbortError")
+      throw new ApiError(0, "Backend did not answer in time — check the dashboard window / logs\\antidetect.log");
     throw new ApiError(0, "Backend unreachable — is it running on this host?");
+  } finally {
+    clearTimeout(timer);
   }
   let data = null;
   try { data = await res.json(); } catch { /* non-JSON body */ }
@@ -47,8 +56,9 @@ const api = {
       page: String(opts.page || 1),
       page_size: String(opts.page_size || 100),
       search: opts.search || "",
-      group: opts.group === "__ungrouped__" ? "" : (opts.group || ""),
+      group: opts.group || "",
       tag: opts.tag || "",
+      multi_tag: opts.multi_tag || "",
     }).toString();
     return req("GET", "/api/profiles?" + q);
   },
@@ -60,8 +70,10 @@ const api = {
   stop: (name) => req("POST", "/api/profiles/" + encodeURIComponent(name) + "/stop"),
   health: (name) => req("GET", "/api/profiles/" + encodeURIComponent(name) + "/health"),
   warmupScenarios: () => req("GET", "/api/warmup/scenarios").then(d => d.scenarios || []),
-  warmupRun: (name, scenario) => req("POST", "/api/warmup/run",
-    JSON.stringify({ profile_name: name, scenario: scenario })),
+  warmupRun: (name, scenario, headless, seedHistory) =>
+    req("POST", "/api/warmup/run", JSON.stringify({
+      profile_name: name, scenario,
+      headless: headless !== false, seed_history: seedHistory !== false })),
   warmupStatus: (name, scenario) => req("GET",
     "/api/warmup/status?profile_name=" + encodeURIComponent(name) +
     "&scenario=" + encodeURIComponent(scenario)),
@@ -146,6 +158,15 @@ const api = {
   migrateLiveProfiles: () => req("GET", "/api/migrate/adspower/profiles"),
   migrateFullSession: (body) => req("POST", "/api/migrate/adspower/full-session",
     JSON.stringify(body)),
+  /* AdsPower free-plan .txt session import (#3 UI; endpoint contract:
+     multipart file + optional profile_name/engine, counts-only result) */
+  migrateTxtSession: (file, profileName, engine) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    if (profileName) fd.append("profile_name", profileName);
+    if (engine) fd.append("engine", engine);
+    return req("POST", "/api/migrate/adspower/txt-session", fd, { raw: true });
+  },
   cookiesExport: (profile, fmt) =>
     req("POST", "/api/cookies/export", JSON.stringify({ profile, fmt })),
   cookiesImport: (file, profile, clear) => {
@@ -159,6 +180,11 @@ const api = {
   syncStop: (id) => req("POST", "/api/sync/stop", JSON.stringify({ session_id: id })),
   syncStatus: (id) => req("GET", "/api/sync/status" + (id ? "?session_id=" + encodeURIComponent(id) : "")),
   syncTyping: (id, enabled) => req("POST", "/api/sync/typing", JSON.stringify({ session_id: id, enabled })),
+  syncNavigate: (id, url) => req("POST", "/api/sync/navigate", JSON.stringify({ session_id: id, url })),
+  profilePicker: () => req("GET", "/api/profile-picker?limit=2000"),
+  rpaResume: (id) => req("POST", `/api/rpa/jobs/${encodeURIComponent(id)}/resume`),
+  rpaVersions: (id) => req("GET", `/api/rpa/recipes/${encodeURIComponent(id)}/versions`),
+  rpaRollback: (id, version) => req("POST", `/api/rpa/recipes/${encodeURIComponent(id)}/rollback`, JSON.stringify({ version })),
   /* RPA (Phase 7) */
   rpaRecipes: () => req("GET", "/api/rpa/recipes").then(d => d.recipes || []),
   rpaCreateRecipe: (body) => req("POST", "/api/rpa/recipes", JSON.stringify(body)),
@@ -197,7 +223,19 @@ async function requireAuth() {
   try {
     const me = await req("GET", "/api/me");
     const buildEl = document.getElementById("build-ver");
-    if (buildEl) buildEl.textContent = "build " + (me.build || "unknown");
+    if (buildEl) {
+      buildEl.textContent = "build " + (me.build || "unknown");
+      // E16: surface a genuinely newer build (compare-API verified);
+      // a mere difference (rollback/dirty) is labelled, not sold as
+      // an update. Fire-and-forget: offline must not block the UI.
+      req("GET", "/api/update-check").then(u => {
+        if (u.update_available) {
+          buildEl.textContent += " · update available (close dashboard, run pc\\update.bat)";
+        } else if (u.differs) {
+          buildEl.textContent += " · differs from GitHub main";
+        }
+      }).catch(() => {});
+    }
     const chip = document.getElementById("user-chip");
     if (chip && me.username) {
       document.getElementById("user-name").textContent = me.username;
@@ -221,7 +259,10 @@ const state = {
   proxies: [],
   groups: [],
   query: "",
-  tag: null,            // null = All profiles; "__untagged__" = no tag; else the tag string
+  tag: null,
+  multiTag: null,
+  aggregates: null,
+  multi_tag_counts: {},            // null = All profiles; "__untagged__" = no tag; else the tag string
   group: "",            // "" = All groups; "__ungrouped__" = no group; else group name
   proxiesLoaded: false,
   syncSessionId: null,  // active sync session, if any
@@ -235,15 +276,23 @@ const state = {
 
 /* ---------------- DOM helpers ---------------- */
 const $ = (id) => document.getElementById(id);
+// Null-safe DOM writes: a missing element (renamed id, stale cached
+// HTML) must never wedge rendering — the profile list wedged exactly
+// this way when renderStats wrote to a non-existent #list-count.
+const setText = (id, value) => { const el = $(id); if (el) el.textContent = value; };
+const setHtml = (id, value) => { const el = $(id); if (el) el.innerHTML = value; };
 const esc = (s) => String(s == null ? "" : s)
   .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
   .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 
 function toast(message, kind = "info") {
   const el = document.createElement("div");
+  if (kind === "ok") kind = "success";  // legacy callers
   el.className = "ps-toast " + (kind === "error" ? "error" : kind === "success" ? "success" : "");
   el.textContent = message;
-  $("toasts").appendChild(el);
+  const host = $("toasts");
+  if (!host) { console.warn(message); return; }
+  host.appendChild(el);
   setTimeout(() => { el.style.opacity = "0"; el.style.transition = "opacity .3s"; }, 3800);
   setTimeout(() => el.remove(), 4300);
 }
@@ -276,7 +325,11 @@ document.addEventListener("change", (e) => {
 
 function relTime(iso) {
   if (!iso) return "—";
-  const t = new Date(iso).getTime();
+  // Accept ISO strings, epoch seconds and epoch milliseconds —
+  // users.created_at and activity.ts use different shapes.
+  const t = typeof iso === "number"
+    ? (iso < 1e12 ? iso * 1000 : iso)
+    : new Date(iso).getTime();
   if (isNaN(t)) return "—";
   const s = Math.max(0, Math.floor((Date.now() - t) / 1000));
   if (s < 10) return "just now";
@@ -307,6 +360,7 @@ function distinctTags() {
 
 function renderTags() {
   const list = $("tag-list");
+  if (!list) return;
   const tags = distinctTags();
   const allCount = tags.reduce((sum, [, n]) => sum + n, 0);
   const allActive = state.tag === null ? " active" : "";
@@ -320,18 +374,38 @@ function renderTags() {
       <span class="ps-tag-ic">&#9672;</span><span class="ps-folder-label">${esc(label)}</span>
       <span class="ps-count">${n}</span></button>`;
   }
+  const multi = Object.entries(state.multi_tag_counts || {})
+    .sort((a, b) => a[0].localeCompare(b[0]));
+  if (multi.length) {
+    html += `<div class="ps-folders-h" style="margin-top:10px">Multi-tags</div>`;
+    for (const [key, n] of multi) {
+      const active = state.multiTag === key ? " active" : "";
+      html += `<button class="ps-folder${active}" data-multi-tag="${esc(key)}">
+        <span class="ps-tag-ic">&#127991;</span><span class="ps-folder-label">${esc(key)}</span>
+        <span class="ps-count">${n}</span></button>`;
+    }
+  }
   list.innerHTML = html;
-  list.querySelectorAll(".ps-folder").forEach(btn => {
+  list.querySelectorAll("[data-tag]").forEach(btn => {
     btn.addEventListener("click", () => {
       const v = btn.dataset.tag;
       state.tag = v === "" ? null : v;
+      if (v === "") state.multiTag = null;  // "All profiles" means all
       state.page = 1;
       refreshProfiles(); // tag filtering is server-side now
     });
   });
+  list.querySelectorAll("[data-multi-tag]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const v = btn.dataset.multiTag;
+      state.multiTag = state.multiTag === v ? null : v;
+      state.page = 1;
+      refreshProfiles();
+    });
+  });
   const crumb = state.tag === null ? "All profiles"
     : state.tag === "__untagged__" ? "Untagged" : state.tag;
-  $("crumb-tag").textContent = crumb;
+  setText("crumb-tag", crumb);
 }
 
 function matches(p) {
@@ -339,66 +413,96 @@ function matches(p) {
     const key = p.client_tag || "__untagged__";
     if (key !== state.tag) return false;
   }
+  if (state.multiTag) {
+    if (!(p.tags || []).includes(state.multiTag)) return false;
+  }
   if (state.group) {
     const key = p.group_name || "__ungrouped__";
     if (key !== state.group) return false;
   }
-  if (state.query) {
-    const q = state.query.toLowerCase();
-    const hay = (p.name + " " + (p.client_tag || "")).toLowerCase();
-    if (!hay.includes(q)) return false;
-  }
+  // No client-side search re-filter: the server search matches
+  // remark/tags/etc. too, and re-checking name+client_tag here
+  // silently dropped server hits the pager still counted.
   return true;
 }
 
-function renderStats() {
-  $("stat-profiles").textContent = state.total;
-  const running = state.profiles.filter(p => p.status === "running").length;
-  $("stat-running").textContent = running;
-  $("stat-proxies").textContent = state.proxies.length;
-  $("stat-running-ic").style.color = running > 0 ? "" : "var(--dim)";
-}
-
-// Session cache for /api/geoip/{host} results (host -> response|null).
-const geoCache = new Map();
-
-function applyGeo(el, r) {
-  if (!r || !r.country_code) return;
-  // Flag emoji from country code.
-  const cc = r.country_code.toUpperCase();
-  const flag = String.fromCodePoint(...[...cc].map(c => 0x1F1E6 + c.charCodeAt(0) - 65));
-  el.textContent = `${flag} ${cc} - ${r.country || ""}`;
-}
-
-function statusCell(p) {
-  const st = p.status || "stopped";
-  const label = st === "downloading" ? "Downloading browser\u2026" : st.charAt(0).toUpperCase() + st.slice(1);
-  const err = p.error ? ` <span class="ps-error" title="${esc(p.error)}">⚠ ${esc(p.error.slice(0, 60))}</span>` : "";
-  return `<span class="ps-status-dot ${esc(st)}"></span><span class="ps-status-label">${esc(label)}</span>${err}`;
-}
-
-/* Reset search/tag/group filters and re-query (no-results empty state). */
 function clearProfileFilters() {
   state.query = "";
   state.tag = null;
+  state.multiTag = null;
   state.group = "";
   state.page = 1;
-  const s = $("search"); if (s) s.value = "";
-  const gf = $("group-filter"); if (gf) gf.value = "";
+  const search = $("search");
+  if (search) search.value = "";
+  const gf = $("group-filter");
+  if (gf) gf.value = "";
   refreshProfiles();
+}
+
+function applyGeo(el, geo) {
+  if (!el) return;
+  if (!geo || geo.error || (!geo.country && !geo.country_code)) {
+    el.textContent = "";
+    return;
+  }
+  const cc = String(geo.country_code || "").toUpperCase();
+  const flag = /^[A-Z]{2}$/.test(cc)
+    ? String.fromCodePoint(...[...cc].map(c => 0x1F1E6 + c.charCodeAt(0) - 65))
+    : "";
+  const place = [geo.city, geo.country || cc].filter(Boolean).join(", ");
+  el.textContent = (flag ? flag + " " : "") + place;
+  if (geo.timezone) el.title = geo.timezone;
+}
+
+function renderStats() {
+  // Fleet-wide aggregates from the server (E6): Running/Proxies used
+  // to be page-local / stale; Profiles was the filtered total.
+  const agg = state.aggregates || {};
+  const profilesTotal = agg.profiles_total != null
+    ? agg.profiles_total : state.total;
+  const running = agg.running_total != null ? agg.running_total
+    : state.profiles.filter(p => p.status === "running").length;
+  setText("stat-profiles", profilesTotal);
+  setText("stat-profiles-label", state.total !== profilesTotal
+      ? `Profiles (showing ${state.total} filtered)` : "Profiles");
+  setText("stat-running", running);
+  if (agg.proxies_total != null) {
+    setText("stat-proxies", agg.proxies_total);
+  }
+  const filtered = state.total !== profilesTotal;
+  setText("list-count", filtered
+    ? `${state.total} of ${profilesTotal}` : String(profilesTotal));
+}
+// Status cell (dot + label). Restored Dec 12: Phase 5 re-added the
+// ${statusCell(p)} call in renderTable but the function itself had
+// been removed in the AdsPower redesign — every row render threw
+// ReferenceError and the profile list never rendered.
+function statusCell(p) {
+  const st = p.status || "stopped";
+  const labels = {
+    downloading: "Downloading browser\u2026",
+    starting: "Starting\u2026",
+    stopping: "Stopping\u2026",
+    exit_unconfirmed: "Exit unconfirmed",
+    running: p.held_by === "external" ? "Running (external)" : "Running",
+    stopped: "Stopped",
+  };
+  const label = labels[st] || (st.charAt(0).toUpperCase() + st.slice(1));
+  return `<span class="ps-status-dot ${esc(st)}"></span><span class="ps-status-label">${esc(label)}</span>`;
 }
 
 function renderTable() {
   const body = $("profiles-body");
+  if (!body) return;
   const rows = state.profiles.filter(matches);
   if (rows.length === 0) {
-    const filtersActive = !!(state.query || state.tag || state.group);
+    const filtersActive = !!(state.query || state.tag || state.multiTag || state.group);
     const empty = (!filtersActive && state.total === 0)
       ? `<div class="ps-empty"><div>No profiles yet.</div>
          <button class="ps-btn primary sm" id="empty-new">+ Create one</button></div>`
       : `<div class="ps-empty"><div>No profiles match your search or tag filter.</div>
          <button class="ps-btn ghost sm" id="empty-clear-filters">Clear filters</button></div>`;
-    body.innerHTML = `<tr><td colspan="9">${empty}</td></tr>`;
+    body.innerHTML = `<tr><td colspan="11">${empty}</td></tr>`;
     const b = $("empty-new");
     if (b) b.addEventListener("click", () => showView("new-profile"));
     const cf = $("empty-clear-filters");
@@ -411,24 +515,29 @@ function renderTable() {
     const starting = p.status === "starting" || p.status === "downloading";
     const running = p.status === "running";
     const dl = p.status === "downloading";
-    // Short ID from name hash (like AdsPower's k1f5o5x7).
-    let hid = 0;
-    for (let i = 0; i < p.name.length; i++) hid = ((hid << 5) - hid + p.name.charCodeAt(i)) | 0;
-    const shortId = "k" + (hid >>> 0).toString(36).slice(0, 7);
     // IP with geo (from proxy).
     let ipHtml = `<span class="ps-proxy off">—</span>`;
     if (p.proxy_label && p.proxy_label !== "Direct") {
       const host = p.proxy_label.split(":")[0];
       ipHtml = `<div class="ps-ip"><span class="ps-proxy"><span class="ps-proxy-ic">&#8646;</span>${esc(p.proxy_label)}</span><span class="ps-geo" data-host="${esc(host)}"></span></div>`;
     }
+    const stopping = p.status === "stopping";
+    const exitUnconfirmed = p.status === "exit_unconfirmed";
     const actionBtn = starting
       ? `<button class="ps-btn ghost sm" disabled>${dl ? "Downloading…" : "Starting…"}</button> <button class="ps-btn danger sm" data-act="stop">⏹ Close</button>`
       : running
         ? `<button class="ps-btn danger sm" data-act="stop">⏹ Close</button>`
-        : `<button class="ps-btn primary sm" data-act="launch">🛡 Open</button>`;
-    const tag = p.client_tag
-      ? `<span class="ps-tag">${esc(p.client_tag)}</span>`
-      : `—`;
+        : stopping
+          ? `<button class="ps-btn ghost sm" disabled>Stopping…</button>`
+          : exitUnconfirmed
+            ? `<button class="ps-btn danger sm" data-act="stop" title="Browser exit not confirmed yet — retry Stop">⏹ Retry Close</button>`
+            : `<button class="ps-btn primary sm" data-act="launch">🛡 Open</button>`;
+    const tagParts = [];
+    if (p.client_tag) tagParts.push(`<span class="ps-tag">${esc(p.client_tag)}</span>`);
+    for (const t of (p.tags || [])) {
+      tagParts.push(`<span class="ps-tag">🏷 ${esc(t)}</span>`);
+    }
+    const tag = tagParts.length ? tagParts.join(" ") : `—`;
     const group = p.group_name
       ? `<span class="ps-tag group">${esc(p.group_name)}</span>`
       : `Ungrouped`;
@@ -437,11 +546,11 @@ function renderTable() {
       ? esc(PLATFORM_NAMES[p.platform_acct] || p.platform_acct)
       : "—";
     return `<tr data-name="${name}">
-      <td><input type="checkbox" class="row-select" data-name="${name}"${state.selected.has(name) ? " checked" : ""}></td>
-      <td class="dim">${idx + 1}</td>
-      <td><span class="ps-mono dim">${shortId}</span></td>
+      <td><input type="checkbox" class="row-select" data-name="${name}"${state.selected.has(p.name) ? " checked" : ""}></td>
+      <td class="dim">${(state.page - 1) * state.page_size + idx + 1}</td>
+      <td>${statusCell(p)}</td>
       <td>${group}</td>
-      <td><div class="ps-name-row"><span class="ps-name">${name}</span>${running ? ' <span class="ps-dot-live"></span>' : ''}</div></td>
+      <td><div class="ps-name-row"><span class="ps-name">${name}</span>${running ? ' <span class="ps-dot-live"></span>' : ''}${p.identity_health && p.identity_health.status !== "ok" ? ` <span class="ps-error" title="Identity readback ${esc(p.identity_health.status)}: ${esc((p.identity_health.drift_fields || []).join(", "))}">⚠ identity</span>` : ""}${p.error ? ` <span class="ps-error" title="${esc(p.error)}">⚠ ${esc(p.error.slice(0, 60))}</span>` : ""}</div></td>
       <td>${ipHtml}</td>
       <td><span class="ps-mono dim">${esc(relTime(p.last_used))}</span></td>
       <td>${platform}</td>
@@ -465,17 +574,25 @@ function renderTable() {
       renderBulkBar();
     });
   });
-  // Geo lookup for proxy IPs (AdsPower-style flags), cached per host
-  // for the whole session — the 5s refresh must not refetch these.
+  window.__geoCache = window.__geoCache || new Map();
+  const geoCache = window.__geoCache;
+  // Geo lookup for proxy hosts (flags), cached 10 minutes per host
+  // (E6: was session-long, IPv4-only; hostname proxies now resolve
+  // server-side too).
   body.querySelectorAll(".ps-geo[data-host]").forEach(async el => {
     const host = el.dataset.host;
-    if (!host || !/^\d+\.\d+\.\d+\.\d+$/.test(host)) return;
-    if (geoCache.has(host)) { applyGeo(el, geoCache.get(host)); return; }
+    if (!host) return;
+    const cached = geoCache.get(host);
+    if (cached && Date.now() - cached.at < 600000) {
+      applyGeo(el, cached.value); return;
+    }
     try {
-      const r = await req("GET", `/api/geoip/${host}`);
-      geoCache.set(host, r);
+      const r = await req("GET", `/api/geoip/${encodeURIComponent(host)}`);
+      geoCache.set(host, { at: Date.now(), value: r });
       applyGeo(el, r);
-    } catch { geoCache.set(host, null); }
+    } catch {
+      geoCache.set(host, { at: Date.now(), value: null });
+    }
   });
   renderBulkBar();
   renderPagination();
@@ -519,9 +636,10 @@ function renderPagination() {
 /* ---------------- Bulk selection ---------------- */
 function renderBulkBar() {
   const bar = $("bulk-bar");
+  if (!bar) return;
   const n = state.selected.size;
   bar.hidden = n === 0;
-  $("bulk-count").textContent = `${n} selected`;
+  setText("bulk-count", `${n} selected`);
   const sa = $("select-all");
   if (sa) {
     const visible = state.profiles.filter(matches).map(p => p.name);
@@ -554,9 +672,6 @@ async function bulkLaunch() {
       if (r.status === "fulfilled") ok++;
       else failed.push(r.reason.name || "?");
     }
-    // Update progress.
-    const done = Math.min(i + WAVE, names.length);
-    toast(`Launched ${done}/${names.length}...`, "info");
     if (i + WAVE < names.length) await new Promise(r => setTimeout(r, DELAY_MS));
   }
   if (failed.length) toast(`Launched ${ok}, failed: ${failed.join(", ")}`, "error");
@@ -803,6 +918,8 @@ if ($("edit-px-test")) $("edit-px-test").addEventListener("click", async () => {
   }
 });
 
+if ($("edit-px-test-saved")) $("edit-px-test-saved").addEventListener("click", () => testSavedProxyUI("edit-proxy", "edit-px-result-saved"));
+
 /* ---------------- Edit Fingerprint tab (AdsPower-style) ---------------- */
 // Event delegation for reliability — single document listener handles
 // all pill/toggle/segmented clicks inside the Edit modal.
@@ -822,6 +939,12 @@ document.addEventListener("click", (e) => {
         $("edit-screen-preset").hidden = pill.dataset.val !== "predefined";
         $("edit-screen-custom").hidden = pill.dataset.val !== "custom";
       }
+      if (group.id === "edit-loc-mode" && $("edit-loc-custom"))
+        $("edit-loc-custom").hidden = pill.dataset.val !== "custom";
+      if (group.id === "edit-displang-mode" && $("edit-display-locale"))
+        $("edit-display-locale").hidden = pill.dataset.val !== "custom";
+      if (group.id === "edit-fonts-mode" && $("edit-fonts"))
+        $("edit-fonts").hidden = pill.dataset.val !== "custom";
       e.preventDefault();
       return;
     }
@@ -868,9 +991,6 @@ if ($("edit-fp-more")) $("edit-fp-more").addEventListener("click", () => {
   adv.hidden = !adv.hidden;
   $("edit-fp-more").textContent = adv.hidden ? "Show more ∨" : "Show less ∧";
 });
-if ($("edit-mediadevice-edit")) $("edit-mediadevice-edit").addEventListener("click", () => {
-  toast("Media device noise is auto-configured per profile", "info");
-});
 // UA copy button.
 if ($("edit-ua-copy")) $("edit-ua-copy").addEventListener("click", async () => {
   try {
@@ -891,39 +1011,14 @@ if ($("edit-renderer-shuffle")) $("edit-renderer-shuffle").addEventListener("cli
   } catch { toast("Failed", "error"); }
 });
 // Merge cookie: append pasted JSON to existing cookies.
-if ($("edit-cookie-merge")) $("edit-cookie-merge").addEventListener("click", () => {
-  const raw = $("edit-cookie").value.trim();
-  if (!raw) { toast("Paste cookie JSON first", "info"); return; }
-  try {
-    const arr = JSON.parse(raw);
-    if (!Array.isArray(arr)) throw new Error("not an array");
-    toast(`Merged ${arr.length} cookies`, "success");
-  } catch { toast("Invalid cookie JSON", "error"); }
-});
+if ($("edit-cookie-merge")) $("edit-cookie-merge").addEventListener("click", () =>
+  mergeCookiesInto("edit-cookie"));
 // Paste proxy from clipboard (host:port:user:pass format).
-if ($("edit-px-paste")) $("edit-px-paste").addEventListener("click", async () => {
-  try {
-    const text = (await navigator.clipboard.readText()).trim();
-    // Try host:port:user:pass or host:port.
-    const parts = text.split(":");
-    if (parts.length >= 2) {
-      $("edit-px-host").value = parts[0];
-      $("edit-px-port").value = parts[1];
-      if (parts[2]) $("edit-px-user").value = parts[2];
-      if (parts[3]) $("edit-px-pass").value = parts[3];
-      toast("Proxy pasted", "success");
-    } else { toast("Clipboard doesn't look like host:port", "info"); }
-  } catch { toast("Clipboard read failed", "error"); }
-});
+if ($("edit-px-paste")) $("edit-px-paste").addEventListener("click", () =>
+  pasteProxyInto("edit-px-"));
 // Refresh Change IP URL (open it to rotate IP).
-if ($("edit-px-refresh-url")) $("edit-px-refresh-url").addEventListener("click", async () => {
-  const url = $("edit-px-changeurl").value.trim();
-  if (!url) { toast("Enter Change IP URL first", "info"); return; }
-  try {
-    await fetch(url, { mode: "no-cors" });
-    toast("Change IP requested", "success");
-  } catch { toast("Request sent", "info"); }
-});
+if ($("edit-px-refresh-url")) $("edit-px-refresh-url").addEventListener("click", () =>
+  changeIpRequest($("edit-px-changeurl").value));
 // Add Platform Account (AdsPower-style).
 const PLATFORM_NAMES = {
   facebook: "Facebook", google: "Google", youtube: "YouTube",
@@ -931,30 +1026,13 @@ const PLATFORM_NAMES = {
   amazon: "Amazon", other: "Other",
 };
 function renderPlatformList() {
-  const val = $("edit-platform-acct").value;
-  const list = $("edit-platform-list");
-  list.innerHTML = "";
-  if (val && PLATFORM_NAMES[val]) {
-    const chip = document.createElement("span");
-    chip.className = "ps-platform-chip";
-    chip.innerHTML = `${esc(PLATFORM_NAMES[val])} <button type="button" title="Remove">×</button>`;
-    chip.querySelector("button").addEventListener("click", () => {
-      $("edit-platform-acct").value = "";
-      renderPlatformList();
-    });
-    list.appendChild(chip);
-  }
+  renderPlatformChip("edit-platform-acct", "edit-platform-list");
 }
 if ($("edit-add-platform")) $("edit-add-platform").addEventListener("click", () => {
-  // Cycle through platforms or prompt.
-  const sel = $("edit-platform-acct");
-  const current = sel.value;
-  const opts = [...sel.options].map(o => o.value).filter(v => v);
-  const idx = opts.indexOf(current);
-  sel.value = opts[(idx + 1) % opts.length] || opts[0];
-  renderPlatformList();
-  toast(`Platform: ${PLATFORM_NAMES[sel.value] || "None"}`, "info");
+  $("edit-platform-acct").hidden = false;
+  $("edit-platform-acct").focus();
 });
+if ($("edit-platform-acct")) $("edit-platform-acct").addEventListener("change", renderPlatformList);
 
 function editPillVal(id) {
   const el = document.querySelector(`#${id} .ps-pill.active`);
@@ -980,8 +1058,8 @@ function updateKernelNote() {
   const note = $("edit-kernel-note");
   if (!b || !note) return;
   note.textContent = b.value === "camoufox"
-    ? "Firefox 156 kernel (Camoufox)"
-    : "Chromium 153 kernel (Patchright)";
+    ? "Firefox kernel (Camoufox) — version in Overview"
+    : "Chromium kernel (Patchright) — version in Overview";
 }
 document.addEventListener("input", (e) => {
   if (e.target.id === "edit-display-name" || e.target.id === "edit-remark")
@@ -990,6 +1068,135 @@ document.addEventListener("input", (e) => {
 document.addEventListener("change", (e) => {
   if (e.target.id === "edit-browser") updateKernelNote();
 });
+
+/* ---- Shared create/edit form helpers ---- */
+// Parse proxy clipboard text: scheme://user:pass@host:port,
+// user:pass@host:port, host:port:user:pass (password may contain
+// colons), or host:port. Returns null when it doesn't parse.
+function parseProxyText(text) {
+  const raw = (text || "").trim();
+  if (!raw) return null;
+  let type = null, rest = raw;
+  const scheme = /^(https?|socks5|socks4):\/\//i.exec(raw);
+  if (scheme) { type = scheme[1].toLowerCase(); rest = raw.slice(scheme[0].length); }
+  let user = "", pass = "";
+  const at = rest.lastIndexOf("@");
+  if (at > 0) {
+    const cred = rest.slice(0, at); rest = rest.slice(at + 1);
+    const ci = cred.indexOf(":");
+    user = ci >= 0 ? cred.slice(0, ci) : cred;
+    pass = ci >= 0 ? cred.slice(ci + 1) : "";
+    try { user = decodeURIComponent(user); pass = decodeURIComponent(pass); } catch {}
+  }
+  const parts = rest.split(":");
+  if (parts.length < 2) return null;
+  let host, port;
+  if (rest.startsWith("[")) {  // IPv6 literal [::1]:8080
+    const close = rest.indexOf("]");
+    if (close < 0) return null;
+    host = rest.slice(1, close);
+    port = parseInt(rest.slice(close + 2), 10);
+  } else {
+    host = parts[0]; port = parseInt(parts[1], 10);
+    if (!user && parts.length > 2) { user = parts[2]; pass = parts.slice(3).join(":"); }
+  }
+  if (!host || !(port >= 1 && port <= 65535)) return null;
+  return { type, host, port, user, pass };
+}
+async function changeIpRequest(rawUrl) {
+  const url = (rawUrl || "").trim();
+  if (!url) { toast("Enter Change IP URL first", "info"); return; }
+  let parsed;
+  try { parsed = new URL(url); } catch { toast("Change IP URL is not a valid URL", "error"); return; }
+  if (!/^https?:$/.test(parsed.protocol)) {
+    toast("Change IP URL must start with http:// or https://", "error");
+    return;
+  }
+  try {
+    // no-cors: the provider response is opaque, so success here only
+    // means the request left the browser — never claim the IP changed.
+    await fetch(url, { mode: "no-cors" });
+    toast("Change IP request sent — use Test proxy to verify the new exit IP", "info");
+  } catch {
+    toast("Change IP request failed (network error)", "error");
+  }
+}
+async function pasteProxyInto(prefix) {
+  try {
+    const parsed = parseProxyText(await navigator.clipboard.readText());
+    if (!parsed) { toast("Clipboard doesn't look like a proxy", "info"); return false; }
+    if (parsed.type) $(prefix + "type").value = parsed.type;
+    else if (!$(prefix + "type").value) $(prefix + "type").value = "http";
+    $(prefix + "host").value = parsed.host;
+    $(prefix + "port").value = parsed.port;
+    $(prefix + "user").value = parsed.user;
+    $(prefix + "pass").value = parsed.pass;
+    toast("Proxy pasted", "success");
+    return true;
+  } catch { toast("Clipboard read failed", "error"); return false; }
+}
+// Merge clipboard cookies into a cookie field: existing JSON array
+// (or empty) + clipboard JSON array / name=value lines, deduped by
+// name+domain, written back as JSON. Never discards existing text
+// it cannot parse.
+async function mergeCookiesInto(fieldId) {
+  const el = $(fieldId);
+  let clip = "";
+  try { clip = (await navigator.clipboard.readText()).trim(); }
+  catch { el.focus(); toast("Clipboard read failed — paste cookies, then Merge", "info"); return; }
+  if (!clip) { el.focus(); toast("Copy cookies first, then Merge", "info"); return; }
+  const parseCookies = (text) => {
+    const t = (text || "").trim();
+    if (!t) return [];
+    try {
+      const arr = JSON.parse(t);
+      if (Array.isArray(arr)) return arr.filter(c => c && c.name);
+    } catch {}
+    return t.split(/[\n;]+/).map(x => x.trim()).filter(Boolean)
+      .map(pair => { const i = pair.indexOf("=");
+        return i > 0 ? { name: pair.slice(0, i).trim(),
+                         value: pair.slice(i + 1).trim() } : null; })
+      .filter(Boolean);
+  };
+  const existingRaw = el.value.trim();
+  const existing = parseCookies(existingRaw);
+  if (existingRaw && existing.length === 0) {
+    toast("Existing cookie text isn't parseable — fix it before merging", "error");
+    return;
+  }
+  const incoming = parseCookies(clip);
+  if (!incoming.length) { toast("Clipboard has no cookies to merge", "info"); return; }
+  const byKey = new Map(existing.map(c => [`${c.name}|${c.domain || ""}`, c]));
+  for (const c of incoming) byKey.set(`${c.name}|${c.domain || ""}`, c);
+  el.value = JSON.stringify([...byKey.values()], null, 1);
+  toast(`Merged ${incoming.length} cookie(s); ${byKey.size} total`, "success");
+}
+async function testSavedProxyUI(selectId, resultId) {
+  const resEl = $(resultId); const name = $(selectId).value;
+  if (!name) { resEl.textContent = "Select a proxy first."; resEl.style.color = "#ff453a"; return; }
+  resEl.textContent = "Testing…"; resEl.style.color = "var(--dim)";
+  try {
+    const r = await api.testProxy(name);
+    resEl.textContent = r.ok
+      ? `✓ OK${r.latency_ms != null ? ` (${r.latency_ms}ms)` : ""}` + (r.exit_ip ? ` · ${r.exit_ip}` : "")
+      : "✗ Failed" + (r.error ? `: ${r.error}` : "");
+    resEl.style.color = r.ok ? "#30d158" : "#ff453a";
+  } catch (err) { resEl.textContent = "Error: " + (err.message || err); resEl.style.color = "#ff453a"; }
+}
+function renderPlatformChip(selectId, listId) {
+  const sel = $(selectId), list = $(listId);
+  if (!sel || !list) return;
+  list.innerHTML = "";
+  if (sel.value && PLATFORM_NAMES[sel.value]) {
+    const chip = document.createElement("span");
+    chip.className = "ps-platform-chip";
+    chip.innerHTML = `${esc(PLATFORM_NAMES[sel.value])} <button type="button" title="Remove">×</button>`;
+    chip.querySelector("button").addEventListener("click", () => {
+      sel.value = ""; renderPlatformChip(selectId, listId);
+    });
+    list.appendChild(chip);
+  }
+}
 
 /* ---------------- Full-page New Profile ---------------- */
 function showView(name) {
@@ -1010,6 +1217,53 @@ function showView(name) {
 }
 
 async function initNewProfilePage() {
+  // Fresh form every open: never carry a previous attempt's name,
+  // cookie or proxy password into a new profile.
+  const _form = $("form-new-page");
+  if (_form) _form.reset();
+  document.querySelectorAll("#view-new-profile .ps-pill").forEach(pl =>
+    pl.classList.remove("active"));
+  const _defPill = (gid, val) => document.querySelectorAll(
+    `#${gid} .ps-pill`).forEach(pl =>
+      pl.classList.toggle("active", pl.dataset.val === val));
+  _defPill("np-browser", "camoufox"); _defPill("np-os", "linux");
+  _defPill("np-webrtc", "proxy"); _defPill("np-timezone", "ip");
+  _defPill("np-loc-mode", "ip"); _defPill("np-lang-mode", "ip");
+  _defPill("np-displang-mode", "based"); _defPill("np-screen-mode", "predefined");
+  _defPill("np-fonts-mode", "default"); _defPill("np-webgl-mode", "custom");
+  _defPill("np-webgpu-mode", "based"); _defPill("np-sync-mode", "global");
+  _defPill("np-bsettings-mode", "global");
+  document.querySelectorAll("#np-proxy-mode .ps-seg-btn").forEach(b =>
+    b.classList.toggle("active", b.dataset.val === "custom"));
+  $("np-proxy-saved").hidden = true; $("np-proxy-custom").hidden = false;
+  const _tog = (id, on) => { const el = $(id); if (el) {
+    el.classList.toggle("on", on); el.setAttribute("aria-checked", on); } };
+  _tog("np-rand-fp", false); _tog("np-restore-tabs", true);
+  _tog("np-hw-accel", true);
+  document.querySelectorAll("#view-new-profile .ps-toggle[data-val]").forEach(t => {
+    const on = ["canvas", "audio", "mediadevice", "clientrects", "speech"]
+      .includes(t.dataset.val);
+    t.classList.toggle("on", on); t.setAttribute("aria-checked", on);
+  });
+  for (const id of ["np-tz", "np-locale", "np-loc-custom",
+                    "np-display-locale", "np-fonts", "np-screen-custom",
+                    "np-fp-advanced"]) if ($(id)) $(id).hidden = true;
+  if ($("np-screen-preset")) $("np-screen-preset").hidden = false;
+  if ($("np-px-result")) $("np-px-result").textContent = "";
+  if ($("np-px-result-saved")) $("np-px-result-saved").textContent = "";
+  if ($("np-name-count")) $("np-name-count").textContent = "0 / 100";
+  if ($("np-remark-count")) $("np-remark-count").textContent = "0 / 2000";
+  if ($("np-fp-more")) $("np-fp-more").textContent = "Show more ∨";
+  // Generation + snapshot: async preference/UA fills below must not
+  // overwrite anything the user already changed, nor a newer open.
+  const _npGen = (window.__npGen = (window.__npGen || 0) + 1);
+  const _npSnap = {
+    os: pillVal("np-os"), browser: pillVal("np-browser"),
+    timezone: pillVal("np-timezone"), lang: pillVal("np-lang-mode"),
+    ua: $("np-ua") ? $("np-ua").value : "",
+    tabs: $("np-tabs") ? $("np-tabs").value : "",
+  };
+  renderPlatformChip("np-platform-acct", "np-platform-list");
   // Populate group + proxy dropdowns.
   const gsel = $("np-group");
   gsel.innerHTML = `<option value="">Ungrouped</option>` +
@@ -1018,6 +1272,7 @@ async function initNewProfilePage() {
   // Apply global preference defaults (best-effort).
   try {
     const pdata = await api.getPreferences();
+    if (_npGen !== window.__npGen) return;  // a newer open owns the form
     const p = pdata.preferences || {};
     const setPillVal = (gid, val) => {
       const g = document.getElementById(gid);
@@ -1026,12 +1281,23 @@ async function initNewProfilePage() {
         pl.classList.toggle("active", pl.dataset.val === val);
       });
     };
-    setPillVal("np-os", p.default_os);
-    setPillVal("np-engine", p.default_engine);
+    if (pillVal("np-os") === _npSnap.os) setPillVal("np-os", p.default_os);
+    if (pillVal("np-browser") === _npSnap.browser)
+      setPillVal("np-browser", p.default_engine);
+    if (pillVal("np-timezone") === _npSnap.timezone)
+      setPillVal("np-timezone", p.default_timezone_mode);
+    if ($("np-tz")) $("np-tz").hidden =
+      pillVal("np-timezone") !== "custom";
+    if (p.default_language_mode && pillVal("np-lang-mode") === _npSnap.lang)
+      setPillVal("np-lang-mode", p.default_language_mode);
+    if ($("np-locale")) $("np-locale").hidden =
+      pillVal("np-lang-mode") !== "custom";
+    window.__npDefaultLanguageMode = p.default_language_mode || null;
     // Default startup URLs are stored ";" separated; the New Profile
     // tabs field (#np-tabs) holds one URL per line — the exact format
     // the submit path splits on. Prefill only when the field is empty.
-    if (p.default_startup_urls && $("np-tabs") && !$("np-tabs").value.trim())
+    if (p.default_startup_urls && $("np-tabs")
+        && $("np-tabs").value === _npSnap.tabs && !$("np-tabs").value.trim())
       $("np-tabs").value = p.default_startup_urls.replace(/;/g, "\n");
   } catch { /* non-fatal */ }
   // Pills: single-select.
@@ -1041,6 +1307,22 @@ async function initNewProfilePage() {
         group.querySelectorAll(".ps-pill").forEach(p =>
           p.classList.remove("active"));
         pill.classList.add("active");
+        if (group.id === "np-timezone" && $("np-tz"))
+          $("np-tz").hidden = pill.dataset.val !== "custom";
+        if (group.id === "np-lang-mode" && $("np-locale"))
+          $("np-locale").hidden = pill.dataset.val !== "custom";
+        if (group.id === "np-screen-mode") {
+          if ($("np-screen-custom"))
+            $("np-screen-custom").hidden = pill.dataset.val !== "custom";
+          if ($("np-screen-preset"))
+            $("np-screen-preset").hidden = pill.dataset.val !== "predefined";
+        }
+        if (group.id === "np-loc-mode" && $("np-loc-custom"))
+          $("np-loc-custom").hidden = pill.dataset.val !== "custom";
+        if (group.id === "np-displang-mode" && $("np-display-locale"))
+          $("np-display-locale").hidden = pill.dataset.val !== "custom";
+        if (group.id === "np-fonts-mode" && $("np-fonts"))
+          $("np-fonts").hidden = pill.dataset.val !== "custom";
         renderNewOverview();
       };
     });
@@ -1052,6 +1334,12 @@ async function initNewProfilePage() {
         group.querySelectorAll(".ps-seg-btn").forEach(b =>
           b.classList.remove("active"));
         btn.classList.add("active");
+        if (group.id === "np-proxy-mode") {
+          const saved = btn.dataset.val === "saved";
+          if ($("np-proxy-saved")) $("np-proxy-saved").hidden = !saved;
+          if ($("np-proxy-custom")) $("np-proxy-custom").hidden = saved;
+        }
+        renderNewOverview();
       };
     });
   });
@@ -1071,15 +1359,25 @@ async function initNewProfilePage() {
     $("np-remark-count").textContent = `${$("np-remark").value.length} / 2000`;
   };
   // Auto-generate a random UA on page open (AdsPower shows a default UA).
-  if (!$("np-ua").value) {
+  if (!$("np-ua").value && _npGen === window.__npGen) {
     try {
-      const r = await api.randomUA(pillVal("np-os") || "linux", "chrome");
-      $("np-ua").value = r.user_agent;
+      const r = await api.randomUA(pillVal("np-os") || "linux",
+        pillVal("np-browser") === "patchright" ? "chrome" : "firefox");
+      // Only fill if still empty and this open is still current —
+      // never overwrite a UA the user typed meanwhile.
+      if (_npGen === window.__npGen && !$("np-ua").value)
+        $("np-ua").value = r.user_agent;
     } catch (e) { /* leave empty on failure */ }
   }
   renderNewOverview();
 }
 
+function numOrNull(v) {
+  const t = String(v == null ? "" : v).trim();
+  if (t === "") return null;
+  const n = parseFloat(t);
+  return Number.isFinite(n) ? n : null;  // 0 is a real coordinate
+}
 function pillVal(id) {
   const el = document.querySelector(`#${id} .ps-pill.active`);
   return el ? el.dataset.val : null;
@@ -1091,23 +1389,67 @@ function renderNewOverview() {
     const el = document.querySelector(`#view-new-profile .ps-toggle[data-val="${val}"]`);
     return el?.classList.contains("on") ? "Noise" : "Real";
   };
+  const notApplied = "Not applied";
   const rows = [
     ["Browser", pillVal("np-browser") === "patchright" ? "Chromium" : "Firefox (Camoufox)"],
     ["OS", pillVal("np-os") || "—"],
     ["User-Agent", ($("np-ua")?.value || "Auto").slice(0, 35) + (($("np-ua")?.value?.length > 35) ? "…" : "")],
-    ["WebRTC", modeLabel(pillVal("np-webrtc"), {forward: "Forward", replace: "Replace", real: "Real", disabled: "Disabled", proxy: "Proxy UDP"})],
-    ["Timezone", pillVal("np-timezone") === "ip" ? "Based on IP" : (pillVal("np-timezone") || "—")],
+    ["WebRTC", modeLabel(pillVal("np-webrtc"), {forward: "Forward via proxy", replace: "Replace with proxy IP", real: "Real (can leak)", disabled: "Disabled", proxy: "Proxy UDP only"})],
+    ["Display language", pillVal("np-displang-mode") === "custom"
+      ? ($("np-display-locale")?.value || "Custom")
+      : modeLabel(pillVal("np-displang-mode"),
+          {based: "Based on Language", real: "Real"})],
+    ["Fonts", pillVal("np-fonts-mode") === "custom"
+      ? (($("np-fonts")?.value || "").split("\n").map(x => x.trim()).filter(Boolean).length
+          ? `Custom (${($("np-fonts").value.split("\n").map(x => x.trim()).filter(Boolean).length)} fonts)`
+          : "Custom (empty — will be rejected)")
+      : "Default"],
+    ["WebGPU", modeLabel(pillVal("np-webgpu-mode"),
+      {based: "Based on WebGL", real: "Real", disabled: "Disabled"})],
+    ["Restore tabs", $("np-restore-tabs")?.classList.contains("on") ? "On" : "Off"],
+    ["Hardware acceleration", $("np-hw-accel")?.classList.contains("on") ? "On" : "Off"],
+    ["Timezone", pillVal("np-timezone") === "ip" ? "Based on IP"
+      : pillVal("np-timezone") === "custom" ? ($("np-tz")?.value.trim() || "Custom (empty)")
+      : modeLabel(pillVal("np-timezone"), {real: "Real (host zone)"})],
+    ["Location", pillVal("np-loc-mode") === "ip" ? "Based on IP"
+      : pillVal("np-loc-mode") === "custom"
+        ? `${$("np-lat")?.value || "?"}, ${$("np-lng")?.value || "?"}`
+        : modeLabel(pillVal("np-loc-mode"), {block: "Block"})],
+    ["Language", pillVal("np-lang-mode") === "ip" ? "Based on IP"
+      : pillVal("np-lang-mode") === "custom" ? ($("np-locale")?.value.trim() || "Custom (empty)")
+      : (pillVal("np-lang-mode") || "—")],
+    ["Screen", pillVal("np-screen-mode") === "custom"
+      ? `${$("np-sw")?.value || "?"}×${$("np-sh")?.value || "?"}`
+      : ($("np-screen-preset")?.value === "ua" ? "Based on User-Agent"
+         : ($("np-screen-preset")?.value || "—").replace("x", "×"))],
+    ["WebGL", $("np-webgl-renderer")?.value || pillVal("np-webgl-mode") || "—"],
     ["Canvas", toggleState("canvas")],
     ["WebGL Image", toggleState("webgl")],
     ["AudioContext", toggleState("audio")],
-    ["Media device", toggleState("mediadevice")],
-    ["ClientRects", toggleState("clientrects")],
-    ["SpeechVoices", toggleState("speech")],
-    ["Proxy", $("np-proxy").selectedOptions[0]?.textContent || "Direct"],
+    ["Media device", notApplied],
+    ["ClientRects", notApplied],
+    ["SpeechVoices", pillVal("np-browser") === "patchright"
+      ? notApplied : "Pin-driven voices"],
+    ["Proxy", (() => {
+      const mode = document.querySelector("#np-proxy-mode .ps-seg-btn.active")?.dataset.val;
+      if (mode === "saved")
+        return $("np-proxy").selectedOptions[0]?.textContent || "Direct";
+      const t = $("np-proxy-type").value;
+      return t ? `${t} ${$("np-proxy-host").value || "?"}:${$("np-proxy-port").value || "?"}` : "Direct";
+    })()],
   ];
-  $("np-overview").innerHTML = rows.map(([k, v]) =>
-    `<div class="ps-ov-row"><span class="k">${esc(k)}</span><span class="v">${esc(v)}</span></div>`).join("");
+  setHtml("np-overview", rows.map(([k, v]) =>
+    `<div class="ps-ov-row"><span class="k">${esc(k)}</span><span class="v">${esc(v)}</span></div>`).join(""));
 }
+
+document.addEventListener("input", (e) => {
+  if (e.target.closest && e.target.closest("#view-new-profile"))
+    renderNewOverview();
+});
+document.addEventListener("change", (e) => {
+  if (e.target.closest && e.target.closest("#view-new-profile"))
+    renderNewOverview();
+});
 
 // New-profile page tabs.
 document.querySelectorAll("#new-tabs .ps-tab").forEach(t => {
@@ -1120,8 +1462,19 @@ document.querySelectorAll("#new-tabs .ps-tab").forEach(t => {
 });
 
 if ($("np-cancel")) $("np-cancel").addEventListener("click", () => showView("profiles"));
-if ($("np-new-fp")) $("np-new-fp").addEventListener("click", () => {
-  toast("Fingerprint will be generated on creation", "info");
+if ($("np-new-fp")) $("np-new-fp").addEventListener("click", async () => {
+  // Regenerate the visible UA now; the rest of the fingerprint is
+  // generated fresh on creation (and the UA below is what is sent).
+  try {
+    const os = pillVal("np-os") || "windows";
+    const browser = pillVal("np-browser") === "patchright" ? "chrome" : "firefox";
+    const r = await api.randomUA(os, browser);
+    $("np-ua").value = r.user_agent;
+    renderNewOverview();
+    toast("New fingerprint UA generated", "success");
+  } catch (err) {
+    toast("Failed: " + (err.message || err), "error");
+  }
 });
 // Shuffle: new random UA on every click (AdsPower-style).
 if ($("np-ua-shuffle")) $("np-ua-shuffle").addEventListener("click", async () => {
@@ -1134,6 +1487,71 @@ if ($("np-ua-shuffle")) $("np-ua-shuffle").addEventListener("click", async () =>
   } catch (err) {
     toast("Failed: " + (err.message || err), "error");
   }
+});
+
+
+/* Create-profile restored controls (proxy test/paste, tags, platform) */
+if ($("np-px-test")) $("np-px-test").addEventListener("click", async () => {
+  const resEl = $("np-px-result");
+  const saved = !$("np-proxy-saved").hidden;
+  resEl.textContent = "Testing…"; resEl.style.color = "var(--dim)";
+  try {
+    let r;
+    if (saved) {
+      const name = $("np-proxy").value;
+      if (!name) { resEl.textContent = "Select a proxy first."; resEl.style.color = "#ff453a"; return; }
+      r = await api.testProxy(name);
+    } else {
+      const host = $("np-proxy-host").value.trim();
+      const port = parseInt($("np-proxy-port").value, 10);
+      if (!host || !port) { resEl.textContent = "Enter host and port first."; resEl.style.color = "#ff453a"; return; }
+      r = await api.testCustomProxy($("np-proxy-type").value || "http", host, port,
+        $("np-proxy-user").value.trim(), $("np-proxy-pass").value);
+      if (r.detected_type) $("np-proxy-type").value = r.detected_type;
+    }
+    if (r.ok) {
+      resEl.textContent = `✓ OK${r.latency_ms != null ? ` (${r.latency_ms}ms)` : ""}` +
+        (r.exit_ip ? ` · ${r.exit_ip}` : "") +
+        (r.detected_type ? ` · type fixed to ${String(r.detected_type).toUpperCase()}` : "");
+      resEl.style.color = "#30d158";
+    } else {
+      resEl.textContent = "✗ Failed" + (r.error ? `: ${r.error}` : "");
+      resEl.style.color = "#ff453a";
+    }
+  } catch (err) { resEl.textContent = "Error: " + (err.message || err); resEl.style.color = "#ff453a"; }
+});
+if ($("np-px-paste")) $("np-px-paste").addEventListener("click", async () => {
+  if (await pasteProxyInto("np-proxy-")) renderNewOverview();
+});
+if ($("np-px-test-saved")) $("np-px-test-saved").addEventListener("click", () => testSavedProxyUI("np-proxy", "np-px-result-saved"));
+if ($("np-px-refresh-url")) $("np-px-refresh-url").addEventListener("click", () =>
+  changeIpRequest($("np-px-changeurl").value));
+if ($("np-tags-btn")) $("np-tags-btn").addEventListener("click", () => {
+  $("np-tags").scrollIntoView({ block: "center" }); $("np-tags").focus();
+});
+if ($("np-merge-cookie")) $("np-merge-cookie").addEventListener("click", () =>
+  mergeCookiesInto("np-cookie"));
+if ($("np-add-platform")) $("np-add-platform").addEventListener("click", () => {
+  $("np-platform-acct").scrollIntoView({ block: "center" });
+  $("np-platform-acct").focus();
+});
+if ($("np-platform-acct")) $("np-platform-acct").addEventListener("change", () =>
+  renderPlatformChip("np-platform-acct", "np-platform-list"));
+if ($("np-fp-more")) $("np-fp-more").addEventListener("click", () => {
+  const adv = $("np-fp-advanced"); adv.hidden = !adv.hidden;
+  $("np-fp-more").textContent = adv.hidden ? "Show more ∨" : "Show less ∧";
+});
+if ($("np-renderer-shuffle")) $("np-renderer-shuffle").addEventListener("click", () => {
+  const pool = [
+    ["Google Inc. (Intel)", "ANGLE (Intel, Intel(R) UHD Graphics 630 Direct3D11 vs_5_0 ps_5_0, D3D11)"],
+    ["Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Direct3D11 vs_5_0 ps_5_0, D3D11)"],
+    ["Google Inc. (AMD)", "ANGLE (AMD, AMD Radeon RX 6600 Direct3D11 vs_5_0 ps_5_0, D3D11)"],
+    ["Google Inc. (Intel)", "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)"],
+  ];
+  const [vendor, renderer] = pool[Math.floor(Math.random() * pool.length)];
+  $("np-webgl-vendor").value = vendor;
+  $("np-webgl-renderer").value = renderer;
+  renderNewOverview();
 });
 
 if ($("form-new-page")) $("form-new-page").addEventListener("submit", async (e) => {
@@ -1149,17 +1567,142 @@ if ($("form-new-page")) $("form-new-page").addEventListener("submit", async (e) 
     return;
   }
   const name = nameEl.value.trim();
+  if (["android", "ios"].includes(pillVal("np-os"))) {
+    toast("Android/iOS profiles are not supported yet — choose Windows, macOS or Linux", "error");
+    return;
+  }
+  const toggleOn = (val) => {
+    const el = document.querySelector(`#view-new-profile .ps-toggle[data-val="${val}"]`);
+    return el ? el.classList.contains("on") : false;
+  };
+  // Custom-mode blanks are errors, never silent fallbacks (M11).
+  if (pillVal("np-timezone") === "custom" && !$("np-tz").value.trim()) {
+    toast("Custom timezone is empty — enter one or choose Based on IP", "error"); return;
+  }
+  if (pillVal("np-lang-mode") === "custom" && !$("np-locale").value.trim()) {
+    toast("Custom language is empty — enter a locale or choose Based on IP", "error"); return;
+  }
+  if (pillVal("np-displang-mode") === "custom" && !$("np-display-locale").value.trim()) {
+    toast("Custom display language is empty", "error"); return;
+  }
+  if (pillVal("np-fonts-mode") === "custom"
+      && !$("np-fonts").value.split("\n").map(x => x.trim()).filter(Boolean).length) {
+    toast("Custom fonts list is empty — add fonts or choose Default", "error"); return;
+  }
+  if (pillVal("np-loc-mode") === "custom") {
+    const la = numOrNull($("np-lat").value), lo = numOrNull($("np-lng").value);
+    if (la === null || lo === null || la < -90 || la > 90 || lo < -180 || lo > 180) {
+      toast("Custom location needs valid latitude (-90..90) and longitude (-180..180)", "error");
+      return;
+    }
+  }
+  if (pillVal("np-screen-mode") === "custom") {
+    const w = parseInt($("np-sw").value, 10), h = parseInt($("np-sh").value, 10);
+    if (!(w > 0) || !(h > 0)) {
+      toast("Custom screen needs width and height", "error"); return;
+    }
+  }
   const payload = {
     name,
     os: pillVal("np-os") || "linux",
     engine: pillVal("np-browser") === "patchright" ? "patchright" : "camoufox",
     user_agent: $("np-ua").value.trim() || null,
     group_name: $("np-group").value || null,
-    client_tag: $("np-remark").value.trim() || null,
-    proxy_name: $("np-proxy").value || null,
+    // Remark is the remark column — it used to become client_tag,
+    // creating a sidebar folder per remark (Phase 1 / E2).
+    remark: $("np-remark").value.trim() || null,
+    cookie_json: $("np-cookie").value.trim() || null,
+    platform_acct: $("np-platform-acct").value || null,
+    webrtc_mode: pillVal("np-webrtc") || null,
+    timezone_mode: pillVal("np-timezone") || null,
+    timezone: pillVal("np-timezone") === "custom" ? ($("np-tz").value.trim() || null) : null,
+    location_mode: pillVal("np-loc-mode") || null,
+    location_perm: document.querySelector('input[name="np-loc-perm"]:checked')?.value || null,
+    language_mode: pillVal("np-lang-mode") || window.__npDefaultLanguageMode || null,
+    locale: pillVal("np-lang-mode") === "custom" ? ($("np-locale").value.trim() || null) : null,
+    display_lang_mode: pillVal("np-displang-mode") || null,
+    screen_mode: pillVal("np-screen-mode") || null,
+    fonts_mode: pillVal("np-fonts-mode") || null,
+    webgl_mode: pillVal("np-webgl-mode") || null,
+    webgl_vendor: $("np-webgl-vendor").value || null,
+    webgl_renderer: $("np-webgl-renderer").value.trim() || null,
+    webgpu_mode: pillVal("np-webgpu-mode") || null,
+    platform: $("np-platform").value.trim() || null,
+    hardware_concurrency: parseInt($("np-hw").value, 10) || null,
+    device_memory: parseInt($("np-mem").value, 10) || null,
+    noise_canvas: toggleOn("canvas"),
+    noise_webgl: toggleOn("webgl"),
+    noise_audio: toggleOn("audio"),
+    noise_mediadevice: toggleOn("mediadevice"),
+    noise_clientrects: toggleOn("clientrects"),
+    noise_speech: toggleOn("speech"),
+    ext_mode: $("np-ext").value || "team",
+    sync_mode: pillVal("np-sync-mode") || null,
+    bsettings_mode: pillVal("np-bsettings-mode") || null,
+    humanize: $("np-humanize").value === "" ? null
+      : $("np-humanize").value === "1",
+    restore_tabs: $("np-restore-tabs").classList.contains("on"),
+    hardware_acceleration: $("np-hw-accel").classList.contains("on"),
+    display_locale: pillVal("np-displang-mode") === "custom"
+      ? ($("np-display-locale").value.trim() || null) : null,
+    fonts: pillVal("np-fonts-mode") === "custom"
+      ? $("np-fonts").value.split("\n").map(x => x.trim()).filter(Boolean)
+      : null,
+    latitude: pillVal("np-loc-mode") === "custom"
+      ? numOrNull($("np-lat").value) : null,
+    longitude: pillVal("np-loc-mode") === "custom"
+      ? numOrNull($("np-lng").value) : null,
+    random_fingerprint: $("np-rand-fp").classList.contains("on"),
   };
+  if (pillVal("np-screen-mode") === "custom") {
+    payload.screen_width = parseInt($("np-sw").value, 10) || null;
+    payload.screen_height = parseInt($("np-sh").value, 10) || null;
+  } else {
+    const m = /^([0-9]+)x([0-9]+)$/.exec($("np-screen-preset").value || "");
+    if (m) { payload.screen_width = +m[1]; payload.screen_height = +m[2]; }
+  }
+  const tags = $("np-tags").value.split(",").map(s => s.trim()).filter(Boolean);
+  if (tags.length) payload.tags = tags;
+  // Proxy: saved mode attaches the saved proxy; custom mode needs
+  // type+host+port (a half-filled custom proxy is an error, never a
+  // silent direct/saved fallback).
+  const proxyMode = document.querySelector("#np-proxy-mode .ps-seg-btn.active")?.dataset.val;
+  if (proxyMode === "saved") {
+    payload.proxy_name = $("np-proxy").value || null;
+  } else {
+    const ptype = $("np-proxy-type").value;
+    const _pxFilled = $("np-proxy-host").value.trim()
+      || $("np-proxy-port").value.trim() || $("np-proxy-user").value.trim();
+    if (!ptype && _pxFilled) {
+      // Host/port typed but type left "No Proxy": never silently
+      // create a direct profile the user thinks is proxied.
+      toast("Proxy host/port filled but type is \"No Proxy\" — pick a proxy type, or clear the host/port for a direct profile", "error");
+      markInvalid($("np-proxy-type"));
+      return;
+    }
+    if (ptype) {
+      const host = $("np-proxy-host").value.trim();
+      const port = parseInt($("np-proxy-port").value, 10);
+      if (!host || !(port >= 1 && port <= 65535)) {
+        toast("Custom proxy needs host and port", "error");
+        return;
+      }
+      payload.custom_proxy = {
+        type: ptype, host, port,
+        username: $("np-proxy-user").value.trim() || null,
+        ip_checker: $("np-px-ipchecker").value || null,
+        change_ip_url: $("np-px-changeurl").value.trim() || null,
+        save_name: $("np-px-name").value.trim() || null,
+        password: $("np-proxy-pass").value || null,
+      };
+    }
+  }
   const tabs = $("np-tabs").value.split("\n").map(s => s.trim()).filter(Boolean);
   if (tabs.length) payload.startup_urls = tabs;
+  if (window.__creatingProfile) return;
+  window.__creatingProfile = true;
+  const _submitBtn = e.target.querySelector('[type="submit"]');
+  if (_submitBtn) _submitBtn.disabled = true;
   try {
     await api.createProfile(payload);
     toast(`Profile "${name}" created`, "success");
@@ -1167,6 +1710,9 @@ if ($("form-new-page")) $("form-new-page").addEventListener("submit", async (e) 
     await refreshProfiles();
   } catch (err) {
     toast("Create failed: " + (err.message || err), "error");
+  } finally {
+    window.__creatingProfile = false;
+    if (_submitBtn) _submitBtn.disabled = false;
   }
 });
 async function renderExtensionsList(profileName) {
@@ -1261,15 +1807,20 @@ async function renderRpaActivities() {
   }
 }
 
-function populateRpaRun() {
+function populateRpaRun(selectedId) {
   // Fills only the Run form's recipe select; the shared profile select
   // (#rpa-profile) is owned by rpaProfileOptions() in the Phase 7 block.
-  $("rpa-recipe").innerHTML = `<option value="">Loading…</option>`;
-  api.rpaRecipes().then(recipes => {
+  // Returns a promise; selection is applied AFTER options land, so a
+  // slow fetch can never overwrite the recipe the user clicked.
+  const sel = $("rpa-recipe");
+  const keep = selectedId || sel.value;
+  sel.innerHTML = `<option value="">Loading…</option>`;
+  return api.rpaRecipes().then(recipes => {
     const list = Array.isArray(recipes) ? recipes : Object.values(recipes);
-    $("rpa-recipe").innerHTML = list.map(r =>
+    sel.innerHTML = list.map(r =>
       `<option value="${esc(r.id || r.name)}">${esc(r.name || r.id)}</option>`).join("");
-  }).catch(() => { $("rpa-recipe").innerHTML = `<option value="">No recipes</option>`; });
+    if (keep && [...sel.options].some(o => o.value === keep)) sel.value = keep;
+  }).catch(() => { sel.innerHTML = `<option value="">No recipes</option>`; });
 }
 
 /* ---------------- Workflow Builder (AdsPower-style) ---------------- */
@@ -1389,11 +1940,13 @@ function updateWfJson() {
     name: $("wf-name").value || "Untitled",
     engine: "rpaforge",
     steps: wfSteps.map(s => {
-      const t = typeMap[s.name] || "click";
+      const t = typeMap[s.name];
+      if (!t) return { type: "unknown", activity: s.name, params: { ...s.params } };
       const pm = paramMap[t] || {};
       const step = { type: t };
       for (const [uiKey, stepKey] of Object.entries(pm)) {
-        if (s.params[uiKey]) step[stepKey] = s.params[uiKey];
+        // Empty params stay visible in the JSON instead of vanishing.
+        step[stepKey] = s.params[uiKey] || "";
       }
       return step;
     }),
@@ -1401,12 +1954,35 @@ function updateWfJson() {
   $("wf-json").value = JSON.stringify(recipe, null, 2);
 }
 
+const WF_KNOWN = ["Navigate To","Click","Input Text","Get Text",
+  "Wait For Element","Screenshot","Execute JavaScript","Select Option",
+  "Check Checkbox","Upload File","Handle Dialog","Get Attribute",
+  "Scroll To","Hover","Press Key"];
+function wfProblems() {
+  const problems = [];
+  const required = { "Navigate To": ["url"], "Click": ["selector"],
+    "Input Text": ["selector", "text"], "Get Text": ["selector"],
+    "Wait For Element": ["selector"], "Execute JavaScript": ["script"],
+    "Select Option": ["selector", "value"], "Check Checkbox": ["selector"],
+    "Upload File": ["selector", "file"], "Get Attribute": ["selector", "attribute"],
+    "Scroll To": ["selector"], "Hover": ["selector"], "Press Key": ["key"] };
+  wfSteps.forEach((st, i) => {
+    if (!WF_KNOWN.includes(st.name))
+      problems.push(`step ${i + 1}: unknown activity "${st.name}" (no step type mapping)`);
+    for (const k of (required[st.name] || []))
+      if (!String(st.params[k] || "").trim())
+        problems.push(`step ${i + 1} (${st.name}): "${k}" is empty`);
+  });
+  return problems;
+}
 let _wfInitDone = false;
 function initWorkflowBuilder() {
   if (_wfInitDone) return;
   _wfInitDone = true;
   const newBtn = $("rpa-new-workflow");
   if (newBtn) newBtn.addEventListener("click", openWorkflowBuilder);
+  const nameInput = $("wf-name");
+  if (nameInput) nameInput.addEventListener("input", updateWfJson);
   
   const addBtn = $("wf-add-step");
   if (addBtn) addBtn.addEventListener("click", () => {
@@ -1426,8 +2002,12 @@ function initWorkflowBuilder() {
     const name = $("wf-name").value.trim();
     if (!name) { toast("Enter a workflow name", "error"); return; }
     if (wfSteps.length === 0) { toast("Add at least one step", "error"); return; }
+    updateWfJson();  // name/params typed since last render must count
+    const problems = wfProblems();
+    if (problems.length) { toast("Fix first: " + problems.join("; "), "error"); return; }
     try {
       const recipe = JSON.parse($("wf-json").value);
+      recipe.name = name;
       await req("POST", "/api/rpa/recipes", JSON.stringify(recipe));
       toast(`Workflow "${name}" saved.`, "success");
       closeModal($("modal-workflow"));
@@ -1439,6 +2019,9 @@ function initWorkflowBuilder() {
   
   const expBtn = $("wf-export-btn");
   if (expBtn) expBtn.addEventListener("click", () => {
+    updateWfJson();
+    const problems = wfProblems();
+    if (problems.length) { toast("Fix first: " + problems.join("; "), "error"); return; }
     const blob = new Blob([$("wf-json").value], { type: "application/json" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
@@ -1458,8 +2041,8 @@ function initWorkflowBuilder() {
       try {
         const text = await f.text();
         const recipe = JSON.parse(text);
-        if (!recipe.name || !Array.isArray(recipe.steps)) {
-          throw new Error("Invalid workflow JSON");
+        if (!recipe.name || !(Array.isArray(recipe.steps) || Array.isArray(recipe.flow))) {
+          throw new Error("Invalid workflow JSON (needs name + steps or flow)");
         }
         await req("POST", "/api/rpa/recipes", JSON.stringify(recipe));
         toast(`Workflow "${recipe.name}" imported.`, "success");
@@ -1487,6 +2070,25 @@ async function onRpaRun(e) {
     await renderRpaJobs(await api.rpaJobs());
   } catch (err) { toast("Run failed: " + (err.message || err), "error"); }
 }
+
+if ($("btn-rpa-data-upload")) $("btn-rpa-data-upload").addEventListener("click", () =>
+  $("rpa-data-file").click());
+if ($("rpa-data-file")) $("rpa-data-file").addEventListener("change", async (e) => {
+  const f = e.target.files[0];
+  if (!f) return;
+  const fd = new FormData();
+  fd.append("file", f);
+  try {
+    const r = await fetch("/api/rpa/data-upload", { method: "POST", body: fd });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.error || r.status);
+    $("rpa-data").value = data.path;
+    toast(`Data file uploaded: ${data.name} (${data.bytes} bytes).`, "success");
+  } catch (err) {
+    toast("Upload failed: " + (err.message || err), "error");
+  }
+  e.target.value = "";
+});
 
 /* ---------------- Activity log UI ---------------- */
 if ($("nav-activity")) $("nav-activity").addEventListener("click", () => {
@@ -1625,9 +2227,14 @@ if ($("form-user-new")) $("form-user-new").addEventListener("submit", async (e) 
 });
 
 function renderAll() {
-  renderTags();
-  renderStats();
-  renderTable();
+  // Isolated steps: a throw in tags/stats must never block the table.
+  // Returns false if any step failed so the caller does NOT record
+  // the signature as rendered (that wedged the list stale).
+  let ok = true;
+  for (const step of [renderTags, renderStats, renderTable]) {
+    try { step(); } catch (err) { ok = false; console.error("render step failed:", err); }
+  }
+  return ok;
 }
 
 /* ---------------- Actions ---------------- */
@@ -1635,11 +2242,12 @@ async function onAction(name, act, evt) {
   // Prevent double-clicks on launch - disable button immediately.
   const btn = evt && evt.target ? evt.target.closest("button") : null;
   if (act === "launch") {
-    if (onAction._launching) return;
-    onAction._launching = true;
+    onAction._launching = onAction._launching || new Set();
+    if (onAction._launching.has(name)) return;
+    onAction._launching.add(name);
     if (btn) { btn.disabled = true; }
     setTimeout(() => {
-      onAction._launching = false;
+      onAction._launching.delete(name);
       if (btn) { btn.disabled = false; }
     }, 5000);
   }
@@ -1696,7 +2304,7 @@ function showRowMenu(name, evt) {
     const t = (evt && evt.target && evt.target.closest) ? evt.target.closest("button") : null;
     if (t) {
       const rect = t.getBoundingClientRect();
-      top = Math.min(rect.bottom + 4, window.innerHeight - 320);
+      top = Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 320));
       left = Math.max(rect.right - 200, 8);
     }
   } catch {}
@@ -1815,7 +2423,13 @@ async function renderAnalytics() {
     body.innerHTML = `<div class="ps-empty"><div>Failed to load analytics: ${esc(e.message || e)}</div></div>`;
     return;
   }
-  const s = d.sessions, t = d.trust || {}, g = d.gmail;
+  d = d || {};
+  d.profiles = d.profiles || {}; d.disk = d.disk || {};
+  d.groups = d.groups || {}; d.proxies = d.proxies || {};
+  d.issue_count = d.issue_count || 0;
+  const s = d.sessions || {}, t = d.trust || {};
+  const g = d.gmail || { logged_in: 0, pct: 0, total: 0 };
+  g.logged_in = g.logged_in || 0; g.pct = g.pct || 0; g.total = g.total || 0;
   const sTotal = d.profiles.total || 1;
   const donut = _donut([
     { val: s.healthy || 0, color: "#3ddc84", label: "Healthy" },
@@ -1846,26 +2460,31 @@ async function renderAnalytics() {
       <div><div class="ps-an-act-t">${esc(a.action || "")}${a.target ? ` <span class="ps-an-act-tg">${esc(a.target)}</span>` : ""}</div>
       <div class="ps-an-act-s">${esc(a.user || "")} · ${esc(dt)}${a.detail ? " · " + esc(String(a.detail).slice(0, 80)) : ""}</div></div></div>`;
   }).join("");
-  const groupsTop = (d.groups.top || []).map(x => ({ label: x.name, val: x.count }));
+  const groupsTop = ((d.groups && d.groups.top) || []).map(x => ({ label: x.name, val: x.count }));
+  const relayLines = (d.relays || []).map(r =>
+    `<div class="ps-an-issue"><span class="ps-an-issue-ic">${r.verdict === "proxy OK" ? "&#9989;" : "&#9888;"}</span>` +
+    `<span class="ps-an-issue-name">${esc(r.profile)}</span>` +
+    `<span class="ps-an-issue-d">proxy ${esc(r.upstream || "")}: ${esc(r.verdict)}</span></div>`).join("");
   const engines = Object.entries(d.engines || {}).map(([k, v]) => ({ label: k, val: v }));
   const tb = t.buckets || {};
   body.innerHTML = `
+  <div class="ps-an-sub" style="margin-bottom:8px">As of ${d.as_of ? new Date(d.as_of * 1000).toLocaleTimeString() : "now"}${d.cached ? " (cached snapshot; running/relay counts refreshed)" : ""} · <button type="button" class="ps-btn ghost sm" id="btn-storage-diag">Storage diagnostic</button> <span id="storage-diag-out"></span></div>
   <div class="ps-an-hero">
     <div class="ps-an-card hero1"><div class="ps-an-ic">&#128101;</div>
-      <div><div class="ps-an-v">${d.profiles.total}</div><div class="ps-an-k">Total Profiles</div>
-      <div class="ps-an-sub">${d.profiles.running} running · ${d.profiles.stopped} stopped</div></div></div>
+      <div><div class="ps-an-v">${d.profiles.total || 0}</div><div class="ps-an-k">Total Profiles</div>
+      <div class="ps-an-sub">${d.profiles.running || 0} running · ${d.profiles.starting || 0} starting · ${d.profiles.failed || 0} failed · ${d.profiles.stopped || 0} stopped</div></div></div>
     <div class="ps-an-card hero2"><div class="ps-an-ic">&#9993;</div>
       <div><div class="ps-an-v">${g.logged_in}</div><div class="ps-an-k">Gmail Logged In</div>
       <div class="ps-an-sub">${g.pct}% of fleet</div></div></div>
     <div class="ps-an-card hero3"><div class="ps-an-ic">&#128737;</div>
-      <div><div class="ps-an-v">${trustAvg}</div><div class="ps-an-k">Avg Trust Score</div>
-      <div class="ps-an-sub">${t.scored || 0} profiles scored</div></div></div>
+      <div><div class="ps-an-v">${t.avg == null ? "—" : trustAvg}</div><div class="ps-an-k">Avg Trust (consistency)</div>
+      <div class="ps-an-sub">${t.scored || 0} of ${t.total != null ? t.total : d.profiles.total} scored · identity consistency only, not site trust</div></div></div>
     <div class="ps-an-card ${d.issue_count ? "hero-warn" : "hero-ok"}"><div class="ps-an-ic">${d.issue_count ? "&#9888;" : "&#9989;"}</div>
       <div><div class="ps-an-v">${d.issue_count}</div><div class="ps-an-k">Issues</div>
       <div class="ps-an-sub">${d.issue_count ? "need attention" : "all clear"}</div></div></div>
     <div class="ps-an-card hero5"><div class="ps-an-ic">&#128190;</div>
-      <div><div class="ps-an-v">${d.disk.total_mb}<small> MB</small></div><div class="ps-an-k">Disk Used</div>
-      <div class="ps-an-sub">avg ${d.disk.avg_mb} MB / profile</div></div></div>
+      <div><div class="ps-an-v">${d.disk.total_mb || 0}<small> MB</small></div><div class="ps-an-k">Disk Used</div>
+      <div class="ps-an-sub">avg ${d.disk.avg_mb || 0} MB / profile</div></div></div>
   </div>
   <div class="ps-an-donuts">
     <div class="ps-an-panel center"><h3>Session Health</h3>${donut}
@@ -1877,16 +2496,32 @@ async function renderAnalytics() {
   </div>
   <div class="ps-an-cols">
     <div class="ps-an-panel"><h3>Top Groups</h3>${groupsTop.length ? _hbars(groupsTop) : '<div class="ps-an-sub">No groups yet</div>'}
-      <div class="ps-an-sub" style="margin-top:8px">${d.groups.total} groups · ${d.proxies.total} proxies</div></div>
+      <div class="ps-an-sub" style="margin-top:8px">${d.groups.total || 0} groups · ${d.proxies.total || 0} proxies</div></div>
     <div class="ps-an-panel"><h3>Engines</h3>${engines.length ? _hbars(engines) : '<div class="ps-an-sub">—</div>'}</div>
   </div>
   <div class="ps-an-cols">
     <div class="ps-an-panel"><h3>Recent Activity</h3><div class="ps-an-feed">${acts || '<div class="ps-an-sub">No activity yet</div>'}</div></div>
     <div class="ps-an-panel"><h3>Issues ${d.issue_count ? `(${d.issue_count})` : ""}</h3>
-      ${issues || '<div class="ps-an-sub">No issues — sab theek hai ✓</div>'}</div>
+      ${issues || '<div class="ps-an-sub">No issues — sab theek hai ✓</div>'}
+      ${relayLines ? `<h3 style="margin-top:12px">Proxy relays</h3>${relayLines}` : ""}</div>
   </div>`;
 }
 if ($("analytics-refresh")) $("analytics-refresh").addEventListener("click", renderAnalytics);
+document.addEventListener("click", async (e) => {
+  if (!e.target || e.target.id !== "btn-storage-diag") return;
+  const out = $("storage-diag-out");
+  out.textContent = "checking…";
+  try {
+    const d = await req("GET", "/api/profiles/storage-diagnostic");
+    const orphans = d.orphan_dirs || [];
+    const missing = d.missing_dirs || [];
+    out.textContent = `${d.profiles_total} profile(s): ${orphans.length} orphan dir(s), ${missing.length} missing dir(s)` +
+      (orphans.length ? " · orphans: " + orphans.slice(0, 5).map(o => o.name || o).join(", ") : "") +
+      (missing.length ? " · missing: " + missing.slice(0, 5).join(", ") : "");
+  } catch (err) {
+    out.textContent = "diagnostic failed: " + (err.message || err);
+  }
+});
 
 /* ---------------- Proxy Scraper page ---------------- */
 const scraperState = { proxies: [], checking: false };
@@ -1903,7 +2538,9 @@ function renderScraperTable() {
     <th>Feed latency</th><th>Health</th><th></th></tr></thead><tbody>` +
     rows.map((p, i) => {
       const h = p.check
-        ? (p.check.ok
+        ? (p.check.checking
+            ? `<span class="ps-dim">… checking</span>`
+            : p.check.ok
             ? `<span class="ps-ok">✓ ${p.check.latency_ms ?? "?"}ms${p.check.exit_ip ? " · " + esc(p.check.exit_ip) : ""}</span>`
             : `<span class="ps-err">✗ ${esc((p.check.error || "failed").slice(0, 40))}</span>`)
         : `<span class="ps-dim">—</span>`;
@@ -1920,6 +2557,15 @@ function renderScraperTable() {
     b.addEventListener("click", () => scraperCheckOne(parseInt(b.dataset.scCheck, 10))));
 }
 
+function updateScraperButtons() {
+  const any = scraperState.proxies.length > 0;
+  const working = scraperState.proxies.some(p => p.check && p.check.ok && !p.check.error);
+  if ($("scraper-check-all")) $("scraper-check-all").disabled = !any;
+  if ($("scraper-copy-fetched")) $("scraper-copy-fetched").disabled = !any;
+  // Save / copy-working only once a check actually proved one works.
+  if ($("scraper-save")) $("scraper-save").disabled = !working;
+  if ($("scraper-copy-working2")) $("scraper-copy-working2").disabled = !working;
+}
 async function scraperCheckOne(i) {
   const p = scraperState.proxies[i];
   if (!p) return;
@@ -1931,6 +2577,7 @@ async function scraperCheckOne(i) {
     p.check = { ok: false, error: e.message || String(e) };
   }
   renderScraperTable();
+  updateScraperButtons();
 }
 
 async function scraperCheckAll() {
@@ -1943,6 +2590,8 @@ async function scraperCheckAll() {
     while (queue.length) {
       const i = queue.shift();
       const p = scraperState.proxies[i];
+      p.check = { checking: true };
+      renderScraperTable();
       try {
         p.check = await api.scraperCheck({ host: p.host, port: p.port, type: p.type });
       } catch (e) {
@@ -1953,7 +2602,7 @@ async function scraperCheckAll() {
   });
   await Promise.all(workers);
   scraperState.checking = false;
-  $("scraper-check-all").disabled = false;
+  updateScraperButtons();
   const ok = scraperState.proxies.filter(p => p.check && p.check.ok).length;
   toast(`Checked ${scraperState.proxies.length}: ${ok} working`, ok ? "success" : "info");
 }
@@ -1963,11 +2612,14 @@ function scraperFilters() {
   if ($("sf-http").checked) types.push("http");
   if ($("sf-socks5").checked) types.push("socks5");
   if ($("sf-socks4").checked) types.push("socks4");
-  const countries = ($("sf-countries").value || "").split(",")
-    .map(s => s.trim().toUpperCase()).filter(s => /^[A-Z]{2}$/.test(s));
+  const rawCountries = ($("sf-countries").value || "").split(",")
+    .map(s => s.trim().toUpperCase()).filter(Boolean);
+  const countries = rawCountries.filter(s => /^[A-Z]{2}$/.test(s));
+  const invalidCountries = rawCountries.filter(s => !/^[A-Z]{2}$/.test(s));
   return {
     limit: Math.max(1, Math.min(parseInt($("scraper-limit").value || "20", 10), 500)),
-    types: types.length ? types : null,
+    types,
+    invalidCountries,
     countries: countries.length ? countries : null,
     anonymity: $("sf-anonymity").value || "",
     google_only: $("sf-google").checked,
@@ -1981,10 +2633,10 @@ async function scraperLoadStats() {
   if (!el) return;
   try {
     const s = await api.scraperStats();
-    el.innerHTML = `<b>${s.total}</b> proxies in hourly feed · ` +
-      `<b>${s.google_verified}</b> Google-verified · ` +
-      Object.entries(s.types || {}).map(([k, v]) => `${k}: <b>${v}</b>`).join(" · ") +
-      ` · ${s.countries.length} countries`;
+    el.innerHTML = `<b>${s.total || 0}</b> proxies in hourly feed · ` +
+      `<b>${s.google_verified || 0}</b> Google-verified · ` +
+      Object.entries(s.types || {}).map(([k, v]) => `${esc(k)}: <b>${v}</b>`).join(" · ") +
+      ` · ${(s.countries || []).length} countries`;
   } catch (e) {
     el.innerHTML = `<span class="ps-dim">Feed stats unavailable</span>`;
   }
@@ -2000,11 +2652,18 @@ function fallbackCopy(t, done) {
   const ta = document.createElement("textarea");
   ta.value = t; ta.style.position = "fixed"; ta.style.opacity = "0";
   document.body.appendChild(ta); ta.select();
-  try { document.execCommand("copy"); done(); } catch (e) { toast("Copy failed", "error"); }
+  let okCopy = false;
+  try { okCopy = document.execCommand("copy"); } catch (e) { okCopy = false; }
+  if (okCopy) done(); else toast("Copy failed — select and copy manually", "error");
   document.body.removeChild(ta);
 }
 function proxyLine(p) {
-  return `${p.type || "http"}://${p.host}:${p.port}`;
+  const user = p.username || p.user || "";
+  const pass = p.password || p.pass || "";
+  const cred = user
+    ? encodeURIComponent(user) + (pass ? ":" + encodeURIComponent(pass) : "") + "@"
+    : "";
+  return `${p.type || "http"}://${cred}${p.host}:${p.port}`;
 }
 
 // ---- Bulk test ----
@@ -2030,18 +2689,23 @@ function renderBulkResults() {
 if ($("bulk-test-btn")) $("bulk-test-btn").addEventListener("click", async () => {
   const lines = ($("bulk-ta").value || "").split("\n").map(s => s.trim()).filter(Boolean);
   if (!lines.length) { toast("Pehle proxy list paste karo", "error"); return; }
-  $("bulk-status").textContent = `Testing ${lines.length}…`;
+  const truncated = lines.length > 500;
+  if (truncated)
+    toast(`Only the first 500 of ${lines.length} lines will be tested`, "info");
+  setText("bulk-status", truncated
+    ? `Testing first 500 of ${lines.length}…` : `Testing ${lines.length}…`);
   $("bulk-test-btn").disabled = true;
   try {
     const d = await api.scraperBulkCheck(lines.slice(0, 500), 10);
     bulkState.results = d.results || [];
     renderBulkResults();
-    $("bulk-status").textContent = `${d.working}/${d.total} working`;
+    setText("bulk-status", `${d.working}/${d.total} working`
+      + (truncated ? ` (first 500 of ${lines.length} lines tested)` : ""));
     $("bulk-copy-working").disabled = !d.working;
     $("bulk-copy-all").disabled = !bulkState.results.length;
     toast(`${d.working}/${d.total} working`, d.working ? "success" : "error");
   } catch (e) {
-    $("bulk-status").textContent = "Failed: " + (e.message || e);
+    setText("bulk-status", "Failed: " + (e.message || e));
   } finally {
     $("bulk-test-btn").disabled = false;
   }
@@ -2062,18 +2726,25 @@ if ($("scraper-copy-working2")) $("scraper-copy-working2").addEventListener("cli
 });
 if ($("scraper-fetch")) $("scraper-fetch").addEventListener("click", async () => {
   const filters = scraperFilters();
-  $("scraper-body").innerHTML = `<div class="ps-empty"><div>Fetching verified proxies…</div></div>`;
+  if (!filters.types.length) {
+    toast("Select at least one proxy type (none selected ≠ all types)", "error");
+    return;
+  }
+  if (filters.invalidCountries.length) {
+    toast("Invalid country code(s): " + filters.invalidCountries.join(", ")
+      + " — use 2-letter codes like US, DE", "error");
+    return;
+  }
+  delete filters.invalidCountries;
+  setHtml("scraper-body", `<div class="ps-empty"><div>Fetching verified proxies…</div></div>`);
   try {
     const d = await api.scraperFetch(filters);
     scraperState.proxies = (d.proxies || []).map(p => ({ ...p, check: null }));
     renderScraperTable();
-    $("scraper-check-all").disabled = !scraperState.proxies.length;
-    $("scraper-save").disabled = !scraperState.proxies.length;
-    $("scraper-copy-fetched").disabled = !scraperState.proxies.length;
-    $("scraper-copy-working2").disabled = !scraperState.proxies.length;
+    updateScraperButtons();
     toast(`Fetched ${scraperState.proxies.length} proxies`, "success");
   } catch (e) {
-    $("scraper-body").innerHTML = `<div class="ps-empty"><div>Fetch failed: ${esc(e.message || e)}</div></div>`;
+    setHtml("scraper-body", `<div class="ps-empty"><div>Fetch failed: ${esc(e.message || e)}</div></div>`);
   }
 });
 if ($("scraper-check-all")) $("scraper-check-all").addEventListener("click", scraperCheckAll);
@@ -2098,8 +2769,17 @@ let refreshing = false;
 function profilesSignature() {
   const rows = state.profiles.map(p => [
     p.name, p.status || "", p.client_tag || "", p.group_name || "",
+    p.error || "", JSON.stringify(p.identity_health || null),
+    p.remark || "", p.proxy_label || "", p.last_used || "",
+    JSON.stringify(p.tags || []), p.platform_acct || "",
+    p.held_by || "",
   ].join("\u0001"));
-  return JSON.stringify([state.total, state.tag_counts, rows]);
+  return JSON.stringify([
+    state.total, state.total_pages, state.page, state.page_size,
+    state.query, state.tag, state.multiTag, state.group,
+    state.tag_counts, state.multi_tag_counts, state.aggregates,
+    [...state.selected].sort(), rows,
+  ]);
 }
 
 /* Skeleton rows shown in the profiles table until the first data lands
@@ -2111,35 +2791,99 @@ function renderProfilesSkeleton() {
   body.innerHTML = row.repeat(4);
 }
 
+function renderProfilesError(message) {
+  // First load failed/hung: show the error + retry, never skeleton
+  // forever (Dec 12 regression).
+  const body = $("profiles-body");
+  if (!body) return;
+  body.innerHTML = `<tr><td colspan="11"><div class="ps-empty">
+    Profiles load nahi hue: ${esc(message || "backend error")}<br>
+    <button class="ps-btn primary sm" id="profiles-retry" style="margin-top:8px">Retry</button>
+    </div></td></tr>`;
+  const btn = $("profiles-retry");
+  if (btn) btn.addEventListener("click", () => {
+    refreshProfiles._sig = null;
+    renderProfilesSkeleton();
+    refreshProfiles();
+  });
+}
+
 async function refreshProfiles() {
-  if (refreshing) return;
+  if (refreshing) {
+    // Never drop a refresh requested mid-flight (search/tag/group
+    // change): queue one trailing run and resolve after it.
+    if (!refreshProfiles._pendingPromise) {
+      refreshProfiles._pendingPromise = new Promise(resolve => {
+        refreshProfiles._pendingResolve = resolve;
+      });
+    }
+    return refreshProfiles._pendingPromise;
+  }
   refreshing = true;
   try {
-    const data = await api.listProfiles({
-      page: state.page,
-      page_size: state.page_size,
-      search: state.query,
-      group: state.group === "__ungrouped__" ? "" : state.group,
-      tag: state.tag || "",
-    });
+    await refreshProfilesOnce();
+  } finally {
+    refreshing = false;
+    if (refreshProfiles._pendingPromise) {
+      const resolve = refreshProfiles._pendingResolve;
+      refreshProfiles._pendingPromise = null;
+      refreshProfiles._pendingResolve = null;
+      refreshProfiles().then(resolve, resolve);
+    }
+  }
+}
+
+async function refreshProfilesOnce() {
+  try {
+    let data = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      data = await api.listProfiles({
+        page: state.page,
+        page_size: state.page_size,
+        search: state.query,
+        group: state.group,
+        tag: state.tag || "",
+        multi_tag: state.multiTag || "",
+      });
+      const tp = data.total_pages || 1;
+      if (state.page > tp) {
+        // Clamp AND refetch — clamping alone showed an empty page.
+        state.page = Math.max(1, tp);
+        continue;
+      }
+      break;
+    }
     state.profiles = data.profiles || [];
     state.total = data.total || 0;
     state.total_pages = data.total_pages || 1;
     state.tag_counts = data.tag_counts || {};
-    if (state.page > state.total_pages) state.page = Math.max(1, state.total_pages);
+    state.multi_tag_counts = data.multi_tag_counts || {};
+    state.aggregates = data.aggregates || null;
     setConn(true);
   } catch (e) {
     setConn(false);
-    // Only toast on the first failure of a quiet stretch to avoid spam every 5s.
     if (!refreshProfiles._failed) toast("Cannot reach backend: " + (e.message || e), "error");
     refreshProfiles._failed = true;
+    if (!refreshProfiles._loadedOnce)
+      renderProfilesError(e.message || e);
     return;
-  } finally { refreshing = false; }
+  }
   refreshProfiles._failed = false;
   const sig = profilesSignature();
-  if (sig === refreshProfiles._sig) return; // nothing changed — skip re-render
-  refreshProfiles._sig = sig;
-  renderAll(); // preserves search text + selected tag (both live in state)
+  if (sig === refreshProfiles._sig && refreshProfiles._loadedOnce)
+    return; // nothing changed — skip re-render
+  let rendered = false;
+  try {
+    rendered = renderAll();
+  } catch (e) {
+    refreshProfiles._sig = null;
+    renderProfilesError("render error: " + (e.message || e));
+    return;
+  }
+  // Only record the signature when every render step succeeded;
+  // otherwise the next refresh retries instead of wedging stale.
+  refreshProfiles._sig = rendered ? sig : null;
+  refreshProfiles._loadedOnce = true;
 }
 
 async function refreshGroups() {
@@ -2165,8 +2909,8 @@ function setConn(up) {
   const foot = $("conn-foot");
   foot.classList.toggle("live", up);
   foot.classList.toggle("down", !up);
-  $("conn-label").textContent = up ? "Backend online" : "Backend offline";
-  $("refresh-note").textContent = up ? "auto-refresh 5s" : "";
+  setText("conn-label", up ? "Backend online" : "Backend offline");
+  setText("refresh-note", up ? "auto-refresh 5s" : "");
 }
 
 function autoRefresh() {
@@ -2181,21 +2925,81 @@ function autoRefresh() {
 setInterval(autoRefresh, 5000);
 
 /* ---------------- Modals ---------------- */
+let _modalSeq = 0;
 function openModal(id) {
-  $(id).hidden = false;
-  const first = $(id).querySelector("input[type=text], select");
+  const el = $(id);
+  if (!el) return;
+  el.hidden = false;
+  el.dataset.openSeq = String(++_modalSeq);
+  const first = el.querySelector("input[type=text], select");
   if (first) setTimeout(() => first.focus(), 50);
 }
 function closeModal(el) {
   const bd = el.closest(".ps-overlay");
   if (bd) bd.hidden = true;
 }
+function editFormDirty() {
+  try {
+    if (!window.__editInitial) return false;
+    return JSON.stringify(collectEditPayload())
+      !== JSON.stringify(window.__editInitial);
+  } catch { return false; }
+}
+async function closeOverlayGuarded(bd) {
+  // Backdrop/Escape must not silently discard unsaved edit input.
+  if (bd.id === "modal-edit" && editFormDirty()) {
+    const discard = await psConfirm({
+      title: "Discard unsaved changes?",
+      body: "The edit form has changes that have not been saved.",
+      confirmLabel: "Discard", danger: true,
+    });
+    if (!discard) return;
+  }
+  bd.hidden = true;
+}
 document.querySelectorAll("[data-close]").forEach(b =>
   b.addEventListener("click", () => closeModal(b)));
 document.querySelectorAll(".ps-overlay").forEach(bd =>
-  bd.addEventListener("mousedown", (e) => { if (e.target === bd) bd.hidden = true; }));
+  bd.addEventListener("mousedown", (e) => {
+    if (e.target === bd && bd.id !== "modal-confirm") closeOverlayGuarded(bd);
+  }));
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") document.querySelectorAll(".ps-overlay").forEach(bd => bd.hidden = true);
+  if (e.key !== "Escape") return;
+  if (_confirmSettle) return;  // confirm handler settles only itself
+  const menu = $("row-menu");
+  if (menu && !menu.hidden) {
+    menu.hidden = true; e.stopImmediatePropagation(); return;
+  }
+  // Close only the topmost overlay, never the whole stack.
+  const open = [...document.querySelectorAll(".ps-overlay:not([hidden])")]
+    .sort((a, b) => (+a.dataset.openSeq || 0) - (+b.dataset.openSeq || 0));
+  const top = open[open.length - 1];
+  if (top) {
+    // The guarded close may open the confirm dialog synchronously;
+    // this same keypress must not then settle it via the confirm
+    // Escape handler registered below.
+    e.stopImmediatePropagation();
+    closeOverlayGuarded(top);
+  }
+});
+/* Enter routing (M5): fields whose Enter must not submit the form. */
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Enter") return;
+  const id = e.target && e.target.id;
+  if (id === "sync-nav-url") {
+    e.preventDefault(); $("btn-sync-nav")?.click();
+  } else if (id === "rpa-inspect-url") {
+    e.preventDefault(); $("btn-rpa-inspect")?.click();
+  } else if (id === "migrate-live-key") {
+    e.preventDefault(); $("btn-migrate-connect")?.click();
+  } else if (e.target.closest
+      && e.target.closest("#form-new-page, #form-edit")
+      && e.target.matches("input[type=text], input[type=password],"
+        + " input[type=number], input[type=url], input[type=email],"
+        + " input[type=tel], input[type=search]")) {
+    // Stray Enter in create/edit must not submit half-filled forms.
+    e.preventDefault();
+  }
 });
 
 /* ---------------- Confirm dialog ----------------
@@ -2252,6 +3056,7 @@ async function loadProxyOptions(selId, keepOption) {
 /* ---------------- Bulk import ---------------- */
 if ($("form-bulk")) $("form-bulk").addEventListener("submit", async (e) => {
   e.preventDefault();
+  if (window.__bulkImporting) return;
   const file = $("bulk-file").files[0];
   if (!file) { toast("Choose a file first.", "error"); return; }
   const tag = $("bulk-tag").value.trim();
@@ -2259,6 +3064,9 @@ if ($("form-bulk")) $("form-bulk").addEventListener("submit", async (e) => {
   box.hidden = false;
   box.innerHTML = "Importing&hellip;";
   const isJson = file.name.toLowerCase().endsWith(".json");
+  window.__bulkImporting = true;
+  const _bulkBtn = e.target.querySelector('[type="submit"]');
+  if (_bulkBtn) _bulkBtn.disabled = true;
   try {
     let created, skipped, errors;
     if (isJson) {
@@ -2292,6 +3100,9 @@ if ($("form-bulk")) $("form-bulk").addEventListener("submit", async (e) => {
   } catch (err) {
     box.innerHTML = `<span class="err">Import failed: ${esc(err.message || err)}</span>`;
     toast("Import failed: " + (err.message || err), "error");
+  } finally {
+    window.__bulkImporting = false;
+    if (_bulkBtn) _bulkBtn.disabled = false;
   }
 });
 
@@ -2304,7 +3115,10 @@ function setMigrateMode(mode) {
     b.classList.toggle("active", b.dataset.val === mode));
   $("migrate-pane-file").hidden = mode !== "file";
   $("migrate-pane-live").hidden = mode !== "live";
-  $("btn-migrate-file-submit").hidden = mode !== "file";
+  $("migrate-pane-txt").hidden = mode !== "txt";
+  $("btn-migrate-file-submit").hidden = mode === "live";
+  $("btn-migrate-file-submit").textContent =
+    mode === "txt" ? "Import .txt session" : "Import";
 }
 
 if ($("migrate-mode")) $("migrate-mode").addEventListener("click", (e) => {
@@ -2375,11 +3189,49 @@ async function doLiveFullSessionImport() {
 if ($("btn-migrate-live-import")) $("btn-migrate-live-import").addEventListener(
   "click", doLiveFullSessionImport);
 
+async function doTxtSessionImport() {
+  const file = $("migrate-txt-file").files[0];
+  const box = $("migrate-txt-result");
+  if (!file) { toast("Choose the AdsPower .txt file first.", "error"); return; }
+  const btn = $("btn-migrate-file-submit");
+  btn.disabled = true;
+  box.hidden = false;
+  box.innerHTML = "Importing the .txt session&hellip;";
+  try {
+    const res = await api.migrateTxtSession(
+      file, $("migrate-txt-name").value.trim(),
+      $("migrate-txt-engine").value);
+    /* Counts-only display: whitelist numeric counters + the created
+       profile name; never render cookie/session values. */
+    const parts = [];
+    if (res.profile) parts.push(`Profile created: ${esc(res.profile)}`);
+    for (const key of ["cookies", "origins", "tabs", "created",
+                       "imported", "skipped", "errors"]) {
+      const v = res[key];
+      if (typeof v === "number") parts.push(`${key}: ${v}`);
+      else if (Array.isArray(v)) parts.push(`${key}: ${v.length}`);
+    }
+    box.innerHTML = `<span class="ok">${parts.join(" &middot; ") || "Import complete."}</span>`;
+    toast("AdsPower .txt session imported.", "success");
+    await refreshProfiles();
+  } catch (err) {
+    box.innerHTML = `<span class="err">Import failed: ${esc(err.message || err)}</span>`;
+    toast("Import failed: " + (err.message || err), "error");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 if ($("form-migrate")) $("form-migrate").addEventListener("submit", async (e) => {
   e.preventDefault();
   if (migrateMode === "live") { doLiveFullSessionImport(); return; }
+  if (migrateMode === "txt") { doTxtSessionImport(); return; }
+  if (window.__migrating) return;
   const file = $("migrate-file").files[0];
   if (!file) { toast("Choose a JSON export file first.", "error"); return; }
+  window.__migrating = true;
+  const _migBtn = $("btn-migrate-file-submit");
+  if (_migBtn) _migBtn.disabled = true;
   const source = $("migrate-source").value;
   const box = $("migrate-result");
   box.hidden = false;
@@ -2405,6 +3257,9 @@ if ($("form-migrate")) $("form-migrate").addEventListener("submit", async (e) =>
   } catch (err) {
     box.innerHTML = `<span class="err">Import failed: ${esc(err.message || err)}</span>`;
     toast("Import failed: " + (err.message || err), "error");
+  } finally {
+    window.__migrating = false;
+    if (_migBtn) _migBtn.disabled = false;
   }
 });
 
@@ -2417,6 +3272,7 @@ function openCookies(name) {
   $("ck-result").hidden = true;
   $("ck-result").innerHTML = "";
   $("ck-file").value = "";
+  if ($("ck-clear")) $("ck-clear").checked = false;
   openModal("modal-cookies");
 }
 
@@ -2457,33 +3313,82 @@ if ($("btn-ck-import")) $("btn-ck-import").addEventListener("click", async () =>
 
 /* ---------------- Warm-up modal ---------------- */
 let _warmupProfile = null;
+let _warmupScenarios = [];
+let _warmupPoll = null;
 
 async function openWarmup(name) {
-  _warmupProfile = name;
-  $("warmup-title").textContent = name;
-  $("warmup-status").innerHTML = `<div class="ps-empty">Loading scenarios&hellip;</div>`;
+  _warmupProfile = name || null;
+  $("warmup-title").textContent = name || "Warm up";
+  $("warmup-status").innerHTML = `<div class="ps-empty">Loading…</div>`;
   openModal("modal-warmup");
   try {
-    const scenarios = await api.warmupScenarios();
+    const [scenarios, profiles] = await Promise.all([
+      api.warmupScenarios(), loadPickerProfiles()]);
+    _warmupScenarios = scenarios;
     $("warmup-scenario").innerHTML = scenarios.map(s =>
       `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join("");
+    $("warmup-profile").innerHTML = (profiles || []).map(p =>
+      `<option value="${esc(p.name)}"${pickerBusy(p) ? " disabled" : ""}>${esc(p.name)} [${esc(p.engine || "camoufox")}]${pickerBusy(p) ? " (running)" : ""}</option>`).join("");
+    if (name) $("warmup-profile").value = name;
+    updateWarmupDesc();
     $("warmup-status").innerHTML = "";
   } catch (e) {
     $("warmup-status").innerHTML =
-      `<div class="ps-empty">Failed to load scenarios: ${esc(e.message || e)}</div>`;
+      `<div class="ps-empty">Failed to load: ${esc(e.message || e)}</div>`;
   }
+}
+function updateWarmupDesc() {
+  const s = _warmupScenarios.find(x => x.id === $("warmup-scenario").value);
+  $("warmup-scenario-desc").textContent = s ? s.description : "";
+}
+if ($("warmup-scenario")) $("warmup-scenario").addEventListener("change", updateWarmupDesc);
+if ($("nav-warmup")) $("nav-warmup").addEventListener("click", () => openWarmup(null));
+
+function renderWarmupResult(st) {
+  const box = $("warmup-status");
+  if (!st || st.status === "running") {
+    box.innerHTML = `<div class="ps-empty">Warm-up <b>running</b>… (headless browsing; result appears here)</div>`;
+    return;
+  }
+  const r = st.result || {};
+  const lines = [
+    `<b>${r.success ? "Done" : "Finished with errors"}</b> — ${esc(r.scenario_name || r.scenario || "")}`,
+    `Steps: ${r.steps_ok}/${r.steps_executed} ok · ${r.duration_sec}s · ${r.headless ? "headless" : "visible"}`,
+    `Backdated history seeded: ${r.history_seeded || 0} visit(s)`,
+  ];
+  for (const w of (r.warnings || [])) lines.push("⚠ " + esc(w));
+  for (const e of (r.errors || [])) lines.push("✗ " + esc(e));
+  box.innerHTML = `<div class="ps-empty" style="text-align:left">${lines.join("<br>")}</div>`;
 }
 
 if ($("form-warmup")) $("form-warmup").addEventListener("submit", async (e) => {
   e.preventDefault();
-  const name = _warmupProfile;
+  const name = $("warmup-profile").value || _warmupProfile;
   const scenario = $("warmup-scenario").value;
   const box = $("warmup-status");
-  box.innerHTML = `<div class="ps-empty">Warm-up started&hellip;</div>`;
+  if (!name) { toast("Pick a profile.", "error"); return; }
+  box.innerHTML = `<div class="ps-empty">Warm-up starting…</div>`;
   try {
-    const res = await api.warmupRun(name, scenario);
-    box.innerHTML = `<div class="ps-empty">Warm-up <b>started</b> for &ldquo;${esc(name)}&rdquo; (${esc(res.scenario || scenario)}). Check the server log for progress.</div>`;
+    await api.warmupRun(name, scenario,
+      $("warmup-headless").value === "1",
+      $("warmup-seed-history").checked);
     toast(`Warm-up started for "${name}".`, "success");
+    // Poll status and surface the real result (E14: was
+    // fire-and-forget with "check the server log").
+    clearInterval(_warmupPoll);
+    renderWarmupResult({ status: "running" });
+    _warmupPoll = setInterval(async () => {
+      try {
+        const st = await api.warmupStatus(name, scenario);
+        renderWarmupResult(st);
+        if (st.status !== "running") {
+          clearInterval(_warmupPoll);
+          refreshProfiles();
+        }
+      } catch {
+        clearInterval(_warmupPoll);
+      }
+    }, 3000);
   } catch (err) {
     box.innerHTML = `<span class="err">Warm-up failed to start: ${esc(err.message || err)}</span>`;
     toast("Warm-up failed to start: " + (err.message || err), "error");
@@ -2494,6 +3399,7 @@ if ($("form-warmup")) $("form-warmup").addEventListener("submit", async (e) => {
 
 // ================= Edit Profile =================
 async function openEdit(name, startTab) {
+  const _editGen = (window.__editGen = (window.__editGen || 0) + 1);
   $("edit-title").textContent = name;
   $("edit-name").value = name;
   // reset tabs (or jump to requested tab for menu shortcuts)
@@ -2506,9 +3412,11 @@ async function openEdit(name, startTab) {
   openModal("modal-edit");
   try {
     const prof = await api.getProfile(name);
+    if (_editGen !== window.__editGen) return;  // newer open owns the form
     fillEditForm(prof);
     renderExtensionsList(name);
   } catch (e) {
+    if (_editGen !== window.__editGen) return;
     toast(`Failed to load "${name}": ${e.message || e}`, "error");
     $("modal-edit").hidden = true;
   }
@@ -2522,7 +3430,14 @@ function fillEditForm(prof) {
   const osVal = fp.os || prof.os || "windows";
   document.querySelectorAll("#edit-os-pills .ps-os-pill").forEach(x =>
     x.classList.toggle("active", x.dataset.val === osVal));
-  $("edit-remark").value = prof.remark || prof.client_tag || "";
+  $("edit-remark").value = prof.remark || "";
+  $("edit-client-tag").value = prof.client_tag || "";
+  $("edit-multi-tags").value = (prof.tags || []).join(", ");
+  setHtml("edit-multi-tags-list", (prof.tags || []).map(t =>
+    `<span class="ps-tag">🏷 ${esc(t)}</span>`).join(" "));
+  $("edit-humanize").value =
+    (prof.fingerprint && prof.fingerprint.humanize === true) ? "1"
+    : (prof.fingerprint && prof.fingerprint.humanize === false) ? "0" : "";
   $("edit-cookie").value = prof.cookie_json || "";
   updateEditCounters();
   updateKernelNote();
@@ -2534,6 +3449,7 @@ function fillEditForm(prof) {
   gsel.value = prof.group_name || "";
   // proxy
   loadProxyOptions("edit-proxy").then(() => {
+    if ($("edit-name").value !== prof.name) return;  // stale fill
     const px = fp.proxy || {};
     const sel = $("edit-proxy");
     const cur = px.name || "";
@@ -2543,6 +3459,10 @@ function fillEditForm(prof) {
       sel.appendChild(opt);
     }
     sel.value = cur;
+    // Patch ONLY the proxy key of the snapshot — re-snapshotting the
+    // whole form here silently adopted any edit made meanwhile.
+    if (window.__editInitial)
+      window.__editInitial.proxy_name = collectEditPayload().proxy_name;
   });
   // reset proxy tabs to Custom mode (AdsPower default)
   document.querySelectorAll("#edit-proxy-mode .ps-seg-btn").forEach(b =>
@@ -2556,6 +3476,10 @@ function fillEditForm(prof) {
   $("edit-px-pass").value = "";
   $("edit-px-name").value = "";
   $("edit-px-result").textContent = "";
+  if ($("edit-px-result-saved")) $("edit-px-result-saved").textContent = "";
+  if ($("edit-px-ipchecker")) $("edit-px-ipchecker").value = "ip2location";
+  if ($("edit-px-changeurl")) $("edit-px-changeurl").value = "";
+  if ($("ext-file")) $("ext-file").value = "";
   // Show the profile's CURRENT proxy. A custom proxy lives only in
   // these fields (it has no saved-list name), so without this fill the
   // dialog wrongly suggests the profile has no proxy at all.
@@ -2567,7 +3491,8 @@ function fillEditForm(prof) {
     $("edit-px-user").value = curPx.username || "";
     $("edit-px-pass").value = curPx.password || "";
     $("edit-px-name").value = curPx.name || "";
-    if ($("edit-px-ipchecker")) $("edit-px-ipchecker").value = curPx.ip_checker || "";
+    if ($("edit-px-ipchecker") && curPx.ip_checker)
+      $("edit-px-ipchecker").value = curPx.ip_checker;
     if ($("edit-px-changeurl")) $("edit-px-changeurl").value = curPx.change_ip_url || "";
   } else if (curPx.name) {
     // Saved proxy: show the Saved tab so the dropdown selection (set
@@ -2610,12 +3535,15 @@ function fillEditForm(prof) {
       el.setAttribute("aria-checked", !!on);
     }
   };
-  setToggle("canvas", fp.noise_canvas);
-  setToggle("webgl", fp.noise_webgl);
-  setToggle("audio", fp.noise_audio);
-  setToggle("mediadevice", fp.noise_mediadevice !== false);
-  setToggle("clientrects", fp.noise_clientrects !== false);
-  setToggle("speech", fp.noise_speech !== false);
+  // Noise defaults match presented identity (Phase 2 / E4):
+  // canvas unset = on, webgl/audio unset = off. The three
+  // not-applied toggles show their stored value only.
+  setToggle("canvas", fp.noise_canvas !== false);
+  setToggle("webgl", fp.noise_webgl === true);
+  setToggle("audio", fp.noise_audio === true);
+  setToggle("mediadevice", fp.noise_mediadevice === true);
+  setToggle("clientrects", fp.noise_clientrects === true);
+  setToggle("speech", fp.noise_speech === true);
   // Advanced tab.
   $("edit-ext-mode").value = fp.ext_mode || "team";
   setPill("edit-sync-mode", fp.sync_mode, "global");
@@ -2623,69 +3551,147 @@ function fillEditForm(prof) {
   setToggle("random_fp", fp.random_fingerprint === true);
   $("edit-fp-advanced").hidden = true;
   $("edit-fp-more").textContent = "Show more ∨";
+  // Custom-mode value inputs + visibility sync.
+  const geo = fp.geolocation || {};
+  $("edit-lat").value = geo.latitude ?? "";
+  $("edit-lng").value = geo.longitude ?? "";
+  $("edit-loc-custom").hidden = (fp.location_mode || "ip") !== "custom";
+  $("edit-display-locale").value = fp.display_locale || "";
+  $("edit-display-locale").hidden =
+    (fp.display_lang_mode || "based") !== "custom";
+  $("edit-fonts").value = (fp.fonts || []).join("\n");
+  $("edit-fonts").hidden = (fp.fonts_mode || "default") !== "custom";
+  const _screenCustom = (fp.screen_mode || "predefined") === "custom";
+  $("edit-screen-custom").hidden = !_screenCustom;
+  $("edit-screen-preset").hidden = _screenCustom;
+  const _setTgl = (id, on) => { const el = $(id); if (el) {
+    el.classList.toggle("on", on);
+    el.setAttribute("aria-checked", on); } };
+  _setTgl("edit-restore-tabs", fp.restore_tabs !== false);
+  _setTgl("edit-hw-accel", fp.hardware_acceleration !== false);
+  // Unknown WebGL vendor: keep it as an option instead of blanking.
+  if (fp.webgl_vendor
+      && ![...$("edit-webgl-vendor").options].some(
+          o => o.value === fp.webgl_vendor)) {
+    const opt = document.createElement("option");
+    opt.value = fp.webgl_vendor; opt.textContent = fp.webgl_vendor;
+    $("edit-webgl-vendor").appendChild(opt);
+  }
   // platform tab
   $("edit-platform-acct").value = prof.platform_acct || "";
+  $("edit-platform-acct").hidden = !prof.platform_acct;
   renderPlatformList();
   $("edit-startup-urls").value = (prof.startup_urls || []).join("\n");
   $("edit-hw").value = fp.hardware_concurrency ?? "";
   $("edit-mem").value = fp.device_memory ?? "";
   $("edit-sw").value = fp.screen_width ?? "";
   $("edit-sh").value = fp.screen_height ?? "";
+  const presetVal = `${fp.screen_width}x${fp.screen_height}`;
+  const presetEl = $("edit-screen-preset");
+  if (presetEl) presetEl.value =
+    [...presetEl.options].some(o => o.value === presetVal)
+      ? presetVal : "ua";
   $("edit-webgl-vendor").value = fp.webgl_vendor || "";
   $("edit-webgl-renderer").value = fp.webgl_renderer || "";
-  // overview (AdsPower-style detailed fingerprint panel)
+  // Overview: presented identity, honestly labelled (Phase 2
+  // A6/E4/E5). Values come from the detail payload (pin overlay
+  // for Camoufox, effective locale/timezone, installed version,
+  // launch identity health); unwired surfaces say "Not applied";
+  // no fabricated noise seeds.
   const modeLabel = (mode, labels) => labels[mode] || mode || "—";
-  const noiseLabel = (on, seed) => on ? `Noise${seed ? ` [${seed}]` : ""}` : "Real";
-  // Generate stable noise seeds from profile name (like AdsPower's [99EE5022]).
-  const seedFor = (key) => {
-    let h = 0;
-    const s = (prof.name || "") + key;
-    for (let i = 0; i < s.length; i++) h = ((h << 5) - h + s.charCodeAt(i)) | 0;
-    return (h >>> 0).toString(16).toUpperCase().padStart(8, "0").slice(0, 8);
-  };
-  const browserLabel = prof.engine === "patchright"
-    ? "Chromium [Chrome 153]" : "Firefox [Firefox 156]";
+  const isCamoufox = (prof.engine || "camoufox") !== "patchright";
+  const eff = prof.effective || {};
+  const health = prof.identity_health;
+  const noiseRow = (val, applied) => !applied ? "Not applied"
+    : (val ? "Noise" : "Real");
   const rows = [
-    ["Browser", browserLabel],
+    ["Browser", prof.browser_version
+      || (isCamoufox ? "Firefox (Camoufox)" : "Chromium")],
     ["User-Agent", fp.user_agent || "—"],
-    ["WebRTC", modeLabel(fp.webrtc_mode, {forward: "Forward", replace: "Replace", real: "Real", disabled: "Disabled", proxy: "Proxy UDP"})],
-    ["Timezone", modeLabel(fp.timezone_mode, {ip: "Based on IP", real: "Real", custom: fp.timezone || "Custom"})],
-    ["Location", `[${fp.location_perm === "allow" ? "Always" : "Ask"}] ` + modeLabel(fp.location_mode, {ip: "Based on IP", custom: "Custom", block: "Block"})],
-    ["Language", modeLabel(fp.language_mode, {ip: "Based on IP", custom: fp.locale || "Custom"})],
-    ["Display language", modeLabel(fp.display_lang_mode, {based: "Based on Language", real: "Real", custom: "Custom"})],
-    ["Screen Resolution", modeLabel(fp.screen_mode, {predefined: "Based on User-Agent", custom: (fp.screen_width && fp.screen_height ? `${fp.screen_width}×${fp.screen_height}` : "Custom")})],
-    ["Fonts", modeLabel(fp.fonts_mode, {default: "Default", custom: "Custom"})],
-    ["Canvas", noiseLabel(fp.noise_canvas, null)],
-    ["WebGL Image", noiseLabel(fp.noise_webgl, null)],
-    ["AudioContext", noiseLabel(fp.noise_audio, fp.noise_audio ? seedFor("audio") : null)],
-    ["Media device", fp.noise_mediadevice !== false ? "Noise [Auto]" : "Real"],
-    ["ClientRects", noiseLabel(fp.noise_clientrects, fp.noise_clientrects ? seedFor("rects") : null)],
-    ["SpeechVoices", noiseLabel(fp.noise_speech, null)],
-    ["WebGL metadata", `${fp.webgl_vendor || ""} ${fp.webgl_renderer || ""}`.trim() || "—"],
-    ["WebGPU", modeLabel(fp.webgpu_mode, {based: "Based on WebGL", real: "Real", disabled: "Disabled"})],
+    ["Identity check", health
+      ? (health.status === "ok" ? "OK (readback matches)"
+         : `${health.status}: ${Object.keys(health.drift || {}).join(", ")}`)
+      : "Not launched yet this session"],
+    ["WebRTC", modeLabel(fp.webrtc_mode || "proxy",
+      {forward: "Forward via proxy", replace: "Replace with proxy IP",
+       real: "Real (can leak behind proxy)", disabled: "Disabled",
+       proxy: "Proxy UDP only"})],
+    ["Timezone", (fp.timezone_mode || "ip") === "ip"
+      ? `Based on IP (${eff.timezone || fp.timezone || "—"})`
+      : modeLabel(fp.timezone_mode,
+          {real: "Real (host zone)", custom: fp.timezone || "Custom"})],
+    ["Location", `[${fp.location_perm === "allow" ? "Always allow" : "Ask"}] `
+      + modeLabel(fp.location_mode || "ip",
+          {ip: "Based on IP",
+           custom: (geo.latitude != null && geo.longitude != null)
+             ? `${geo.latitude}, ${geo.longitude}` : "Custom",
+           block: "Block"})],
+    ["Language", (fp.language_mode || "ip") === "ip"
+      ? `Based on IP (${eff.locale || fp.locale || "—"})`
+      : (fp.locale || "Custom")],
+    ["Display language", modeLabel(fp.display_lang_mode || "based",
+      {based: "Based on Language", real: isCamoufox
+          ? "Real (follows language on Camoufox)" : "Real (host)",
+       custom: fp.display_locale || "Custom"})],
+    ["Screen Resolution", (fp.screen_width && fp.screen_height)
+      ? `${fp.screen_width}×${fp.screen_height}`
+        + (isCamoufox && prof.pinned_identity ? " (pinned)" : "")
+      : "—"],
+    ["Fonts", isCamoufox
+      ? (prof.pinned_identity ? "Pinned font set" : "Pin drawn on first launch")
+      : "Persona list (font-check); host glyphs"],
+    ["Canvas", isCamoufox ? "Pin-driven noise"
+      : noiseRow(fp.noise_canvas !== false, true)],
+    ["WebGL Image", isCamoufox ? "Pin-driven"
+      : noiseRow(fp.noise_webgl === true, true)],
+    ["AudioContext", isCamoufox ? "Pin-driven"
+      : noiseRow(fp.noise_audio === true, true)],
+    ["Media device", "Not applied"],
+    ["ClientRects", "Not applied"],
+    ["SpeechVoices", isCamoufox ? "Pin-driven voices" : "Not applied"],
+    ["WebGL metadata", fp.webgl_mode === "real" && !isCamoufox
+      ? "Real (host GPU)"
+      : (`${fp.webgl_vendor || ""} ${fp.webgl_renderer || ""}`.trim() || "—")],
+    ["WebGPU", isCamoufox ? "Pin-driven"
+      : modeLabel(fp.webgpu_mode || "based",
+          {based: "Based on WebGL", real: "Real", disabled: "Disabled"})],
     ["CPU", fp.hardware_concurrency ? `${fp.hardware_concurrency} cores` : "—"],
-    ["RAM", fp.device_memory ? `${fp.device_memory} GB` : "—"],
+    ["RAM", isCamoufox ? "Not presented (Firefox)"
+      : (fp.device_memory
+          ? `${Math.min(fp.device_memory, 8)} GB presented`
+            + (fp.device_memory > 8 ? ` (stored ${fp.device_memory}, Chrome caps at 8)` : "")
+          : "—")],
+    ["Random fingerprint", fp.random_fingerprint
+      ? "On — fresh fingerprint each launch (stored base shown)"
+      : "Off"],
     ["Proxy", fp.proxy ? (fp.proxy.name || `${fp.proxy.host}:${fp.proxy.port}`) : "Direct"],
   ];
+  for (const w of (prof.validator_hard_failures || [])) {
+    rows.push(["Blocked", `${w.check}: ${w.detail}`]);
+  }
+  for (const w of (prof.validator_warnings || [])) {
+    rows.push(["Warning", `${w.check}: ${w.detail}`]);
+  }
+  for (const note of (prof.identity_notes || [])) {
+    rows.push(["Note", note]);
+  }
   $("edit-overview").innerHTML = rows.map(([k, v]) =>
     `<div class="ps-ov-row"><span class="k">${esc(k)}</span><span class="v" title="${esc(String(v))}">${esc(String(v))}</span></div>`).join("");
+  // Scope labels next to mode controls (server-sent, Phase 2 / E4).
+  const scopes = prof.mode_field_scopes || {};
+  document.querySelectorAll("[data-scope-for]").forEach(el => {
+    const text = scopes[el.dataset.scopeFor];
+    if (text) el.textContent = text;
+  });
+  // Snapshot for changed-fields-only submit (A10): opening and
+  // saving the dialog must not materialize defaults or reset
+  // untouched fields.
+  window.__editInitial = collectEditPayload();
+  window.__editOverviewRows = rows;
 }
 
-async function submitEdit(e) {
-  e.preventDefault();
-  const nameEl = $("edit-display-name");
-  if (!nameEl.value.trim()) {
-    // Name lives on the General pane — bring it into view before marking.
-    document.querySelectorAll("#edit-tabs .ps-tab").forEach(x =>
-      x.classList.toggle("active", x.dataset.tab === "general"));
-    document.querySelectorAll("#form-edit .ps-tabpane").forEach(pn =>
-      pn.classList.toggle("active", pn.dataset.pane === "general"));
-    markInvalid(nameEl, "Profile name is required.");
-    return;
-  }
-  const name = $("edit-name").value;
+function collectEditPayload() {
   const num = id => { const v = $(id).value.trim(); return v === "" ? null : parseInt(v, 10); };
-  // Proxy: saved or custom (AdsPower-style).
   const customProxy = !$("edit-proxy-custom").hidden;
   let proxy_name = $("edit-proxy").value;
   let custom_proxy = null;
@@ -2693,7 +3699,7 @@ async function submitEdit(e) {
     const host = $("edit-px-host").value.trim();
     const port = parseInt($("edit-px-port").value, 10);
     const ptype = $("edit-px-type").value;
-    if (ptype && host && port) {
+    if (ptype && host && port >= 1 && port <= 65535) {
       const saveName = $("edit-px-name").value.trim();
       custom_proxy = {
         type: ptype, host, port,
@@ -2703,14 +3709,35 @@ async function submitEdit(e) {
         ip_checker: $("edit-px-ipchecker").value || null,
         change_ip_url: $("edit-px-changeurl").value.trim() || null,
       };
-      proxy_name = null; // custom takes precedence
-    } else if (!ptype) {
-      proxy_name = null; // No Proxy selected
+      proxy_name = null;
+    } else {
+      // Custom tab: never fall through to the hidden saved dropdown.
+      // Half-filled states are validation errors in submitEdit.
+      proxy_name = null;
     }
   }
-  const payload = {
-    client_tag: $("edit-remark").value.trim().slice(0, 2000) || null,
+  // Screen: predefined preset actually selects the size (A10);
+  // "Based on User-Agent" keeps the stored size (send nothing).
+  let screen_width = num("edit-sw");
+  let screen_height = num("edit-sh");
+  if (editPillVal("edit-screen-mode") === "predefined") {
+    const preset = $("edit-screen-preset")?.value || "ua";
+    if (preset !== "ua") {
+      const [w, h] = preset.split("x").map(Number);
+      screen_width = w; screen_height = h;
+    } else {
+      // "Based on User-Agent": keep the stored size (edit-sw/sh hold
+      // it) instead of nulling it in the diff.
+      screen_width = num("edit-sw");
+      screen_height = num("edit-sh");
+    }
+  }
+  return {
+    name: $("edit-display-name").value.trim(),
+    client_tag: $("edit-client-tag").value.trim().slice(0, 100) || null,
     remark: $("edit-remark").value.trim().slice(0, 2000) || null,
+    humanize: $("edit-humanize").value === "" ? null
+      : $("edit-humanize").value === "1",
     os: editOsVal(),
     engine: $("edit-browser").value,
     cookie_json: $("edit-cookie").value.trim() || null,
@@ -2745,19 +3772,178 @@ async function submitEdit(e) {
     webgl_renderer: $("edit-webgl-renderer").value.trim() || null,
     hardware_concurrency: num("edit-hw"),
     device_memory: num("edit-mem"),
-    screen_width: num("edit-sw"),
-    screen_height: num("edit-sh"),
+    screen_width: screen_width,
+    screen_height: screen_height,
+    tags: $("edit-multi-tags").value.split(",")
+      .map(t => t.trim()).filter(Boolean),
+    restore_tabs: $("edit-restore-tabs").classList.contains("on"),
+    hardware_acceleration: $("edit-hw-accel").classList.contains("on"),
+    display_locale: editPillVal("edit-displang-mode") === "custom"
+      ? ($("edit-display-locale").value.trim() || null) : null,
+    fonts: editPillVal("edit-fonts-mode") === "custom"
+      ? $("edit-fonts").value.split("\n").map(x => x.trim()).filter(Boolean)
+      : null,
+    latitude: editPillVal("edit-loc-mode") === "custom"
+      ? numOrNull($("edit-lat").value) : null,
+    longitude: editPillVal("edit-loc-mode") === "custom"
+      ? numOrNull($("edit-lng").value) : null,
     platform_acct: $("edit-platform-acct").value || null,
     startup_urls: $("edit-startup-urls").value.split("\n")
       .map(s => s.trim()).filter(Boolean),
   };
+}
+
+function refreshEditOverview() {
+  const base = window.__editOverviewRows;
+  const box = $("edit-overview");
+  if (!base || !box || $("modal-edit").hidden) return;
+  let c;
+  try { c = collectEditPayload(); } catch { return; }
+  const patch = {
+    "Browser": c.engine === "patchright" ? "Chromium" : "Firefox (Camoufox)",
+    "User-Agent": c.user_agent || "—",
+    "WebRTC": { forward: "Forward via proxy", replace: "Replace with proxy IP",
+      real: "Real (can leak behind proxy)", disabled: "Disabled",
+      proxy: "Proxy UDP only" }[c.webrtc_mode] || c.webrtc_mode || "—",
+    "Timezone": c.timezone_mode === "ip" ? "Based on IP"
+      : c.timezone_mode === "custom" ? (c.timezone || "Custom (empty)")
+      : c.timezone_mode === "real" ? "Real (host zone)" : (c.timezone_mode || "—"),
+    "Location": (c.location_mode === "custom"
+        ? `${c.latitude ?? "?"}, ${c.longitude ?? "?"}`
+        : c.location_mode === "block" ? "Block" : "Based on IP"),
+    "Language": c.language_mode === "ip" ? "Based on IP"
+      : c.language_mode === "custom" ? (c.locale || "Custom (empty)")
+      : (c.language_mode || "—"),
+    "Display language": c.display_lang_mode === "custom"
+      ? (c.display_locale || "Custom (empty)")
+      : c.display_lang_mode === "real" ? "Real" : "Based on Language",
+    "Screen Resolution": (c.screen_width && c.screen_height)
+      ? `${c.screen_width}×${c.screen_height}` : "—",
+    "CPU": c.hardware_concurrency ? `${c.hardware_concurrency} cores` : "—",
+    "Random fingerprint": c.random_fingerprint
+      ? "On — fresh fingerprint each launch (stored base shown)" : "Off",
+    "Proxy": c.custom_proxy
+      ? `${c.custom_proxy.type} ${c.custom_proxy.host}:${c.custom_proxy.port}`
+      : (c.proxy_name || "Direct"),
+  };
+  const rows = base.map(([k, v]) => [k, k in patch ? patch[k] : v]);
+  box.innerHTML = rows.map(([k, v]) =>
+    `<div class="ps-ov-row"><span class="k">${esc(k)}</span><span class="v" title="${esc(String(v))}">${esc(String(v))}</span></div>`).join("");
+}
+document.addEventListener("input", (e) => {
+  if (e.target.closest && e.target.closest("#modal-edit")) refreshEditOverview();
+});
+document.addEventListener("change", (e) => {
+  if (e.target.closest && e.target.closest("#modal-edit")) refreshEditOverview();
+});
+document.addEventListener("click", (e) => {
+  if (e.target.closest
+      && e.target.closest("#modal-edit .ps-pill, #modal-edit .ps-toggle,"
+        + " #modal-edit .ps-seg-btn, #modal-edit .ps-os-pill"))
+    setTimeout(refreshEditOverview, 0);
+});
+
+async function submitEdit(e) {
+  e.preventDefault();
+  const nameEl = $("edit-display-name");
+  if (!nameEl.value.trim()) {
+    // Name lives on the General pane — bring it into view before marking.
+    document.querySelectorAll("#edit-tabs .ps-tab").forEach(x =>
+      x.classList.toggle("active", x.dataset.tab === "general"));
+    document.querySelectorAll("#form-edit .ps-tabpane").forEach(pn =>
+      pn.classList.toggle("active", pn.dataset.pane === "general"));
+    markInvalid(nameEl, "Profile name is required.");
+    return;
+  }
+  const name = $("edit-name").value;
+  // E3: a half-filled custom proxy is a validation error, never a
+  // silent detach (it used to fall through to the saved dropdown).
+  if (!$("edit-proxy-custom").hidden) {
+    const _t = $("edit-px-type").value;
+    const _h = $("edit-px-host").value.trim();
+    const _port = parseInt($("edit-px-port").value, 10);
+    const _filled = _h || $("edit-px-port").value.trim()
+      || $("edit-px-user").value.trim();
+    if (!_t && _filled) {
+      toast("Proxy host/port filled but type is \"No Proxy\" — pick a proxy type, or clear the fields to detach.", "error");
+      return;
+    }
+    if (_t && (!_h || !(_port >= 1 && _port <= 65535))) {
+      toast("Custom proxy needs a host and a valid port (1-65535).", "error");
+      return;
+    }
+  }
+  if (editPillVal("edit-tz-mode") === "custom" && !$("edit-tz").value.trim()) {
+    toast("Custom timezone is empty", "error"); return;
+  }
+  if (editPillVal("edit-lang-mode") === "custom" && !$("edit-locale").value.trim()) {
+    toast("Custom language is empty", "error"); return;
+  }
+  if (editPillVal("edit-displang-mode") === "custom"
+      && !$("edit-display-locale").value.trim()) {
+    toast("Custom display language is empty", "error"); return;
+  }
+  if (editPillVal("edit-fonts-mode") === "custom"
+      && !$("edit-fonts").value.split("\n").map(x => x.trim()).filter(Boolean).length) {
+    toast("Custom fonts list is empty — add fonts or choose Default", "error");
+    return;
+  }
+  if (editPillVal("edit-loc-mode") === "custom") {
+    const la = numOrNull($("edit-lat").value), lo = numOrNull($("edit-lng").value);
+    if (la === null || lo === null || la < -90 || la > 90 || lo < -180 || lo > 180) {
+      toast("Custom location needs valid latitude (-90..90) and longitude (-180..180)", "error");
+      return;
+    }
+  }
+  if (editPillVal("edit-screen-mode") === "custom") {
+    const w = parseInt($("edit-sw").value, 10), h = parseInt($("edit-sh").value, 10);
+    if (!(w > 0) || !(h > 0)) {
+      toast("Custom screen needs width and height", "error"); return;
+    }
+  }
+  // Changed fields only (A10): untouched controls are not sent, so
+  // defaults are not materialized and custom viewport/screen/UA
+  // survive an open+save. Engine/OS switches are sent (server
+  // regenerates the fingerprint coherently on switch).
+  const full = collectEditPayload();
+  const initial = window.__editInitial || {};
+  // Switching Saved -> Custom with blank fields must not silently
+  // detach the proxy: intentional detach is Saved tab -> None.
+  const _hadProxy = initial.proxy_name || initial.custom_proxy;
+  const _hasProxy = full.proxy_name || full.custom_proxy;
+  if (_hadProxy && !_hasProxy && !$("edit-proxy-custom").hidden
+      && !$("edit-px-type").value && !$("edit-px-host").value.trim()) {
+    toast("Custom proxy is blank — fill it, or switch to Saved "
+          + "Proxies and choose None (direct) to detach.", "error");
+    return;
+  }
+  const payload = {};
+  for (const [key, value] of Object.entries(full)) {
+    if (JSON.stringify(value) !== JSON.stringify(initial[key])) {
+      payload[key] = value;
+    }
+  }
+  if (Object.keys(payload).length === 0) {
+    toast(`No changes for "${name}".`, "success");
+    $("modal-edit").hidden = true;
+    return;
+  }
+  if (window.__savingEdit) return;
+  window.__savingEdit = true;
+  const _saveBtn = e.target.querySelector('[type="submit"]');
+  if (_saveBtn) _saveBtn.disabled = true;
   try {
-    await api.updateProfile(name, payload);
-    toast(`Profile "${name}" updated.`, "success");
+    const res = await api.updateProfile(name, payload);
+    toast(res && res.renamed_from
+      ? `Profile renamed to "${payload.name}".`
+      : `Profile "${name}" updated.`, "success");
     $("modal-edit").hidden = true;
     await refreshProfiles();
   } catch (e2) {
     toast(`Failed to update "${name}": ${e2.message || e2}`, "error");
+  } finally {
+    window.__savingEdit = false;
+    if (_saveBtn) _saveBtn.disabled = false;
   }
 }
 
@@ -2780,14 +3966,15 @@ async function regenFingerprint() {
 
 // tab switching handled by document delegation listener above
 if ($("form-edit")) $("form-edit").addEventListener("submit", submitEdit);
-if ($("edit-regen")) $("edit-regen").addEventListener("click", regenFingerprint);
 const brfp = $("btn-regen-fp");
 if (brfp) brfp.addEventListener("click", regenFingerprint);
 // Edit modal UA shuffle (AdsPower-style).
 if ($("edit-ua-shuffle")) $("edit-ua-shuffle").addEventListener("click", async () => {
   const os = editOsVal();
   const engine = $("edit-browser").value || "camoufox";
-  const browser = engine === "patchright" ? "chrome" : "firefox";
+  const filter = $("edit-ua-filter")?.value || "all";
+  const browser = filter !== "all" ? filter
+    : (engine === "patchright" ? "chrome" : "firefox");
   try {
     const r = await api.randomUA(os, browser);
     $("edit-ua").value = r.user_agent;
@@ -2880,7 +4067,7 @@ async function openDownloads() {
             <strong>${esc(b.name)}${b.version ? ` <span class="ps-hint">v${esc(String(b.version))}</span>` : ""}</strong>
             ${b.installed
               ? `<span class="ps-tag">✓ Installed</span>`
-              : `<button class="ps-btn primary sm" data-dl="${key}">⬇ Install</button>`}
+              : `<button class="ps-btn primary sm" data-dl="${esc(key)}">⬇ Install</button>`}
           </div>
           ${b.installed ? "" : `<p class="ps-hint" style="margin:8px 0 0">Not installed. Click Install to download now, or it will auto-download on first launch.</p>`}
         </div>`).join("");
@@ -2937,9 +4124,16 @@ if ($("nav-trash")) $("nav-trash").addEventListener("click", () => {
   openModal("modal-trash");
 });
 if ($("btn-trash-purge-old")) $("btn-trash-purge-old").addEventListener("click", async () => {
-  const r = await api.purgeOldTrash();
-  toast((r.purged || 0) + " purana profile(s) delete", "ok");
-  renderTrash();
+  if (!(await psConfirm({
+    title: "Purge profiles trashed over 30 days ago?",
+    body: "They will be deleted permanently. This cannot be undone.",
+    confirmLabel: "Purge", danger: true,
+  }))) return;
+  try {
+    const r = await api.purgeOldTrash();
+    toast((r.purged || 0) + " purana profile(s) delete", "success");
+    renderTrash();
+  } catch (e) { toast("Purge failed: " + (e.message || e), "error"); }
 });
 
 // ---- Preferences ----
@@ -2963,15 +4157,19 @@ async function openPrefs() {
 if ($("form-prefs")) $("form-prefs").addEventListener("submit", async (e) => {
   e.preventDefault();
   const urls = $("pref-startup-urls").value.split("\n").map(s => s.trim()).filter(Boolean).join(";");
-  await api.savePreferences({
-    default_engine: $("pref-engine").value,
-    default_os: $("pref-os").value,
-    default_timezone_mode: $("pref-tz-mode").value,
-    default_language_mode: $("pref-lang-mode").value,
-    default_startup_urls: urls,
-  });
-  toast("Preferences save ho gayi", "ok");
-  closeModal($("form-prefs"));
+  try {
+    await api.savePreferences({
+      default_engine: $("pref-engine").value,
+      default_os: $("pref-os").value,
+      default_timezone_mode: $("pref-tz-mode").value,
+      default_language_mode: $("pref-lang-mode").value,
+      default_startup_urls: urls,
+    });
+    toast("Preferences save ho gayi", "success");
+    closeModal($("form-prefs"));
+  } catch (err) {
+    toast("Preferences save failed: " + (err.message || err), "error");
+  }
 });
 
 async function renderTrash() {
@@ -2988,9 +4186,11 @@ async function renderTrash() {
       '<button class="ps-btn danger sm" data-purge="' + esc(p.name) + '">Delete</button></div>'
     ).join("");
     box.querySelectorAll("[data-restore]").forEach(b => b.addEventListener("click", async () => {
-      await api.restoreTrash(b.dataset.restore);
-      toast("Restore ho gaya: " + b.dataset.restore, "ok");
-      renderTrash(); refreshProfiles();
+      try {
+        await api.restoreTrash(b.dataset.restore);
+        toast("Restore ho gaya: " + b.dataset.restore, "success");
+        renderTrash(); refreshProfiles();
+      } catch (e) { toast("Restore failed: " + (e.message || e), "error"); }
     }));
     box.querySelectorAll("[data-purge]").forEach(b => b.addEventListener("click", async () => {
       if (!(await psConfirm({
@@ -2998,9 +4198,11 @@ async function renderTrash() {
         body: "This profile will be deleted from Trash forever. This cannot be undone.",
         confirmLabel: "Delete forever", danger: true,
       }))) return;
-      await api.purgeTrash(b.dataset.purge);
-      toast("Delete ho gaya", "ok");
-      renderTrash();
+      try {
+        await api.purgeTrash(b.dataset.purge);
+        toast("Delete ho gaya", "success");
+        renderTrash();
+      } catch (e) { toast("Delete failed: " + (e.message || e), "error"); }
     }));
   } catch (e) {
     box.innerHTML = '<div class="ps-empty">Error: ' + esc(String(e.message || e)) + "</div>";
@@ -3139,7 +4341,7 @@ async function renderProxiesList() {
     </div>`).join("");
   const updateSel = () => {
     const n = wrap.querySelectorAll(".px-sel:checked").length;
-    $("px-sel-count").textContent = n;
+    setText("px-sel-count", n);
     $("px-bulk-del").disabled = !n;
   };
   wrap.querySelectorAll(".px-sel").forEach(cb =>
@@ -3288,52 +4490,114 @@ async function onFetchFree() {
 }
 
 /* ---------------- Sync modal ---------------- */
+/* Picker data comes from /api/profile-picker (ALL profiles), never
+ * the current table page/filter (E9). Cached per modal open. */
+let _pickerProfiles = null;
+async function loadPickerProfiles() {
+  try {
+    const data = await api.profilePicker();
+    _pickerProfiles = data.profiles || [];
+    if (data.truncated) {
+      toast(`Picker shows first ${_pickerProfiles.length} of ${data.total} profiles.`, "info");
+    }
+  } catch (e) {
+    _pickerProfiles = state.profiles;
+    toast("Could not load full profile list: " + (e.message || e), "error");
+  }
+  return _pickerProfiles;
+}
+function pickerBusy(p) {
+  return ["running", "starting", "downloading", "stopping",
+          "exit_unconfirmed"].includes(p.status);
+}
 function syncProfileOptions(exclude) {
-  return state.profiles
+  return (_pickerProfiles || state.profiles)
     .filter(p => p.name !== exclude)
     .map(p => {
-      const busy = p.status === "running" || p.status === "starting" || p.status === "downloading";
-      return `<option value="${esc(p.name)}"${busy ? " disabled" : ""}>${esc(p.name)}${busy ? " (running)" : ""}</option>`;
+      const busy = pickerBusy(p);
+      return `<option value="${esc(p.name)}"${busy ? " disabled" : ""}>${esc(p.name)} [${esc(p.engine || "camoufox")}]${busy ? " (running)" : ""}</option>`;
     }).join("");
 }
 
-function openSync() {
+async function openSync() {
+  openModal("modal-sync");
   const masterSel = $("sync-master");
+  const prevMaster = masterSel.value;
+  masterSel.innerHTML = `<option value="">Loading profiles…</option>`;
+  await loadPickerProfiles();
   masterSel.innerHTML = syncProfileOptions(null) || `<option value="">No profiles yet</option>`;
+  // Reflect the live session (or previous choice), never reset blind.
+  const st = window.__lastSyncStatus;
+  const want = (state.syncSessionId && st && st.master) || prevMaster;
+  if (want && [...masterSel.options].some(o => o.value === want && !o.disabled))
+    masterSel.value = want;
   renderSyncFollowers();
+  if (state.syncSessionId && st && st.followers) {
+    const fset = new Set(Object.keys(st.followers));
+    $("sync-followers").querySelectorAll("input[type=checkbox]").forEach(cb => {
+      if (fset.has(cb.value)) cb.checked = true;
+    });
+  }
   masterSel.onchange = renderSyncFollowers;
   refreshSyncStatus();
-  openModal("modal-sync");
+  startSyncPolling();
 }
 
 function renderSyncFollowers() {
+  const checkedBefore = new Set(
+    [...$("sync-followers").querySelectorAll("input[type=checkbox]:checked")]
+      .map(c => c.value));
   const master = $("sync-master").value;
+  const all = _pickerProfiles || state.profiles;
+  const masterEngine = (all.find(p => p.name === master) || {}).engine;
   const box = $("sync-followers");
-  const rows = state.profiles.filter(p => p.name !== master);
+  const rows = all.filter(p => p.name !== master);
   if (rows.length === 0) {
     box.innerHTML = `<div class="ps-empty">No other profiles to mirror to.</div>`;
     return;
   }
   box.innerHTML = rows.map(p => {
-    const busy = p.status === "running" || p.status === "starting" || p.status === "downloading";
-    return `<label class="ps-check${busy ? " off" : ""}">
-      <input type="checkbox" value="${esc(p.name)}"${busy ? " disabled" : ""}>
-      <span class="ps-check-name">${esc(p.name)}${busy ? " (running)" : ""}</span>
+    const busy = pickerBusy(p);
+    const wrongEngine = masterEngine && p.engine !== masterEngine;
+    const off = busy || wrongEngine;
+    const note = busy ? " (running)"
+      : wrongEngine ? ` (${esc(p.engine)} — sync is same-engine only)` : "";
+    return `<label class="ps-check${off ? " off" : ""}">
+      <input type="checkbox" value="${esc(p.name)}"${off ? " disabled" : ""}${!off && checkedBefore.has(p.name) ? " checked" : ""}>
+      <span class="ps-check-name">${esc(p.name)} [${esc(p.engine || "camoufox")}]${note}</span>
     </label>`;
   }).join("");
 }
 
-function renderSyncStatus(st) {
+let _syncPollTimer = null;
+function startSyncPolling() {
+  stopSyncPolling();
+  _syncPollTimer = setInterval(() => {
+    if ($("modal-sync").hidden) { stopSyncPolling(); return; }
+    if (state.syncSessionId) refreshSyncStatus(true);
+  }, 2500);
+}
+function stopSyncPolling() {
+  if (_syncPollTimer) clearInterval(_syncPollTimer);
+  _syncPollTimer = null;
+}
+
+function renderSyncStatus(st, staleNote) {
   const box = $("sync-status");
   const stopBtn = $("btn-sync-stop");
   const startBtn = $("btn-sync-start");
   if (!st) {
+    window.__lastSyncStatus = null;
     box.hidden = true;
     box.innerHTML = "";
     stopBtn.hidden = true;
     startBtn.disabled = false;
     return;
   }
+  window.__lastSyncStatus = st;
+  // Selects must show the session's real settings.
+  if ($("sync-typing")) $("sync-typing").value = st.typing_enabled ? "1" : "0";
+  if ($("sync-headless")) $("sync-headless").value = st.headless ? "1" : "0";
   const frows = Object.entries(st.followers || {}).map(([n, f]) =>
     `${esc(n)}: ${esc(f.state)} (mirrored ${f.mirrored}, dropped ${f.dropped}, queued ${f.queue_depth})`
   ).join("<br>");
@@ -3343,19 +4607,34 @@ function renderSyncStatus(st) {
     `master <b>${esc(st.master)}</b> &middot; ` +
     `mirrored <b>${st.mirrored_total}</b> &middot; ` +
     `typing ${st.typing_enabled ? "on" : "off"} &middot; ` +
-    `${st.alive ? "alive" : "stopped"}<br>${frows}` +
-    (st.last_error ? `<br><span class="err">${esc(st.last_error)}</span>` : "");
+    `${st.alive ? "alive" : "stopped"} &middot; ` +
+    `${st.headless ? "headless (invisible)" : "visible"} &middot; ` +
+    `master ${st.master_ready ? "ready" : "launching/failed"}<br>${frows}` +
+    (st.last_error ? `<br><span class="err">${esc(st.last_error)}</span>` : "") +
+    (staleNote ? `<br><span class="err">${esc(staleNote)}</span>` : "");
   stopBtn.hidden = false;
   startBtn.disabled = true;
 }
 
-async function refreshSyncStatus() {
-  renderSyncStatus(null);
-  if (!state.syncSessionId) return;
+async function refreshSyncStatus(quiet) {
+  if (!state.syncSessionId) { renderSyncStatus(null); return; }
   try {
     renderSyncStatus(await api.syncStatus(state.syncSessionId));
-  } catch {
-    state.syncSessionId = null; // session gone server-side
+  } catch (e) {
+    if (quiet && window.__lastSyncStatus) {
+      // A failed poll does not prove the session died: keep showing
+      // the last known state and keep Start disabled.
+      renderSyncStatus(window.__lastSyncStatus,
+        "Status check failed (" + (e.message || e) + ") — showing last known state; session may still be alive.");
+      return;
+    }
+    if (!quiet && e && e.status === 404) state.syncSessionId = null;
+    if (window.__lastSyncStatus && state.syncSessionId) {
+      renderSyncStatus(window.__lastSyncStatus,
+        "Status check failed — session state unknown.");
+      return;
+    }
+    renderSyncStatus(null);
   }
 }
 
@@ -3377,7 +4656,13 @@ if ($("form-sync")) $("form-sync").addEventListener("submit", async (e) => {
     const res = await api.syncStart(payload);
     state.syncSessionId = res.session_id;
     renderSyncStatus(res.status);
-    toast(`Sync session started: ${master} → ${followers.length} follower(s).`, "success");
+    startSyncPolling();
+    // Start returns before browsers launch: say "starting", and let
+    // the 2.5s status poll show ready/failed truthfully (E9).
+    toast(res.status && res.status.master_ready
+      ? `Sync session running: ${master} → ${followers.length} follower(s).`
+      : `Sync session starting: ${master} → ${followers.length} follower(s) — watch status below.`,
+      "success");
   } catch (err) {
     toast("Sync start failed: " + (err.message || err), "error");
   }
@@ -3386,13 +4671,34 @@ if ($("form-sync")) $("form-sync").addEventListener("submit", async (e) => {
 if ($("btn-sync-stop")) $("btn-sync-stop").addEventListener("click", async () => {
   if (!state.syncSessionId) return;
   try {
-    await api.syncStop(state.syncSessionId);
+    const res = await api.syncStop(state.syncSessionId);
+    if (res.exit_unconfirmed) {
+      // Honest stop (E9): keep the session id so Stop can retry;
+      // profile locks stay held server-side until exit is proven.
+      toast("Stop not confirmed — browsers may still be closing. Retry Stop.", "error");
+      renderSyncStatus(res.status);
+      return;
+    }
     toast("Sync session stopped.", "success");
   } catch (err) {
     toast("Sync stop failed: " + (err.message || err), "error");
+    return;
   }
   state.syncSessionId = null;
   renderSyncStatus(null);
+  refreshProfiles();
+});
+
+if ($("btn-sync-nav")) $("btn-sync-nav").addEventListener("click", async () => {
+  const url = $("sync-nav-url").value.trim();
+  if (!state.syncSessionId) { toast("Start a sync session first.", "error"); return; }
+  if (!/^https?:\/\//.test(url)) { toast("Enter an http(s) URL.", "error"); return; }
+  try {
+    renderSyncStatus(await api.syncNavigate(state.syncSessionId, url));
+    toast("All windows navigating to " + url, "success");
+  } catch (err) {
+    toast("Navigate failed: " + (err.message || err), "error");
+  }
 });
 
 if ($("sync-typing")) $("sync-typing").addEventListener("change", async (e) => {
@@ -3408,11 +4714,16 @@ if ($("sync-typing")) $("sync-typing").addEventListener("change", async (e) => {
 /* ---------------- RPA (Phase 7) ---------------- */
 const rpa = { recipes: [], pollTimer: null };
 
-function rpaProfileOptions() {
+async function rpaProfileOptions() {
+  // All profiles via the picker endpoint, not the table page (E11).
   const sel = $("rpa-profile");
-  sel.innerHTML = (state.profiles || [])
-    .map(p => `<option value="${esc(p.name)}">${esc(p.name)}</option>`).join("")
+  const keep = sel.value;
+  const rows = await loadPickerProfiles();
+  sel.innerHTML = (rows || [])
+    .map(p => `<option value="${esc(p.name)}"${pickerBusy(p) ? " disabled" : ""}>${esc(p.name)} [${esc(p.engine || "camoufox")}]${pickerBusy(p) ? " (running)" : ""}</option>`).join("")
     || `<option value="">— no profiles —</option>`;
+  if (keep && [...sel.options].some(o => o.value === keep && !o.disabled))
+    sel.value = keep;
 }
 
 function renderRpaRecipes(recipes) {
@@ -3425,12 +4736,41 @@ function renderRpaRecipes(recipes) {
   box.innerHTML = rpa.recipes.map(r => `
     <div class="ps-check-row" style="display:flex;gap:8px;align-items:center;margin:4px 0">
       <span style="flex:1"><strong>${esc(r.name)}</strong>
-        <span class="ps-flabel-hint">${esc(r.id)} · ${r.step_count} step(s) · ${esc(r.base_url || "")}</span></span>
-      <button class="ps-btn ghost" data-rpa-run="${esc(r.id)}">Run</button>
+        <span class="ps-flabel-hint">${esc(r.id)} · ${r.step_count} step(s) · ${esc(r.base_url || "")}${r.promote_repairs ? " · 🩹 auto-promote repairs ON" : r.has_fallbacks ? " · self-healing fallbacks" : ""}</span></span>
+      <button class="ps-btn ghost" data-rpa-versions="${esc(r.id)}" title="Snapshot versions / rollback">Versions</button>
+      <button class="ps-btn ghost" data-rpa-run="${esc(r.id)}">Run…</button>
       <button class="ps-btn ghost" data-rpa-del="${esc(r.id)}" title="Delete">✕</button>
     </div>`).join("");
   box.querySelectorAll("[data-rpa-run]").forEach(b =>
-    b.addEventListener("click", () => rpaStartRun(b.getAttribute("data-rpa-run"))));
+    b.addEventListener("click", async () => {
+      // One run path (E11): list Run only selects the recipe and
+      // opens the Run form — profile/data/headless live there, so
+      // the two paths can never disagree about what runs.
+      document.querySelector('#rpa-tabs [data-tab="run"]').click();
+      rpaProfileOptions();
+      await populateRpaRun(b.getAttribute("data-rpa-run"));
+    }));
+  box.querySelectorAll("[data-rpa-versions]").forEach(b =>
+    b.addEventListener("click", async () => {
+      const id = b.getAttribute("data-rpa-versions");
+      try {
+        const v = await api.rpaVersions(id);
+        if (!v.versions.length) {
+          toast("No snapshot versions yet (created when a repair is promoted).", "info");
+          return;
+        }
+        const latest = v.versions[v.versions.length - 1];
+        if (await psConfirm({
+          title: `Roll back recipe to version ${latest}?`,
+          body: `Snapshots: ${v.versions.join(", ")}. The live recipe is replaced by version ${latest}.`,
+          confirmLabel: "Roll back", danger: true,
+        })) {
+          await api.rpaRollback(id, latest);
+          toast("Recipe rolled back to version " + latest + ".", "success");
+          await renderRpaRecipes(await api.rpaRecipes());
+        }
+      } catch (err) { toast("Versions failed: " + (err.message || err), "error"); }
+    }));
   box.querySelectorAll("[data-rpa-del]").forEach(b =>
     b.addEventListener("click", async () => {
       const id = b.getAttribute("data-rpa-del");
@@ -3445,25 +4785,28 @@ function renderRpaRecipes(recipes) {
     }));
 }
 
-async function rpaStartRun(recipeId) {
-  const profile = $("rpa-profile").value;
-  if (!profile) { toast("Pick a profile first.", "error"); return; }
-  const dataPath = $("rpa-data").value.trim() || null;
-  const headless = $("rpa-headless").value === "1";
-  try {
-    const res = await api.rpaRun({ recipe_id: recipeId, profile_name: profile,
-                                   data_path: dataPath, headless });
-    toast("RPA job started: " + res.job_id, "success");
-    await renderRpaJobs(await api.rpaJobs());
-  } catch (err) { toast("Run failed: " + (err.message || err), "error"); }
-}
-
 function renderRpaJobs(jobs) {
   const box = $("rpa-jobs-list");
   if (!jobs || !jobs.length) {
     box.innerHTML = `<div class="ps-empty">No jobs yet.</div>`;
+    window.__rpaJobsSig = "[]";
     return;
   }
+  // Identical poll result: leave the DOM (and any typed answer /
+  // open log / focus) completely alone.
+  const sig = JSON.stringify(jobs);
+  if (sig === window.__rpaJobsSig && box.children.length) return;
+  window.__rpaJobsSig = sig;
+  const savedAnswers = {};
+  box.querySelectorAll('input[id^="rpa-ans-"]').forEach(inp => {
+    savedAnswers[inp.id] = inp.value;
+  });
+  const savedLogs = {};
+  box.querySelectorAll('pre[id^="rpa-log-"]').forEach(pre => {
+    if (!pre.hidden) savedLogs[pre.id] = pre.textContent;
+  });
+  const focusedId = document.activeElement
+    && box.contains(document.activeElement) ? document.activeElement.id : null;
   box.innerHTML = jobs.map(j => {
     const pa = j.pending_action;
     const ask = pa ? `
@@ -3475,20 +4818,40 @@ function renderRpaJobs(jobs) {
         </div>
       </div>` : "";
     const stop = (j.status === "running" || j.status === "starting" || j.status === "downloading")
-      ? ` <button class="ps-btn ghost" data-rpa-stop="${esc(j.job_id)}">Stop</button>` : "";
+      ? ` <button class="ps-btn ghost" data-rpa-stop="${esc(j.job_id)}">Stop</button>`
+      : j.status === "stopping"
+        ? ` <button class="ps-btn ghost" disabled>Stopping…</button>` : "";
+    const resume = ["interrupted", "error", "stopped"].includes(j.status)
+      ? ` <button class="ps-btn ghost" data-rpa-resume="${esc(j.job_id)}">Resume${j.resume_row ? " from row " + j.resume_row : ""}</button>` : "";
     return `
     <div class="ps-check-row" style="margin:6px 0;padding:6px;border-bottom:1px solid rgba(255,255,255,.06)">
       <div style="display:flex;gap:8px;align-items:center">
         <span style="flex:1"><strong>${esc(j.recipe_name || j.recipe_id)}</strong>
           <span class="ps-flabel-hint">${esc(j.job_id)} · ${esc(j.profile_name)} ·
           ${esc(j.status)} · ${esc(relTime(j.started_at))}</span></span>
-        <button class="ps-btn ghost" data-rpa-detail="${esc(j.job_id)}">Logs</button>${stop}
+        <button class="ps-btn ghost" data-rpa-detail="${esc(j.job_id)}">Logs</button>${stop}${resume}
       </div>
       ${ask}
       <pre id="rpa-log-${esc(j.job_id)}" hidden
         style="max-height:160px;overflow:auto;font-size:11px;white-space:pre-wrap"></pre>
     </div>`;
   }).join("");
+  for (const [id, v] of Object.entries(savedAnswers)) {
+    const inp = $(id);
+    if (inp) inp.value = v;
+  }
+  for (const [id, v] of Object.entries(savedLogs)) {
+    const pre = $(id);
+    if (pre) { pre.textContent = v; pre.hidden = false; }
+  }
+  if (focusedId && $(focusedId)) $(focusedId).focus();
+  box.querySelectorAll('input[id^="rpa-ans-"]').forEach(inp =>
+    inp.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        box.querySelector(`[data-rpa-ans="${inp.id.slice(8)}"]`)?.click();
+      }
+    }));
   box.querySelectorAll("[data-rpa-ans]").forEach(b =>
     b.addEventListener("click", async () => {
       const id = b.getAttribute("data-rpa-ans");
@@ -3501,8 +4864,20 @@ function renderRpaJobs(jobs) {
     }));
   box.querySelectorAll("[data-rpa-stop]").forEach(b =>
     b.addEventListener("click", async () => {
-      try { await api.rpaJobStop(b.getAttribute("data-rpa-stop")); toast("Stop requested.", "success"); }
+      try {
+        const r = await api.rpaJobStop(b.getAttribute("data-rpa-stop"));
+        toast(r.live ? "Stop requested." : (r.note || "No live worker to stop."),
+              r.live ? "success" : "info");
+      }
       catch (err) { toast("Stop failed: " + (err.message || err), "error"); }
+      await renderRpaJobs(await api.rpaJobs());
+    }));
+  box.querySelectorAll("[data-rpa-resume]").forEach(b =>
+    b.addEventListener("click", async () => {
+      try {
+        await api.rpaResume(b.getAttribute("data-rpa-resume"));
+        toast("Job resumed.", "success");
+      } catch (err) { toast("Resume failed: " + (err.message || err), "error"); }
       await renderRpaJobs(await api.rpaJobs());
     }));
   box.querySelectorAll("[data-rpa-detail]").forEach(b =>
@@ -3611,18 +4986,266 @@ if ($("btn-rpa-create")) $("btn-rpa-create").addEventListener("click", async () 
   } catch (err) { toast("Save failed: " + (err.message || err), "error"); }
 });
 
+
+/* ---------------- Lane H: bulk proxy tools / backups / TOTP -------- */
+let ptPreviewId = null;
+async function ndjsonPost(path, body, onEvent) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 600000);
+  let res;
+  try {
+    res = await fetch(path, { method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {}), signal: ctrl.signal });
+  } catch (e) {
+    clearTimeout(timer);
+    throw new ApiError(0, e && e.name === "AbortError"
+      ? "Request timed out" : "Backend unreachable — is it running on this host?");
+  }
+  if (!res.ok) {
+    clearTimeout(timer);
+    let msg = "HTTP " + res.status;
+    try {
+      const data = await res.json();
+      if (data && data.error) msg = data.error;
+    } catch { /* keep HTTP status */ }
+    if (res.status === 401 && !window.location.pathname.startsWith("/login"))
+      window.location.href = "/login";
+    throw new ApiError(res.status, msg);
+  }
+  let last = null;
+  const handleLine = (line) => {
+    if (!line.trim()) return;
+    try { last = JSON.parse(line); if (onEvent) onEvent(last); } catch {}
+  };
+  try {
+    if (res.body && res.body.getReader) {
+      // True streaming: progress events render as they arrive.
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split("\n");
+        buf = lines.pop();
+        lines.forEach(handleLine);
+      }
+      handleLine(buf);
+    } else {
+      (await res.text()).split("\n").forEach(handleLine);
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+  return last;
+}
+function ptShow(html) {
+  const box = $("pt-result"); box.hidden = false; box.innerHTML = html;
+}
+async function renderSpares() {
+  const box = $("pt-spares");
+  try {
+    const data = await req("GET", "/api/proxy-tools/spares");
+    const rows = (data.spares || []).map(s =>
+      `<div class="ps-group-row"><span class="ps-mono">${esc(s.host)}:${esc(s.port)}</span>` +
+      `<span class="ps-tag">${esc(s.verdict || "unchecked")}</span>` +
+      (s.latency_ms != null ? `<span class="dim">${esc(s.latency_ms)}ms</span>` : "") +
+      `</div>`).join("");
+    box.innerHTML = rows || '<div class="ps-empty">Spare pool empty — paste proxies and "Save list as spares".</div>';
+  } catch (e) { box.innerHTML = `<div class="ps-empty">${esc(e.message || e)}</div>`; }
+}
+if ($("nav-proxy-tools")) $("nav-proxy-tools").addEventListener("click", () => {
+  const sel = (typeof selectedNames === "function") ? selectedNames() : [];
+  if (sel.length) $("pt-names").value = sel.join("\n");
+  ptPreviewId = null; $("pt-apply").disabled = true;
+  renderSpares(); openModal("modal-proxy-tools");
+});
+if ($("pt-add-spares")) $("pt-add-spares").addEventListener("click", async () => {
+  try {
+    const out = await req("POST", "/api/proxy-tools/spares",
+      JSON.stringify({proxy_text: $("pt-proxies").value}));
+    toast((out.added || []).length + " spare(s) saved", "ok");
+    renderSpares();
+  } catch (e) { toast(e.message || e, "error"); }
+});
+if ($("pt-check-spares")) $("pt-check-spares").addEventListener("click", async () => {
+  ptShow('<div class="ps-empty">Checking spares (3 attempts each)…</div>');
+  try {
+    const done = await ndjsonPost("/api/proxy-tools/check", {spares: true},
+      ev => { if (ev.event === "checked")
+        ptShow(`<div class="ps-empty">Checked ${ev.index + 1}/${ev.total}…</div>`); });
+    const rows = ((done && done.results) || []).map(r =>
+      `<div class="ps-group-row"><span class="ps-mono">${esc(r.proxy.host)}:${esc(r.proxy.port)}</span>` +
+      `<span class="ps-tag">${esc(r.verdict)}${r.reason ? " · " + esc(r.reason) : ""}</span></div>`).join("");
+    ptShow(rows || '<div class="ps-empty">No spares to check.</div>');
+    renderSpares();
+  } catch (e) { toast(e.message || e, "error"); }
+});
+if ($("pt-preview")) $("pt-preview").addEventListener("click", async () => {
+  const names = $("pt-names").value.split("\n").map(s => s.trim()).filter(Boolean);
+  try {
+    const out = await req("POST", "/api/proxy-tools/preview", JSON.stringify({
+      mode: $("pt-mode").value, assignment: $("pt-assignment").value,
+      names, proxy_text: $("pt-proxies").value}));
+    ptPreviewId = out.preview_id;
+    $("pt-apply").disabled = !(out.summary && out.summary.assign);
+    ptShow((out.rows || []).map(r =>
+      `<div class="ps-group-row"><span>${esc(r.profile)}</span>` +
+      `<span class="dim">${esc(r.current ? r.current.host + ":" + r.current.port : "direct")}</span>` +
+      `<span>→</span><span class="ps-mono">${esc(r.target ? r.target.host + ":" + r.target.port : "—")}</span>` +
+      `<span class="ps-tag">${esc(r.action)}${r.reason ? " · " + esc(r.reason) : ""}</span></div>`).join("")
+      || '<div class="ps-empty">Nothing to do.</div>');
+  } catch (e) { toast(e.message || e, "error"); }
+});
+if ($("pt-apply")) $("pt-apply").addEventListener("click", async () => {
+  if (!ptPreviewId) return;
+  try {
+    const done = await ndjsonPost("/api/proxy-tools/apply",
+      {preview_id: ptPreviewId},
+      ev => { if (ev.event === "applied" || ev.event === "skipped")
+        ptShow(`<div class="ps-empty">${esc(ev.profile)}: ${ev.ok ? "applied" : "skipped — " + esc(ev.reason || "")} (${ev.index + 1}/${ev.total})</div>`); });
+    ptPreviewId = null; $("pt-apply").disabled = true;
+    toast(((done && done.applied) || 0) + " applied, " +
+          ((done && done.skipped) || 0) + " skipped", "ok");
+    renderSpares(); refreshProfiles();
+  } catch (e) { toast(e.message || e, "error"); }
+});
+["pt-mode", "pt-assignment", "pt-names", "pt-proxies"].forEach(id => {
+  const el = $(id);
+  if (!el) return;
+  const invalidate = () => {
+    if (!ptPreviewId) return;
+    ptPreviewId = null;
+    if ($("pt-apply")) $("pt-apply").disabled = true;
+    ptShow('<div class="ps-empty">Inputs changed since preview — run Preview again before applying.</div>');
+  };
+  el.addEventListener("input", invalidate);
+  el.addEventListener("change", invalidate);
+});
+async function renderBackups() {
+  const box = $("bk-list");
+  box.innerHTML = '<div class="ps-empty">Loading…</div>';
+  try {
+    const data = await req("GET", "/api/backups");
+    box.innerHTML = (data.profiles || []).map(p => {
+      const latest = (p.backups || [])[0];
+      return `<div class="ps-group-row"><span>${esc(p.profile)}</span>` +
+        `<span class="ps-tag">${p.running ? "running" : (p.due ? "due" : "backed up")}</span>` +
+        `<span class="dim">${latest ? esc(latest.filename) : "no backup yet"}</span>` +
+        (latest ? `<button type="button" class="ps-btn ghost sm" data-restore="${esc(p.profile)}" data-file="${esc(latest.filename)}">Restore as new</button>` : "") +
+        `</div>`;
+    }).join("") || '<div class="ps-empty">No profiles.</div>';
+    box.querySelectorAll("[data-restore]").forEach(btn =>
+      btn.addEventListener("click", async () => {
+        if (!(await psConfirm({
+          title: `Restore backup of "${btn.dataset.restore}" as a new profile?`,
+          body: btn.dataset.file || "",
+          confirmLabel: "Restore",
+        }))) return;
+        try {
+          const out = await req("POST", "/api/backups/restore", JSON.stringify({
+            profile: btn.dataset.restore, filename: btn.dataset.file}));
+          toast("Restored as " + out.profile, "ok");
+          renderBackups(); refreshProfiles();
+        } catch (e) { toast(e.message || e, "error"); }
+      }));
+  } catch (e) { box.innerHTML = `<div class="ps-empty">${esc(e.message || e)}</div>`; }
+}
+if ($("nav-backups")) $("nav-backups").addEventListener("click", () => {
+  renderBackups(); openModal("modal-backups");
+});
+if ($("bk-run-due")) $("bk-run-due").addEventListener("click", async () => {
+  try {
+    const out = await req("POST", "/api/backups/run-due", "{}");
+    toast(out.created + " backup(s) created, " + out.skipped + " skipped", "ok");
+    renderBackups();
+  } catch (e) { toast(e.message || e, "error"); }
+});
+if ($("bk-checkpoint")) $("bk-checkpoint").addEventListener("click", async () => {
+  try {
+    await req("POST", "/api/backups/checkpoint", "{}");
+    toast("Checkpoints done", "ok"); renderBackups();
+  } catch (e) { toast(e.message || e, "error"); }
+});
+if ($("bk-save-password")) $("bk-save-password").addEventListener("click", async () => {
+  if (!$("bk-password").value) {
+    const plain = await psConfirm({
+      title: "Switch to plain (unencrypted) backups?",
+      body: "The backup password is empty. Future backups will not be encrypted.",
+      confirmLabel: "Use plain backups", danger: true,
+    });
+    if (!plain) return;
+  }
+  try {
+    const out = await req("POST", "/api/backups/password",
+      JSON.stringify({password: $("bk-password").value}));
+    $("bk-password").value = "";
+    toast(out.encrypted_backups ? "Encrypted backups ON" : "Plain backups", "ok");
+  } catch (e) { toast(e.message || e, "error"); }
+});
+function totpShow(msg) {
+  const box = $("totp-result"); box.hidden = false;
+  box.innerHTML = `<div class="ps-empty">${esc(msg)}</div>`;
+}
+if ($("totp-save")) $("totp-save").addEventListener("click", async () => {
+  const name = $("totp-profile").value.trim();
+  if (!name) { toast("Profile name likho", "error"); return; }
+  try {
+    await req("PUT", "/api/profiles/" + encodeURIComponent(name) + "/totp",
+      JSON.stringify({secret: $("totp-secret").value}));
+    $("totp-secret").value = "";
+    totpShow("2FA secret saved for " + name + " (encrypted).");
+  } catch (e) { toast(e.message || e, "error"); }
+});
+if ($("totp-copy")) $("totp-copy").addEventListener("click", async () => {
+  const name = $("totp-profile").value.trim();
+  if (!name) { toast("Profile name likho", "error"); return; }
+  try {
+    const out = await req("POST",
+      "/api/profiles/" + encodeURIComponent(name) + "/totp/code", "{}");
+    copyText(out.code, "2FA code copied (" + out.seconds_remaining + "s left)");
+    totpShow("Code copied — valid " + out.seconds_remaining + "s.");
+  } catch (e) { toast(e.message || e, "error"); }
+});
+if ($("totp-delete")) $("totp-delete").addEventListener("click", async () => {
+  const name = $("totp-profile").value.trim();
+  if (!name) { toast("Profile name likho", "error"); return; }
+  if (!(await psConfirm({
+    title: `Delete the 2FA secret for "${name}"?`,
+    body: "You will need the original secret to add it back.",
+    confirmLabel: "Delete", danger: true,
+  }))) return;
+  try {
+    await req("DELETE", "/api/profiles/" + encodeURIComponent(name) + "/totp");
+    totpShow("2FA secret removed for " + name + ".");
+  } catch (e) { toast(e.message || e, "error"); }
+});
+if ($("comp-dry-run")) $("comp-dry-run").addEventListener("click", async () => {
+  const input = $("comp-file");
+  if (!input.files || !input.files[0]) { toast("File chuno pehle", "error"); return; }
+  const form = new FormData(); form.append("file", input.files[0]);
+  const box = $("comp-result"); box.hidden = false;
+  box.innerHTML = '<div class="ps-empty">Parsing…</div>';
+  try {
+    const out = await req("POST", "/api/migrate/competitor/dry-run", form, {raw: true});
+    const s = out.summary || {};
+    box.innerHTML =
+      `<div class="ps-empty">${s.create} create · ${s.skip} skip · ${s.with_proxy} with proxy · ` +
+      `ignored: ${esc((out.ignored_columns || []).join(", ") || "none")} · ` +
+      `dropped credentials: ${esc((out.dropped_columns || []).join(", ") || "none")}</div>` +
+      (out.rows || []).slice(0, 50).map(r =>
+        `<div class="ps-group-row"><span>${esc(r.name || "(unnamed)")}</span>` +
+        `<span class="ps-tag">${esc(r.action)}</span>` +
+        `<span class="dim">${esc((r.problems || []).join("; "))}</span></div>`).join("");
+  } catch (e) { toast(e.message || e, "error"); }
+});
+
 /* ---------------- Boot ---------------- */
-(async function boot() {
-  applyThemeIcon();
-  const themeBtn = $("btn-theme"), logoutBtn = $("btn-logout");
-  if (themeBtn) themeBtn.addEventListener("click", () =>
-    setTheme(currentTheme() === "light" ? "dark" : "light"));
-  if (logoutBtn) logoutBtn.addEventListener("click", logout);
-  await requireAuth();  // redirects to /login when there is no valid session
-  try { state.proxies = await api.listProxies(); } catch { /* non-fatal */ }
-  await refreshGroups();
-  renderProfilesSkeleton();
-  await refreshProfiles();
+function wireBootForms() {
+  if (wireBootForms._done) return;
+  wireBootForms._done = true;
   const gf = $("form-group-new");
   if (gf) gf.addEventListener("submit", onGroupCreate);
   const pf = $("form-proxy-new");
@@ -3659,6 +5282,25 @@ if ($("btn-rpa-create")) $("btn-rpa-create").addEventListener("click", async () 
   if (eub) eub.addEventListener("click", onExtensionUpload);
   const rf = $("form-rpa-run");
   if (rf) rf.addEventListener("submit", onRpaRun);
+}
+
+(async function boot() {
+  applyThemeIcon();
+  wireBootForms();  // before any await: slow backend must not leave
+                    // forms doing native submits / page reloads
+  const themeBtn = $("btn-theme"), logoutBtn = $("btn-logout");
+  if (themeBtn) themeBtn.addEventListener("click", () =>
+    setTheme(currentTheme() === "light" ? "dark" : "light"));
+  if (logoutBtn) logoutBtn.addEventListener("click", logout);
+  // Boot must reach the profile list even if an early call hangs or
+  // fails — skeleton-forever is the Dec 12 regression. requireAuth
+  // still redirects on 401; other failures fall through to the list,
+  // which renders its own error + retry.
+  try { await requireAuth(); } catch { /* list shows the error */ }
+  try { state.proxies = await api.listProxies(); } catch { /* non-fatal */ }
+  try { await refreshGroups(); } catch { /* non-fatal */ }
+  renderProfilesSkeleton();
+  await refreshProfiles();
 })();
 
 /* ---------------- External API page (Worker A) ---------------- */
@@ -3677,8 +5319,40 @@ if ($("nav-api")) $("nav-api").addEventListener("click", async () => {
   if (me && me.role !== "admin") { toast("API management needs the admin role", "error"); return; }
   renderApiSnippet();
   renderAiAccess();
+  renderAdsPowerCompat();
   await Promise.all([renderApiKeys(), renderWebhooks()]);
   openModal("modal-api");
+});
+
+/* AdsPower Local API compatibility toggle (opt-in, default off).
+   Admin-session endpoint; the facade itself is unauthenticated
+   loopback-only while enabled — see the risk label in the modal. */
+async function renderAdsPowerCompat() {
+  const box = $("adspower-compat-toggle");
+  const state = $("adspower-compat-state");
+  if (!box) return;
+  try {
+    const r = await req("GET", "/api/adspower-compat");
+    box.checked = !!r.enabled;
+    if (state) state.textContent = r.enabled
+      ? "ON — AdsPower tools can connect at " + (r.base_url || "http://127.0.0.1:8765")
+      : "OFF — the AdsPower-compatible routes answer 404.";
+  } catch (e) {
+    if (state) state.textContent = "Could not read the toggle state (admin only).";
+  }
+}
+if ($("adspower-compat-toggle")) $("adspower-compat-toggle").addEventListener("change", async (e) => {
+  const enabled = e.target.checked;
+  try {
+    const r = await req("POST", "/api/adspower-compat", JSON.stringify({enabled}));
+    toast(r.enabled
+      ? "AdsPower Local API compatibility ON (loopback only)"
+      : "AdsPower Local API compatibility OFF", "success");
+  } catch (err) {
+    e.target.checked = !enabled;
+    toast("Toggle failed: " + (err.message || err), "error");
+  }
+  renderAdsPowerCompat();
 });
 
 function renderApiSnippet() {
@@ -3692,10 +5366,8 @@ print(requests.get(f"{BASE}/profiles", headers=H).json())
 requests.post(f"{BASE}/profiles/my-profile/launch", headers=H)
 print(requests.get(f"{BASE}/profiles/my-profile/status", headers=H).json())`;
 }
-if ($("btn-copy-snippet")) $("btn-copy-snippet").addEventListener("click", () => {
-  navigator.clipboard.writeText($("api-snippet").textContent);
-  toast("Snippet copied", "success");
-});
+if ($("btn-copy-snippet")) $("btn-copy-snippet").addEventListener("click", () =>
+  copyText($("api-snippet").textContent, "Snippet copied"));
 
 /* AI Access panel: addresses + copy-ready snippets, built from the
    address the dashboard was opened with (127.0.0.1 locally, or the
@@ -3712,10 +5384,8 @@ function renderAiAccess() {
 }
 function wireAiCopy(btnId, elId, label) {
   const b = $(btnId);
-  if (b) b.addEventListener("click", () => {
-    navigator.clipboard.writeText($(elId).textContent);
-    toast(label + " copied", "success");
-  });
+  if (b) b.addEventListener("click", () =>
+    copyText($(elId).textContent, label + " copied"));
 }
 wireAiCopy("btn-copy-mcp-url", "ai-mcp-url", "MCP address");
 wireAiCopy("btn-copy-api-url", "ai-api-url", "API address");
@@ -3734,7 +5404,7 @@ async function renderApiKeys() {
       <span>${(k.scopes || []).map(esc).join(", ")}</span>
       <span class="dim">${k.revoked ? "revoked" : "active"}</span>
       <span style="flex:1"></span>
-      ${k.revoked ? "" : `<button class="ps-btn ghost" data-revoke-key="${k.id}">Revoke</button>`}
+      ${k.revoked ? "" : `<button class="ps-btn ghost" data-revoke-key="${esc(k.id)}">Revoke</button>`}
     </div>`).join("") : `<div class="ps-empty">No API keys yet.</div>`;
   wrap.querySelectorAll("[data-revoke-key]").forEach(b => b.addEventListener("click", async () => {
     if (!(await psConfirm({
@@ -3742,8 +5412,11 @@ async function renderApiKeys() {
       body: "Anything using this key will lose access immediately. This cannot be undone.",
       confirmLabel: "Revoke", danger: true,
     }))) return;
-    await api.revokeApiKey(b.dataset.revokeKey);
-    toast("Key revoked", "success"); renderApiKeys();
+    try {
+      await api.revokeApiKey(b.dataset.revokeKey);
+      toast("Key revoked", "success");
+    } catch (e) { toast("Revoke failed: " + (e.message || e), "error"); }
+    renderApiKeys();
   }));
 }
 
@@ -3751,6 +5424,8 @@ if ($("form-api-key")) $("form-api-key").addEventListener("submit", async (e) =>
   e.preventDefault();
   const name = $("api-key-name").value.trim();
   const scopes = [...document.querySelectorAll(".api-scope:checked")].map(c => c.value);
+  if (!name) { markInvalid($("api-key-name"), "Key name is required."); return; }
+  if (!scopes.length) { toast("Select at least one scope", "error"); return; }
   try {
     const r = await api.issueApiKey(name, scopes);
     const box = $("api-key-once");
@@ -3771,8 +5446,8 @@ async function renderWebhooks() {
       <span class="ps-mono">${esc(w.url)}</span>
       <span class="dim">${(w.events || []).map(esc).join(", ")}</span>
       <span style="flex:1"></span>
-      <button class="ps-btn ghost" data-test-wh="${w.id}">Test</button>
-      <button class="ps-btn ghost" data-del-wh="${w.id}">Delete</button>
+      <button class="ps-btn ghost" data-test-wh="${esc(w.id)}">Test</button>
+      <button class="ps-btn ghost" data-del-wh="${esc(w.id)}">Delete</button>
     </div>`).join("") : `<div class="ps-empty">No webhooks yet.</div>`;
   wrap.querySelectorAll("[data-del-wh]").forEach(b => b.addEventListener("click", async () => {
     if (!(await psConfirm({
@@ -3780,8 +5455,11 @@ async function renderWebhooks() {
       body: "This cannot be undone.",
       confirmLabel: "Delete", danger: true,
     }))) return;
-    await api.deleteWebhook(b.dataset.delWh);
-    toast("Webhook deleted", "success"); renderWebhooks();
+    try {
+      await api.deleteWebhook(b.dataset.delWh);
+      toast("Webhook deleted", "success");
+    } catch (e) { toast("Delete failed: " + (e.message || e), "error"); }
+    renderWebhooks();
   }));
   wrap.querySelectorAll("[data-test-wh]").forEach(b => b.addEventListener("click", async () => {
     try {
@@ -3795,9 +5473,22 @@ if ($("form-webhook")) $("form-webhook").addEventListener("submit", async (e) =>
   e.preventDefault();
   const url = $("webhook-url").value.trim();
   const events = [...document.querySelectorAll(".wh-event:checked")].map(c => c.value);
+  if (!/^https?:\/\//.test(url)) {
+    markInvalid($("webhook-url"), "Enter an http(s) webhook URL."); return;
+  }
+  if (!events.length) { toast("Select at least one event", "error"); return; }
   try {
     await api.registerWebhook(url, events);
     $("webhook-url").value = "";
     toast("Webhook added", "success"); renderWebhooks();
   } catch (err) { toast("Add failed: " + (err.message || err), "error"); }
+});
+
+if ($("edit-multi-tags")) $("edit-multi-tags").addEventListener("input", () => {
+  // Local preview only — tags persist on Save (collectEditPayload
+  // diff), so Cancel really cancels.
+  const tags = $("edit-multi-tags").value.split(",")
+    .map(t => t.trim()).filter(Boolean);
+  setHtml("edit-multi-tags-list", tags.map(t =>
+    `<span class="ps-tag">🏷 ${esc(t)}</span>`).join(" "));
 });

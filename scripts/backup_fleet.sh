@@ -41,11 +41,11 @@
 # WHAT IT DOES
 #
 #   * Resolves the profiles directory exactly like src.paths.profiles_dir():
-#         $ANTIDECT_HOME/profiles          (when ANTIDECT_HOME is set — wins)
+#         $ANTIDETECT_HOME/profiles          (when ANTIDETECT_HOME is set — wins)
 #         ~/.antidetect-browser/profiles   (legacy dir, when it already exists)
 #         ~/.antidetect/profiles           (fresh-install default)
 #   * For every immediate subdirectory <name> of that dir, runs:
-#         restic backup --tag "profile:<name>" <profiles_dir>/<name>
+#         restic backup --exclude caches --tag "profile:<name>" <profiles_dir>/<name>
 #   * Prints `restic snapshots` at the end so you can verify what landed.
 #
 # ------------------------------------------------------------------------------
@@ -57,11 +57,13 @@
 #                       never lands in shell history:
 #                         read -rsp "restic password: " RESTIC_PASSWORD; export RESTIC_PASSWORD; echo
 #
-#   ANTIDECT_HOME       (optional) same override the app honors; changes which
+#   ANTIDETECT_HOME       (optional) same override the app honors; changes which
 #                       profiles dir is backed up.
 #
-# EXIT STATUS: 0 when every profile backed up cleanly (or dry-run cleanly),
-#              1 on misconfiguration or when any profile backup failed.
+# EXIT STATUS: 0 when every profile backed up cleanly (or dry-run cleanly)
+#              AND the snapshot listing verified it; 1 on misconfiguration,
+#              any failed/skipped (symlinked) profile, an empty fleet, or
+#              a failed snapshot listing. Browser caches are excluded.
 # ==============================================================================
 set -euo pipefail
 
@@ -106,11 +108,11 @@ fi
 
 # -- resolve the profiles dir exactly like src.paths.profiles_dir() ------------
 # Resolution order (mirrors src/paths.py):
-#   1. $ANTIDECT_HOME when set and non-empty — wins unconditionally.
+#   1. $ANTIDETECT_HOME when set and non-empty — wins unconditionally.
 #   2. ~/.antidetect-browser when that directory already exists (legacy).
 #   3. ~/.antidetect otherwise (fresh installs).
-if [[ -n "${ANTIDECT_HOME:-}" ]]; then
-    DATA_HOME="$ANTIDECT_HOME"
+if [[ -n "${ANTIDETECT_HOME:-}" ]]; then
+    DATA_HOME="$ANTIDETECT_HOME"
 elif [[ -d "$HOME/.antidetect-browser" ]]; then
     DATA_HOME="$HOME/.antidetect-browser"
 else
@@ -120,7 +122,7 @@ PROFILES_DIR="$DATA_HOME/profiles"
 
 if [[ ! -d "$PROFILES_DIR" ]]; then
     echo "error: profiles dir not found: $PROFILES_DIR" >&2
-    echo "  (resolved from ANTIDECT_HOME=${ANTIDECT_HOME:-(unset)}; create a profile first or point ANTIDECT_HOME at your data home)" >&2
+    echo "  (resolved from ANTIDETECT_HOME=${ANTIDETECT_HOME:-(unset)}; create a profile first or point ANTIDETECT_HOME at your data home)" >&2
     exit 1
 fi
 
@@ -134,19 +136,25 @@ echo
 # -- back up each profile dir --------------------------------------------------
 FAILED=0
 BACKED_UP=0
+SKIPPED_LINKS=0
+# Browser caches are huge, churn constantly, and hold locked files;
+# backing them up bloats the repo and causes partial snapshots.
+CACHE_EXCLUDES=(--exclude Cache --exclude "Code Cache" --exclude GPUCache
+    --exclude cache2 --exclude startupCache --exclude ShaderCache
+    --exclude "Service Worker/CacheStorage")
 while IFS= read -r -d '' dir; do
     name="$(basename "$dir")"
     BACKED_UP=$((BACKED_UP + 1))
     echo "--- backing up profile '$name' ---"
     if [[ $DRY_RUN -eq 1 ]]; then
-        if "$RESTIC_BIN" backup --dry-run --tag "profile:$name" "$dir"; then
+        if "$RESTIC_BIN" backup --dry-run "${CACHE_EXCLUDES[@]}" --tag "profile:$name" "$dir"; then
             echo "    [dry-run ok] profile:$name"
         else
             echo "    [dry-run FAILED] profile:$name" >&2
             FAILED=$((FAILED + 1))
         fi
     else
-        if "$RESTIC_BIN" backup --tag "profile:$name" "$dir"; then
+        if "$RESTIC_BIN" backup "${CACHE_EXCLUDES[@]}" --tag "profile:$name" "$dir"; then
             echo "    [ok] profile:$name"
         else
             echo "    [FAILED] profile:$name" >&2
@@ -154,22 +162,42 @@ while IFS= read -r -d '' dir; do
         fi
     fi
     echo
-done < <(find "$PROFILES_DIR" -mindepth 1 -maxdepth 1 -type d -print0 | sort -z)
+done < <(find "$PROFILES_DIR" -mindepth 1 -maxdepth 1 -type d ! -type l -print0 | sort -z)
+
+# Symlinked profile dirs are NOT silently skipped: restic would store
+# the link itself, not the profile data. Name them and fail the run so
+# nobody believes those profiles are backed up.
+while IFS= read -r -d '' link; do
+    echo "error: symlinked profile dir NOT backed up: $link" >&2
+    echo "       (point ANTIDETECT_HOME at the real data home, or replace the link with the real dir)" >&2
+    SKIPPED_LINKS=$((SKIPPED_LINKS + 1))
+done < <(find "$PROFILES_DIR" -mindepth 1 -maxdepth 1 -type l -print0 | sort -z)
 
 if [[ $BACKED_UP -eq 0 ]]; then
-    echo "warning: no profile directories found under $PROFILES_DIR — nothing to back up."
+    echo "error: no profile directories found under $PROFILES_DIR — nothing was backed up." >&2
+    exit 1
 fi
 
 # -- final listing -------------------------------------------------------------
 echo "== snapshots in $RESTIC_REPOSITORY =="
+SNAPSHOTS_OK=1
 if ! "$RESTIC_BIN" snapshots; then
-    echo "warning: 'restic snapshots' failed (repo may not be initialized yet — run 'restic init' first)" >&2
+    echo "error: 'restic snapshots' failed — backup could not be verified (repo may not be initialized yet — run 'restic init' first)" >&2
+    SNAPSHOTS_OK=0
 fi
 echo
 
 # -- summary -------------------------------------------------------------------
 if [[ $FAILED -gt 0 ]]; then
     echo "RESULT: $FAILED of $BACKED_UP profile backup(s) FAILED." >&2
+    exit 1
+fi
+if [[ $SKIPPED_LINKS -gt 0 ]]; then
+    echo "RESULT: $SKIPPED_LINKS symlinked profile dir(s) were NOT backed up." >&2
+    exit 1
+fi
+if [[ $SNAPSHOTS_OK -eq 0 ]]; then
+    echo "RESULT: backups ran but snapshot listing failed — NOT verified." >&2
     exit 1
 fi
 if [[ $DRY_RUN -eq 1 ]]; then

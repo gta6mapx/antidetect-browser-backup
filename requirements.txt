@@ -1,40 +1,49 @@
-#   python -m venv .venv && .venv/bin/pip install -r requirements.txt
-# The vendored camoufox package still needs these runtime deps (install once):
-# Vendored browser/fingerprint code lives in vendor/ (no pip install needed for those).
-apify-fingerprint-datapoints
-cryptography
-language-tags
-numpy
-orjson
-platformdirs
-playwright>=1.40
-pytest>=8.0
-pyyaml
-requests
-PySocks  # BSD — SOCKS4/5 proxy support (proxy health checks)
-pproxy>=2.7.9  # MIT — local relay so Playwright can launch browsers with authenticated SOCKS proxies (src/proxy/relay.py)
-maxminddb  # Apache-2.0 — enables camoufox[geoip] (proxy exit-IP geolocation)
-# python_ghost_cursor (MIT) is OPTIONAL — install manually if wanted:
-#   pip install python_ghost_cursor
-# Its dependency `bezier` has no Python 3.14 wheels (build fails on Windows).
-# The behavior engine falls back to the built-in bezier mouse automatically.
-tlsmask==1.16.0  # MIT — browser-TLS impersonation for src/fingerprint/wire_checks.py; wraps bogdanfinn/tls-client (BSD-4-Clause)
-httpx
-rich
-rich-click
-screeninfo
-ua-parser
-# GUI backend (src/gui/server.py)
-fastapi
-uvicorn
-python-multipart
-mcp<2  # hosted MCP server at /mcp (src/mcp_host.py); also used by agent/mcp_server.py
-zstandard
-indexed_zstd
-click
-openpyxl
-pydantic
-# Phase 11: OSS integrations (1000-profile scale)
-rookie-cookies>=0.5.0  # MIT: bulk session-cookie audit across profile dirs
-tf-playwright-stealth>=1.0.0  # MIT: stealth init scripts for Patchright engine
-proxy-scraper-cli>=1.28.0  # MIT: verified free-proxy feed (warm-up tier only)
+# Pinned direct dependencies (improvement #18) — exact versions from
+# the reference venv, generated from requirements.in. DO NOT EDIT by
+# hand: edit requirements.in and regenerate with
+#   pip-compile --generate-hashes requirements.in -o requirements.txt
+# NOTE: hashes are absent because the build environment was offline
+# (pip-compile/pip download unavailable); versions are pinned so an
+# upstream breaking release cannot land untested. The first online
+# regeneration must add --hash lines; pc/update.bat should then use
+# --require-hashes. Transitive dependencies are resolved by pip
+# until that hashed lockfile exists.
+# openpyxl is the only unpinned entry (not present in the reference
+# venv to pin from); it is bounded <4. Pin it at the first online
+# regeneration. geoip2/python-ghost-cursor/starlette/anyio are direct
+# imports of src/ and were missing here (silent feature loss on a
+# fresh PC install) - pinned from the reference venv 2026-12-13.
+apify-fingerprint-datapoints==0.15.0
+cryptography==50.0.2
+language-tags==1.3.1
+numpy==2.5.3
+orjson==3.12.0
+platformdirs==4.12.3
+playwright==1.63.0
+PyYAML==6.0.3
+requests==2.34.2
+PySocks==1.7.1
+pproxy==2.7.9
+maxminddb==3.2.0
+geoip2==5.3.0
+python-ghost-cursor==0.1.1
+starlette==1.7.0
+anyio==4.15.1
+tlsmask==1.16.0
+httpx==0.28.1
+rich==15.0.0
+rich-click==1.9.9
+screeninfo==0.8.1
+ua-parser==1.0.2
+fastapi==0.142.2
+uvicorn==0.54.0
+python-multipart==0.0.32
+mcp==1.30.0
+zstandard==0.25.0
+indexed_zstd==1.7.1
+click==8.5.0
+pydantic==2.13.5
+rookie-cookies==0.6.0
+proxy-scraper-cli==1.28.0
+psutil==7.2.2
+openpyxl>=3.1,<4

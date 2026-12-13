@@ -11,7 +11,7 @@
       if (t === "light") document.documentElement.setAttribute("data-theme", "light");
     } catch (e) {}
   </script>
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="style.css?v=20261213c">
 </head>
 <body>
   <div class="ps-shell">
@@ -32,6 +32,7 @@
         <div class="ps-nav-h">Automation</div>
         <button class="ps-navitem" id="nav-sync"><span class="ps-nav-ic">&#8646;</span><span>Synchronizer</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
         <button class="ps-navitem" id="nav-rpa"><span class="ps-nav-ic">&#129302;</span><span>RPA</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
+        <button class="ps-navitem" id="nav-warmup"><span class="ps-nav-ic">&#128293;</span><span>Warm-up</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
         <div class="ps-nav-h">Team</div>
         <button class="ps-navitem" id="nav-activity"><span class="ps-nav-ic">&#128221;</span><span>Activity</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
         <button class="ps-navitem" id="nav-users"><span class="ps-nav-ic">&#128101;</span><span>Users</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
@@ -39,6 +40,8 @@
         <button class="ps-navitem" id="nav-scraper"><span class="ps-nav-ic">&#127758;</span><span>Proxy Scraper</span></button>
         <button class="ps-navitem" id="nav-bulk"><span class="ps-nav-ic">&#8681;</span><span>Bulk Import</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
         <button class="ps-navitem" id="nav-import" title="Import profiles from an AdsPower / GoLogin export file"><span class="ps-nav-ic">&#8678;</span><span>Import (AdsPower)</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
+        <button class="ps-navitem" id="nav-proxy-tools"><span class="ps-nav-ic">&#128295;</span><span>Bulk Proxy Tools</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
+        <button class="ps-navitem" id="nav-backups"><span class="ps-nav-ic">&#128190;</span><span>Backups &amp; 2FA</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
         <button class="ps-navitem" id="nav-api"><span class="ps-nav-ic">&#128273;</span><span>API</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
         <button class="ps-navitem" id="nav-prefs"><span class="ps-nav-ic">&#9881;</span><span>Preferences</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
       </nav>
@@ -61,7 +64,7 @@
       <div class="ps-stats">
         <div class="ps-stat">
           <div class="ps-stat-ic">&#9783;</div>
-          <div><div class="ps-stat-val" id="stat-profiles">0</div><div class="ps-stat-label">Profiles</div></div>
+          <div><div class="ps-stat-val" id="stat-profiles">0</div><div class="ps-stat-label" id="stat-profiles-label">Profiles</div></div>
         </div>
         <div class="ps-stat">
           <div class="ps-stat-ic pulse" id="stat-running-ic">&#9679;</div>
@@ -105,6 +108,7 @@
           <button class="ps-btn danger sm" id="bulk-delete">&#10005; Delete</button>
           <button class="ps-btn ghost sm" id="bulk-clear">Clear</button>
         </div>
+        <span id="list-count" class="ps-refresh-note" title="Profiles shown"></span>
         <span id="refresh-note" class="ps-refresh-note"></span>
       </div>
 
@@ -114,7 +118,7 @@
             <thead>
               <tr>
                 <th><input type="checkbox" id="select-all" title="Select all"></th>
-                <th>No.</th><th>ID</th><th>Group</th><th>Name</th><th>IP</th>
+                <th>No.</th><th>Status</th><th>Group</th><th>Name</th><th>IP</th>
                 <th>Last opened</th><th>Platform</th><th>Tags</th><th>Remark</th>
                 <th style="text-align:right">Action</th>
               </tr>
@@ -243,11 +247,15 @@
                 </div>
               </div>
               <div class="ps-field">
-                <label class="ps-flabel" for="np-group">Group <span class="ps-req">*</span></label>
+                <label class="ps-flabel" for="np-group">Group</label>
                 <div class="ps-in-wrap">
                   <select class="ps-in" id="np-group"></select>
                   <button type="button" class="ps-btn ghost sm" id="np-tags-btn">🏷️ Tags</button>
                 </div>
+              </div>
+              <div class="ps-field">
+                <label class="ps-flabel" for="np-tags">Tags</label>
+                <input class="ps-in" id="np-tags" type="text" placeholder="Comma-separated tags">
               </div>
               <div class="ps-field">
                 <label class="ps-flabel" for="np-cookie">Cookie</label>
@@ -271,28 +279,88 @@
                   <button type="button" class="ps-seg-btn" data-val="saved">Saved Proxies</button>
                 </div>
               </div>
-              <div class="ps-field">
-                <label class="ps-flabel" for="np-proxy">Proxy</label>
-                <select class="ps-in" id="np-proxy"></select>
+              <div id="np-proxy-saved" hidden>
+                <div class="ps-field">
+                  <label class="ps-flabel" for="np-proxy">Proxy</label>
+                  <select class="ps-in" id="np-proxy"><option value="">None (direct)</option></select>
+                  <div style="margin-top:8px"><button type="button" class="ps-btn ghost sm" id="np-px-test-saved">Check Proxy</button>
+                  <span id="np-px-result-saved" class="ps-hint"></span></div>
+                </div>
               </div>
-              <div class="ps-field">
-                <label class="ps-flabel" for="np-proxy-type">Proxy type</label>
-                <select class="ps-in" id="np-proxy-type">
-                  <option value="">No Proxy (direct)</option>
-                  <option value="http">HTTP</option>
-                  <option value="https">HTTPS</option>
-                  <option value="socks5">SOCKS5</option>
-                  <option value="socks4">SOCKS4</option>
-                </select>
+              <div id="np-proxy-custom">
+                <div class="ps-field">
+                  <label class="ps-flabel" for="np-proxy-type">Proxy type</label>
+                  <select class="ps-in" id="np-proxy-type">
+                    <option value="">No Proxy (direct)</option>
+                    <option value="http">HTTP</option>
+                    <option value="https">HTTPS</option>
+                    <option value="socks5">Socks5</option>
+                    <option value="socks4">Socks4</option>
+                  </select>
+                </div>
+                <div class="ps-field">
+                  <label class="ps-flabel" for="np-px-ipchecker">IP checker</label>
+                  <select class="ps-in" id="np-px-ipchecker">
+                    <option value="ip2location">IP2Location</option>
+                    <option value="ipapi">ip-api.com</option>
+                    <option value="ipinfo">ipinfo.io</option>
+                  </select>
+                </div>
+                <div class="ps-field">
+                  <label class="ps-flabel">Host:Port</label>
+                  <div class="ps-hostport">
+                    <input class="ps-in" id="np-proxy-host" type="text" placeholder="proxy.example.com">
+                    <span class="ps-hostport-sep">:</span>
+                    <input class="ps-in" id="np-proxy-port" type="number" placeholder="8080">
+                    <button type="button" class="ps-btn ghost sm" id="np-px-test">Check Proxy</button>
+                    <button type="button" class="ps-icon-btn" id="np-px-paste" title="Paste from clipboard">📋</button>
+                  </div>
+                  <span id="np-px-result" class="ps-hint"></span>
+                </div>
+                <div class="ps-field">
+                  <label class="ps-flabel" for="np-proxy-user">Proxy username</label>
+                  <input class="ps-in" id="np-proxy-user" type="text" placeholder="username">
+                </div>
+                <div class="ps-field">
+                  <label class="ps-flabel" for="np-proxy-pass">Proxy Password</label>
+                  <input class="ps-in" id="np-proxy-pass" type="password" placeholder="••••••">
+                </div>
+                <div class="ps-field">
+                  <label class="ps-flabel" for="np-px-changeurl">Change IP URL</label>
+                  <div class="ps-in-wrap">
+                    <input class="ps-in" id="np-px-changeurl" type="text" placeholder="Enter Change IP URL">
+                    <button type="button" class="ps-icon-btn" id="np-px-refresh-url" title="Refresh">🔄</button>
+                  </div>
+                </div>
+                <div class="ps-field">
+                  <label class="ps-flabel" for="np-px-name">Save as <span class="ps-flabel-hint">(optional)</span></label>
+                  <input class="ps-in" id="np-px-name" type="text" placeholder="e.g. my-proxy-1">
+                </div>
               </div>
+              <p class="ps-hint">Attach a proxy to route this profile's traffic.</p>
             </div>
             <!-- Platform section -->
             <div class="ps-tabpane" data-pane="platform">
               <div class="ps-field">
                 <label class="ps-flabel">Platform</label>
+                <div id="np-platform-list" class="ps-platform-list"></div>
                 <div class="ps-add-box" id="np-platform-box">
-                  <button type="button" class="ps-add-btn">+ Add Platform Account</button>
+                  <button type="button" class="ps-add-btn" id="np-add-platform">+ Add Platform Account</button>
                 </div>
+              </div>
+              <div class="ps-field">
+                <label class="ps-flabel" for="np-platform-acct">Platform account</label>
+                <select class="ps-in" id="np-platform-acct">
+                  <option value="">None</option>
+                  <option value="facebook">Facebook</option>
+                  <option value="google">Google</option>
+                  <option value="tiktok">TikTok</option>
+                  <option value="instagram">Instagram</option>
+                  <option value="twitter">Twitter/X</option>
+                  <option value="amazon">Amazon</option>
+                  <option value="youtube">YouTube</option>
+                  <option value="other">Other</option>
+                </select>
               </div>
               <div class="ps-field">
                 <label class="ps-flabel" for="np-tabs">Tabs</label>
@@ -301,46 +369,206 @@
             </div>
             <!-- Fingerprint section -->
             <div class="ps-tabpane" data-pane="fingerprint">
-              <div class="ps-field">
-                <label class="ps-flabel">WebRTC</label>
-                <div class="ps-pills" id="np-webrtc">
-                  <button type="button" class="ps-pill" data-val="forward">Forward</button>
-                  <button type="button" class="ps-pill" data-val="replace">Replace</button>
-                  <button type="button" class="ps-pill" data-val="real">Real</button>
-                  <button type="button" class="ps-pill" data-val="disabled">Disabled</button>
-                  <button type="button" class="ps-pill active" data-val="proxy">Proxy UDP</button>
+            <div class="ps-field">
+              <label class="ps-flabel">WebRTC</label>
+              <div class="ps-pills" id="np-webrtc">
+                <button type="button" class="ps-pill" data-val="forward">Forward</button>
+                <button type="button" class="ps-pill" data-val="replace">Replace</button>
+                <button type="button" class="ps-pill" data-val="real">Real</button>
+                <button type="button" class="ps-pill" data-val="disabled">Disabled</button>
+                <button type="button" class="ps-pill active" data-val="proxy">Proxy UDP</button>
+              </div>
+              <p class="ps-hint">Stops websites from seeing your real network address.</p>
+            </div>
+            <div class="ps-field">
+              <label class="ps-flabel">Timezone</label>
+              <div class="ps-pills" id="np-timezone">
+                <button type="button" class="ps-pill active" data-val="ip">Based on IP</button>
+                <button type="button" class="ps-pill" data-val="real">Real</button>
+                <button type="button" class="ps-pill" data-val="custom">Custom</button>
+              </div>
+              <input class="ps-in" id="np-tz" type="text" placeholder="e.g. America/New_York" style="margin-top:8px" hidden>
+              <p class="ps-hint">The time zone websites see. Best kept matching your proxy's country.</p>
+            </div>
+            <div class="ps-field">
+              <label class="ps-flabel">Location</label>
+              <div class="ps-pills" id="np-loc-mode">
+                <button type="button" class="ps-pill active" data-val="ip">Based on IP</button>
+                <button type="button" class="ps-pill" data-val="custom">Custom</button>
+                <button type="button" class="ps-pill" data-val="block">Block</button>
+              </div>
+              <div class="ps-radio-row" style="margin-top:8px">
+                <label class="ps-radio"><input type="radio" name="np-loc-perm" value="ask" checked> <span>Ask each time</span></label>
+                <label class="ps-radio"><input type="radio" name="np-loc-perm" value="allow"> <span>Always allow</span></label>
+              </div>
+              <div class="ps-row" id="np-loc-custom" style="margin-top:8px" hidden>
+                <div class="ps-field"><label class="ps-flabel" for="np-lat">Latitude</label><input class="ps-in" id="np-lat" type="number" step="any" min="-90" max="90" placeholder="52.5200"></div>
+                <div class="ps-field"><label class="ps-flabel" for="np-lng">Longitude</label><input class="ps-in" id="np-lng" type="number" step="any" min="-180" max="180" placeholder="13.4050"></div>
+              </div>
+              <p class="ps-hint">The location websites are shown when they ask for it.</p>
+            </div>
+            <div class="ps-field">
+              <label class="ps-flabel">Language</label>
+              <div class="ps-pills" id="np-lang-mode">
+                <button type="button" class="ps-pill active" data-val="ip">Based on IP</button>
+                <button type="button" class="ps-pill" data-val="custom">Custom</button>
+              </div>
+              <input class="ps-in" id="np-locale" type="text" placeholder="e.g. en-US" style="margin-top:8px" hidden>
+              <p class="ps-hint">The language your browser tells websites you use.</p>
+            </div>
+            <div class="ps-field">
+              <label class="ps-flabel">Display language</label>
+              <div class="ps-pills" id="np-displang-mode">
+                <button type="button" class="ps-pill active" data-val="based">Based on Language</button>
+                <button type="button" class="ps-pill" data-val="real">Real</button>
+                <button type="button" class="ps-pill" data-val="custom">Custom</button>
+              </div>
+              <input class="ps-in" id="np-display-locale" type="text" placeholder="e.g. de-DE" style="margin-top:8px" hidden>
+              <p class="ps-hint">The language shown in the browser's own menus.</p>
+            </div>
+            <div class="ps-field">
+              <label class="ps-flabel">Screen Resolution</label>
+              <div class="ps-pills" id="np-screen-mode">
+                <button type="button" class="ps-pill active" data-val="predefined">Predefined</button>
+                <button type="button" class="ps-pill" data-val="custom">Custom</button>
+              </div>
+              <select class="ps-in" id="np-screen-preset" style="margin-top:8px">
+                <option value="ua">Based on User-Agent</option>
+                <option value="1920x1080">1920 × 1080</option>
+                <option value="1366x768">1366 × 768</option>
+                <option value="1536x864">1536 × 864</option>
+                <option value="1440x900">1440 × 900</option>
+                <option value="2560x1440">2560 × 1440</option>
+              </select>
+              <div class="ps-row" id="np-screen-custom" style="margin-top:8px" hidden>
+                <div class="ps-field">
+                  <input class="ps-in" id="np-sw" type="number" min="800" max="7680" placeholder="Width">
                 </div>
-                <p class="ps-hint">Stops websites from seeing your real network address.</p>
+                <div class="ps-field">
+                  <input class="ps-in" id="np-sh" type="number" min="600" max="4320" placeholder="Height">
+                </div>
+              </div>
+              <p class="ps-hint">The screen size websites think you have.</p>
+            </div>
+            <div class="ps-field">
+              <label class="ps-flabel">Fonts</label>
+              <div class="ps-pills" id="np-fonts-mode">
+                <button type="button" class="ps-pill active" data-val="default">Default</button>
+                <button type="button" class="ps-pill" data-val="custom">Custom</button>
+              </div>
+              <textarea class="ps-in" id="np-fonts" rows="3" placeholder="One font per line" style="margin-top:8px" hidden></textarea>
+              <p class="ps-hint">The list of fonts websites can check on this profile.</p>
+            </div>
+            <div class="ps-field">
+              <label class="ps-flabel">Hardware noise</label>
+              <div class="ps-noise-row">
+                <label class="ps-noise-item"><button type="button" class="ps-toggle on" data-val="canvas" role="switch" aria-checked="true"><span class="ps-knob"></span></button><span>Canvas</span></label>
+                <label class="ps-noise-item"><button type="button" class="ps-toggle" data-val="webgl" role="switch" aria-checked="false"><span class="ps-knob"></span></button><span>WebGL Image</span></label>
+                <label class="ps-noise-item"><button type="button" class="ps-toggle on" data-val="audio" role="switch" aria-checked="true"><span class="ps-knob"></span></button><span>AudioContext</span></label>
+                <label class="ps-noise-item"><button type="button" class="ps-toggle on" data-val="mediadevice" role="switch" aria-checked="true"><span class="ps-knob"></span></button><span>Media device [Auto]</span></label>
+                <label class="ps-noise-item"><button type="button" class="ps-toggle on" data-val="clientrects" role="switch" aria-checked="true"><span class="ps-knob"></span></button><span>ClientRects</span></label>
+                <label class="ps-noise-item"><button type="button" class="ps-toggle on" data-val="speech" role="switch" aria-checked="true"><span class="ps-knob"></span></button><span>SpeechVoices</span></label>
+              </div>
+              <p class="ps-hint">Adds tiny random changes so this profile's hardware looks unique instead of shared.</p>
+            </div>
+            <div class="ps-field">
+              <label class="ps-flabel">WebGL metadata</label>
+              <div class="ps-pills" id="np-webgl-mode">
+                <button type="button" class="ps-pill" data-val="real">Real</button>
+                <button type="button" class="ps-pill active" data-val="custom">Custom</button>
+              </div>
+              <div class="ps-field" style="margin-top:8px">
+                <label class="ps-flabel" for="np-webgl-vendor">Vendor</label>
+                <select class="ps-in" id="np-webgl-vendor">
+                  <option value="Google Inc. (Intel)">Google Inc. (Intel)</option>
+                  <option value="Google Inc. (NVIDIA)">Google Inc. (NVIDIA)</option>
+                  <option value="Google Inc. (AMD)">Google Inc. (AMD)</option>
+                  <option value="Google Inc.">Google Inc.</option>
+                </select>
               </div>
               <div class="ps-field">
-                <label class="ps-flabel">Timezone</label>
-                <div class="ps-pills" id="np-timezone">
-                  <button type="button" class="ps-pill active" data-val="ip">Based on IP</button>
-                  <button type="button" class="ps-pill" data-val="real">Real</button>
-                  <button type="button" class="ps-pill" data-val="custom">Custom</button>
+                <label class="ps-flabel" for="np-webgl-renderer">Renderer</label>
+                <div class="ps-in-wrap">
+                  <input class="ps-in ps-mono" id="np-webgl-renderer" type="text" placeholder="ANGLE (Intel, ...)">
+                  <button type="button" class="ps-icon-btn" id="np-renderer-shuffle" title="Random renderer">🔀</button>
                 </div>
-                <p class="ps-hint">The time zone websites see. Best kept matching your proxy's country.</p>
               </div>
-              <div class="ps-field">
-                <label class="ps-flabel">Hardware noise</label>
-                <div class="ps-toggles">
-                  <label class="ps-toggle-row"><span>Canvas</span><button type="button" class="ps-toggle" data-val="canvas" role="switch" aria-checked="false"><span class="ps-knob"></span></button></label>
-                  <label class="ps-toggle-row"><span>WebGL Image</span><button type="button" class="ps-toggle" data-val="webgl" role="switch" aria-checked="false"><span class="ps-knob"></span></button></label>
-                  <label class="ps-toggle-row"><span>AudioContext</span><button type="button" class="ps-toggle on" data-val="audio" role="switch" aria-checked="true"><span class="ps-knob"></span></button></label>
-                  <label class="ps-toggle-row"><span>Media device [Auto]</span><button type="button" class="ps-toggle on" data-val="mediadevice" role="switch" aria-checked="true"><span class="ps-knob"></span></button></label>
-                  <label class="ps-toggle-row"><span>ClientRects</span><button type="button" class="ps-toggle on" data-val="clientrects" role="switch" aria-checked="true"><span class="ps-knob"></span></button></label>
-                  <label class="ps-toggle-row"><span>SpeechVoices</span><button type="button" class="ps-toggle on" data-val="speech" role="switch" aria-checked="true"><span class="ps-knob"></span></button></label>
+              <p class="ps-hint">The graphics card name websites can read.</p>
+            </div>
+            <div class="ps-field">
+              <label class="ps-flabel">WebGPU</label>
+              <div class="ps-pills" id="np-webgpu-mode">
+                <button type="button" class="ps-pill active" data-val="based">Based on WebGL</button>
+                <button type="button" class="ps-pill" data-val="real">Real</button>
+                <button type="button" class="ps-pill" data-val="disabled">Disabled</button>
+              </div>
+              <p class="ps-hint">Newer graphics details websites can read. Usually follows WebGL.</p>
+            </div>
+            <div class="ps-field">
+              <button type="button" class="ps-link" id="np-fp-more">Show more ∨</button>
+            </div>
+            <div id="np-fp-advanced" hidden>
+              <div class="ps-row">
+                <div class="ps-field">
+                  <label class="ps-flabel" for="np-platform">Platform</label>
+                  <input class="ps-in" id="np-platform" type="text" placeholder="e.g. Win32">
                 </div>
-                <p class="ps-hint">Adds tiny random changes so this profile's hardware looks unique instead of shared.</p>
+                <div class="ps-field">
+                  <label class="ps-flabel" for="np-hw">Hardware concurrency</label>
+                  <input class="ps-in" id="np-hw" type="number" min="1" max="64">
+                </div>
+                <div class="ps-field">
+                  <label class="ps-flabel" for="np-mem">Device memory (GB)</label>
+                  <input class="ps-in" id="np-mem" type="number" min="1" max="64">
+                </div>
               </div>
+            </div>
             </div>
             <!-- Advanced section -->
             <div class="ps-tabpane" data-pane="advanced">
               <div class="ps-field">
                 <label class="ps-flabel" for="np-ext">Extension</label>
                 <select class="ps-in" id="np-ext">
-                  <option value="">Use team's extensions</option>
+                  <option value="team">Use team's extensions</option>
+                  <option value="custom">Custom selection</option>
+                  <option value="none">No extensions</option>
                 </select>
+                <p class="ps-hint">Enabled extensions are installed in the profile on launch; "No extensions" loads none.</p>
+              </div>
+              <div class="ps-field">
+                <label class="ps-flabel">Data Sync</label>
+                <div class="ps-pills" id="np-sync-mode">
+                  <button type="button" class="ps-pill active" data-val="global">Use global settings</button>
+                  <button type="button" class="ps-pill" data-val="custom">Customize</button>
+                </div>
+                <p class="ps-hint" data-scope-for="sync_mode">Stored for AdsPower parity — synchronizer sessions are started explicitly; no global sync settings exist yet.</p>
+              </div>
+              <div class="ps-field">
+                <label class="ps-flabel">Browser Settings</label>
+                <div class="ps-pills" id="np-bsettings-mode">
+                  <button type="button" class="ps-pill active" data-val="global">Use global settings</button>
+                  <button type="button" class="ps-pill" data-val="custom">Customize</button>
+                </div>
+                <p class="ps-hint" data-scope-for="bsettings_mode">Stored for AdsPower parity — per-profile settings below apply; no global browser-settings store exists yet.</p>
+              </div>
+              <div class="ps-field">
+                <label class="ps-flabel" for="np-humanize">Humanize input</label>
+                <select class="ps-in" id="np-humanize">
+                  <option value="">Default (on for agent drive; Camoufox cursor off)</option>
+                  <option value="1">On</option>
+                  <option value="0">Off</option>
+                </select>
+                <p class="ps-hint">Agent click/type/scroll and the Camoufox cursor follow this switch.</p>
+              </div>
+              <div class="ps-field">
+                <label class="ps-flabel">Startup</label>
+                <label class="ps-toggle-row"><span>Restore tabs from last session</span><button type="button" class="ps-toggle on" id="np-restore-tabs" role="switch" aria-checked="true"><span class="ps-knob"></span></button></label>
+                <p class="ps-hint">Off = only the Platform tab URLs open on launch.</p>
+              </div>
+              <div class="ps-field">
+                <label class="ps-flabel">Hardware acceleration</label>
+                <label class="ps-toggle-row"><span>Use GPU acceleration</span><button type="button" class="ps-toggle on" id="np-hw-accel" role="switch" aria-checked="true"><span class="ps-knob"></span></button></label>
+                <p class="ps-hint">Off can help on weak/virtual GPUs (Chromium --disable-gpu; Camoufox layers off).</p>
               </div>
               <div class="ps-field">
                 <label class="ps-flabel">Random fingerprint</label>
@@ -411,7 +639,7 @@
         <input type="hidden" id="edit-name">
         <div class="ps-tabpane active" data-pane="general">
           <div class="ps-field">
-            <label class="ps-flabel" for="edit-display-name">Name</label>
+            <label class="ps-flabel" for="edit-display-name">Name <span class="ps-flabel-hint">(rename moves cookies/extensions with it)</span></label>
             <div class="ps-in-wrap">
               <input class="ps-in" id="edit-display-name" type="text" maxlength="100" placeholder="Profile name">
               <span class="ps-counter" id="edit-name-counter">0 / 100</span>
@@ -469,6 +697,24 @@
             </div>
           </div>
           <div class="ps-field">
+            <label class="ps-flabel" for="edit-client-tag">Tag <span class="ps-flabel-hint">(sidebar folder; separate from Remark)</span></label>
+            <input class="ps-in" id="edit-client-tag" type="text" maxlength="100" placeholder="e.g. client-a">
+          </div>
+          <div class="ps-field">
+            <label class="ps-flabel" for="edit-multi-tags">Multi-tags <span class="ps-flabel-hint">(many per profile; comma-separated)</span></label>
+            <input class="ps-in" id="edit-multi-tags" type="text" placeholder="e.g. vip, eu, warmed">
+            <div id="edit-multi-tags-list" style="margin-top:6px"></div>
+          </div>
+          <div class="ps-field">
+            <label class="ps-flabel" for="edit-humanize">Humanize input</label>
+            <select class="ps-in" id="edit-humanize">
+              <option value="">Default (on for agent drive; Camoufox cursor off)</option>
+              <option value="1">On</option>
+              <option value="0">Off</option>
+            </select>
+            <p class="ps-hint">One per-profile switch: agent click/type/scroll and the Camoufox cursor follow it. Typing may include rare typo+backspace corrections.</p>
+          </div>
+          <div class="ps-field">
             <label class="ps-flabel" for="edit-group">Group</label>
             <select class="ps-in" id="edit-group"><option value="">Ungrouped</option></select>
           </div>
@@ -485,6 +731,8 @@
             <div class="ps-field">
               <label class="ps-flabel" for="edit-proxy">Proxy</label>
               <select class="ps-in" id="edit-proxy"><option value="">None (direct)</option></select>
+              <div style="margin-top:8px"><button type="button" class="ps-btn ghost sm" id="edit-px-test-saved">Check Proxy</button>
+              <span id="edit-px-result-saved" class="ps-hint"></span></div>
             </div>
           </div>
           <div id="edit-proxy-custom">
@@ -509,9 +757,9 @@
             <div class="ps-field">
               <label class="ps-flabel">Host:Port</label>
               <div class="ps-hostport">
-                <input class="ps-in" id="edit-px-host" type="text" placeholder="45.90.49.12">
+                <input class="ps-in" id="edit-px-host" type="text" placeholder="proxy.example.com">
                 <span class="ps-hostport-sep">:</span>
-                <input class="ps-in" id="edit-px-port" type="number" placeholder="12324">
+                <input class="ps-in" id="edit-px-port" type="number" placeholder="8080">
                 <button type="button" class="ps-btn ghost sm" id="edit-px-test">Check Proxy</button>
                 <button type="button" class="ps-icon-btn" id="edit-px-paste" title="Paste from clipboard">📋</button>
               </div>
@@ -572,6 +820,10 @@
               <label class="ps-radio"><input type="radio" name="edit-loc-perm" value="ask" checked> <span>Ask each time</span></label>
               <label class="ps-radio"><input type="radio" name="edit-loc-perm" value="allow"> <span>Always allow</span></label>
             </div>
+            <div class="ps-row" id="edit-loc-custom" style="margin-top:8px" hidden>
+              <div class="ps-field"><label class="ps-flabel" for="edit-lat">Latitude</label><input class="ps-in" id="edit-lat" type="number" step="any" min="-90" max="90" placeholder="52.5200"></div>
+              <div class="ps-field"><label class="ps-flabel" for="edit-lng">Longitude</label><input class="ps-in" id="edit-lng" type="number" step="any" min="-180" max="180" placeholder="13.4050"></div>
+            </div>
             <p class="ps-hint">The location websites are shown when they ask for it.</p>
           </div>
           <div class="ps-field">
@@ -590,6 +842,7 @@
               <button type="button" class="ps-pill" data-val="real">Real</button>
               <button type="button" class="ps-pill" data-val="custom">Custom</button>
             </div>
+            <input class="ps-in" id="edit-display-locale" type="text" placeholder="e.g. de-DE" style="margin-top:8px" hidden>
             <p class="ps-hint">The language shown in the browser's own menus.</p>
           </div>
           <div class="ps-field">
@@ -622,15 +875,16 @@
               <button type="button" class="ps-pill active" data-val="default">Default</button>
               <button type="button" class="ps-pill" data-val="custom">Custom</button>
             </div>
+            <textarea class="ps-in" id="edit-fonts" rows="3" placeholder="One font per line" style="margin-top:8px" hidden></textarea>
             <p class="ps-hint">The list of fonts websites can check on this profile.</p>
           </div>
           <div class="ps-field">
             <label class="ps-flabel">Hardware noise</label>
             <div class="ps-noise-row">
-              <label class="ps-noise-item"><button type="button" class="ps-toggle" data-val="canvas" role="switch" aria-checked="false"><span class="ps-knob"></span></button><span>Canvas</span></label>
+              <label class="ps-noise-item"><button type="button" class="ps-toggle on" data-val="canvas" role="switch" aria-checked="true"><span class="ps-knob"></span></button><span>Canvas</span></label>
               <label class="ps-noise-item"><button type="button" class="ps-toggle" data-val="webgl" role="switch" aria-checked="false"><span class="ps-knob"></span></button><span>WebGL Image</span></label>
               <label class="ps-noise-item"><button type="button" class="ps-toggle on" data-val="audio" role="switch" aria-checked="true"><span class="ps-knob"></span></button><span>AudioContext</span></label>
-              <label class="ps-noise-item"><button type="button" class="ps-toggle on" data-val="mediadevice" role="switch" aria-checked="true"><span class="ps-knob"></span></button><span>Media device [Auto]</span> <button type="button" class="ps-link" id="edit-mediadevice-edit">Edit</button></label>
+              <label class="ps-noise-item"><button type="button" class="ps-toggle on" data-val="mediadevice" role="switch" aria-checked="true"><span class="ps-knob"></span></button><span>Media device [Auto]</span></label>
               <label class="ps-noise-item"><button type="button" class="ps-toggle on" data-val="clientrects" role="switch" aria-checked="true"><span class="ps-knob"></span></button><span>ClientRects</span></label>
               <label class="ps-noise-item"><button type="button" class="ps-toggle on" data-val="speech" role="switch" aria-checked="true"><span class="ps-knob"></span></button><span>SpeechVoices</span></label>
             </div>
@@ -688,10 +942,6 @@
               </div>
             </div>
           </div>
-          <div class="ps-field">
-            <button type="button" class="ps-btn ghost" id="edit-regen">&#10227; Regenerate fingerprint</button>
-            <span class="ps-hint">Generates a fresh coherent fingerprint (keeps name, proxy, tag).</span>
-          </div>
         </div>
         <div class="ps-tabpane" data-pane="extensions">
           <div id="edit-extensions-list" class="ps-groups-list"></div>
@@ -747,7 +997,7 @@
               <button type="button" class="ps-pill active" data-val="global">Use global settings</button>
               <button type="button" class="ps-pill" data-val="custom">Customize</button>
             </div>
-            <p class="ps-hint">Sync bookmarks, history and passwords across devices.</p>
+            <p class="ps-hint" data-scope-for="sync_mode">Stored for AdsPower parity — synchronizer sessions are started explicitly; no global sync settings exist yet.</p>
           </div>
           <div class="ps-field">
             <label class="ps-flabel">Browser Settings</label>
@@ -755,6 +1005,17 @@
               <button type="button" class="ps-pill active" data-val="global">Use global settings</button>
               <button type="button" class="ps-pill" data-val="custom">Customize</button>
             </div>
+            <p class="ps-hint" data-scope-for="bsettings_mode">Stored for AdsPower parity — per-profile settings apply; no global browser-settings store exists yet.</p>
+          </div>
+          <div class="ps-field">
+            <label class="ps-flabel">Startup</label>
+            <label class="ps-toggle-row"><span>Restore tabs from last session</span><button type="button" class="ps-toggle on" id="edit-restore-tabs" role="switch" aria-checked="true"><span class="ps-knob"></span></button></label>
+            <p class="ps-hint">Off = only the Platform tab URLs open on launch.</p>
+          </div>
+          <div class="ps-field">
+            <label class="ps-flabel">Hardware acceleration</label>
+            <label class="ps-toggle-row"><span>Use GPU acceleration</span><button type="button" class="ps-toggle on" id="edit-hw-accel" role="switch" aria-checked="true"><span class="ps-knob"></span></button></label>
+            <p class="ps-hint">Off can help on weak/virtual GPUs (Chromium --disable-gpu; Camoufox layers off).</p>
           </div>
           <div class="ps-field">
             <label class="ps-flabel">Random fingerprint</label>
@@ -834,6 +1095,14 @@
             </select>
           </div>
         </div>
+        <div class="ps-field">
+          <label class="ps-flabel" for="sync-nav-url">Navigate all windows</label>
+          <div class="ps-row">
+            <input class="ps-in" id="sync-nav-url" type="url" placeholder="https://example.com">
+            <button type="button" class="ps-btn ghost" id="btn-sync-nav">Go</button>
+          </div>
+          <p class="ps-hint">Mirrors clicks, keys, paste, shortcuts, scroll, double-click and navigation. Not mirrored: drag, text selection, IME, file dialogs, tab switching. Followers act near the element centre with small offsets/delays — cross-window timing correlation is reduced, not eliminated.</p>
+        </div>
         <div id="sync-status" class="ps-bulk-result" hidden></div>
         <div class="ps-modal-foot">
           <button type="button" class="ps-btn danger" id="btn-sync-stop" hidden>Stop session</button>
@@ -858,13 +1127,14 @@
           <div class="ps-seg" id="migrate-mode">
             <button type="button" class="ps-seg-btn active" data-val="file">Export file (settings only)</button>
             <button type="button" class="ps-seg-btn" data-val="live">Live AdsPower (full session)</button>
+            <button type="button" class="ps-seg-btn" data-val="txt">AdsPower .txt (free plan)</button>
           </div>
         </div>
         <div id="migrate-pane-file">
           <p class="ps-hint">Imports profiles from an AdsPower or GoLogin / Multilogin JSON export. (Bulk Import in the sidebar is different: it creates profiles from a CSV/JSON list.)</p>
           <div class="ps-field">
             <label class="ps-flabel" for="migrate-file">JSON export file</label>
-            <input class="ps-in" id="migrate-file" type="file" accept=".json,application/json" required>
+            <input class="ps-in" id="migrate-file" type="file" accept=".json,application/json">
           </div>
           <div class="ps-field">
             <label class="ps-flabel" for="migrate-source">Source <span class="ps-flabel-hint">(both use the same tolerant field matching)</span></label>
@@ -894,6 +1164,25 @@
           <div class="ps-modal-foot">
             <button type="button" class="ps-btn primary" id="btn-migrate-live-import">Import full session</button>
           </div>
+        </div>
+        <div id="migrate-pane-txt" hidden>
+          <p class="ps-hint">Free-plan route: in AdsPower, export the profile's cookies as a .txt file, then upload it here. A new profile is created with that session. Only counts are shown after import — cookie values are never displayed.</p>
+          <div class="ps-field">
+            <label class="ps-flabel" for="migrate-txt-file">AdsPower cookies .txt file</label>
+            <input class="ps-in" id="migrate-txt-file" type="file" accept=".txt,text/plain">
+          </div>
+          <div class="ps-field">
+            <label class="ps-flabel" for="migrate-txt-name">New profile name <span class="ps-flabel-hint">(optional — auto-named when empty)</span></label>
+            <input class="ps-in" id="migrate-txt-name" type="text" autocomplete="off" placeholder="e.g. adspower-import-1">
+          </div>
+          <div class="ps-field">
+            <label class="ps-flabel" for="migrate-txt-engine">Browser engine</label>
+            <select class="ps-in" id="migrate-txt-engine">
+              <option value="patchright">Chromium (Patchright) — AdsPower is Chromium-based</option>
+              <option value="camoufox">Firefox (Camoufox)</option>
+            </select>
+          </div>
+          <div id="migrate-txt-result" class="ps-bulk-result" hidden></div>
         </div>
         <div class="ps-modal-foot">
           <button type="button" class="ps-btn ghost" data-close>Cancel</button>
@@ -1004,6 +1293,25 @@
           <p style="margin:0"><b>What the AI can do:</b> create, edit, delete and launch profiles; drive a
           profile — open a page, click, type / fill forms, press keys, wait, read the page, take a screenshot.</p>
         </div>
+        <div class="ps-bulk-result" id="adspower-compat-panel" style="margin-bottom:16px">
+          <h4 style="margin:0 0 6px;font-size:14px">AdsPower Local API compatibility</h4>
+          <p style="margin:0 0 8px">Lets AdsPower-ecosystem tools (Puppeteer / Playwright
+          <span class="ps-mono">connect_over_cdp</span> scripts) drive profiles through the
+          familiar AdsPower Local API shape at <span class="ps-mono">http://127.0.0.1:8765</span>
+          (<span class="ps-mono">/api/v1/browser/start</span>, <span class="ps-mono">/api/v1/user/list</span>, …).
+          Chromium (Patchright) profiles return a real CDP websocket; Camoufox profiles start
+          without one and say so honestly.</p>
+          <label style="display:block;margin:0 0 6px">
+            <input type="checkbox" id="adspower-compat-toggle">
+            <b>Enable AdsPower Local API compatibility (unauthenticated, loopback only)</b>
+          </label>
+          <p class="ps-hint" style="margin:0"><b>Risk:</b> while this is ON, any program on this PC
+          can start, stop and delete profiles and read profile cookies without a key — that is how
+          AdsPower's Local API works. Requests from other devices, other hostnames and websites
+          are refused. Turn it off when your AdsPower tooling is not running. Never tunnel or
+          port-forward it.</p>
+          <p class="ps-hint" id="adspower-compat-state" style="margin:6px 0 0"></p>
+        </div>
         <h4 style="margin:0 0 8px">API keys <span class="ps-hint">(admin only)</span></h4>
         <div id="api-key-once" class="ps-bulk-result" hidden></div>
         <form id="form-api-key" class="ps-form" style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap">
@@ -1092,8 +1400,12 @@
               <select class="ps-in" id="rpa-profile"></select>
             </div>
             <div class="ps-field">
-              <label class="ps-flabel" for="rpa-data">Data file (optional)</label>
-              <input class="ps-in" id="rpa-data" type="text" placeholder="Path to a CSV data file">
+              <label class="ps-flabel" for="rpa-data">Data file (optional, CSV/XLSX rows)</label>
+              <div class="ps-row">
+                <input class="ps-in" id="rpa-data" type="text" placeholder="Upload a file, or type a path on this PC">
+                <input type="file" id="rpa-data-file" accept=".csv,.xlsx,.xls" hidden>
+                <button type="button" class="ps-btn ghost" id="btn-rpa-data-upload">Upload…</button>
+              </div>
             </div>
             <div class="ps-field">
               <label class="ps-flabel" for="rpa-headless">Browser</label>
@@ -1380,8 +1692,25 @@
       </div>
       <form id="form-warmup">
         <div class="ps-field">
+          <label for="warmup-profile">Profile</label>
+          <select class="ps-in" id="warmup-profile"></select>
+        </div>
+        <div class="ps-field">
           <label for="warmup-scenario">Scenario</label>
-          <select id="warmup-scenario" name="scenario"></select>
+          <select class="ps-in" id="warmup-scenario" name="scenario"></select>
+          <p class="ps-hint" id="warmup-scenario-desc"></p>
+        </div>
+        <div class="ps-field">
+          <label for="warmup-headless">Browser</label>
+          <select class="ps-in" id="warmup-headless">
+            <option value="1">Headless (invisible, background)</option>
+            <option value="0">Visible window</option>
+          </select>
+        </div>
+        <div class="ps-field">
+          <label><input type="checkbox" id="warmup-seed-history" checked>
+          Seed backdated history once (Camoufox only)</label>
+          <p class="ps-hint">Writes ~30 fabricated visits dated 1–14 days ago into the profile history before launch, once per profile. It is not real past browsing. Uncheck to browse only.</p>
         </div>
         <div id="warmup-status" class="ps-empty"></div>
         <div class="ps-modal-foot">
@@ -1420,22 +1749,24 @@
       <form id="form-prefs">
         <div class="ps-field">
           <label for="pref-engine">Default engine</label>
-          <select id="pref-engine">
+          <select class="ps-in" id="pref-engine">
             <option value="camoufox">Camoufox (Firefox)</option>
             <option value="patchright">Patchright (Chromium)</option>
           </select>
         </div>
         <div class="ps-field">
           <label for="pref-os">Default OS</label>
-          <select id="pref-os">
+          <select class="ps-in" id="pref-os">
             <option value="windows">Windows</option>
             <option value="macos">macOS</option>
             <option value="linux">Linux</option>
+            <option value="android" disabled>Android (not supported yet)</option>
+            <option value="ios" disabled>iOS (not supported yet)</option>
           </select>
         </div>
         <div class="ps-field">
           <label for="pref-tz-mode">Default timezone mode</label>
-          <select id="pref-tz-mode">
+          <select class="ps-in" id="pref-tz-mode">
             <option value="ip">Based on IP</option>
             <option value="real">Real</option>
             <option value="custom">Custom</option>
@@ -1443,20 +1774,107 @@
         </div>
         <div class="ps-field">
           <label for="pref-lang-mode">Default language mode</label>
-          <select id="pref-lang-mode">
+          <select class="ps-in" id="pref-lang-mode">
             <option value="ip">Based on IP</option>
             <option value="custom">Custom</option>
           </select>
         </div>
         <div class="ps-field">
           <label for="pref-startup-urls">Default startup URLs (one per line)</label>
-          <textarea id="pref-startup-urls" rows="3" placeholder="https://google.com"></textarea>
+          <textarea class="ps-in" id="pref-startup-urls" rows="3" placeholder="https://google.com"></textarea>
         </div>
         <div class="ps-modal-foot">
           <button type="submit" class="ps-btn primary">Save</button>
           <button type="button" class="ps-btn ghost" data-close>Close</button>
         </div>
       </form>
+    </div>
+  </div>
+
+
+  <!-- ================= Bulk proxy tools modal ================= -->
+  <div id="modal-proxy-tools" class="ps-overlay center" hidden>
+    <div class="ps-modal ps-pop ps-modal-lg">
+      <div class="ps-drawer-h">
+        <div><div class="ps-eyebrow">Network</div><div class="ps-drawer-title">Bulk proxy tools</div></div>
+        <button class="ps-x" data-close aria-label="Close">&#10005;</button>
+      </div>
+      <div class="ps-form">
+        <div class="ps-grid2">
+          <div class="ps-field"><label class="ps-flabel" for="pt-mode">Mode</label>
+            <select class="ps-in" id="pt-mode">
+              <option value="assign_pool">Assign from pool / list</option>
+              <option value="rotate">Rotate (new proxy for each)</option>
+              <option value="replace_dead">Replace dead proxies only</option>
+            </select></div>
+          <div class="ps-field"><label class="ps-flabel" for="pt-assignment">Assignment</label>
+            <select class="ps-in" id="pt-assignment">
+              <option value="order">Order (never share an IP)</option>
+              <option value="random">Random (sharing allowed)</option>
+            </select></div>
+        </div>
+        <div class="ps-field"><label class="ps-flabel" for="pt-names">Profiles <span class="ps-flabel-hint">(one per line; empty = selected)</span></label>
+          <textarea class="ps-in" id="pt-names" rows="3"></textarea></div>
+        <div class="ps-field"><label class="ps-flabel" for="pt-proxies">New proxies <span class="ps-flabel-hint">(one per line; empty = saved-spare pool)</span></label>
+          <textarea class="ps-in" id="pt-proxies" rows="4" placeholder="host:port:user:pass"></textarea></div>
+        <div class="ps-modal-foot">
+          <button type="button" class="ps-btn ghost" id="pt-add-spares">Save list as spares</button>
+          <button type="button" class="ps-btn ghost" id="pt-check-spares">Check spares</button>
+          <button type="button" class="ps-btn primary" id="pt-preview">Preview</button>
+          <button type="button" class="ps-btn primary" id="pt-apply" disabled>Apply preview</button>
+        </div>
+        <div id="pt-spares" class="ps-groups-list"></div>
+        <div id="pt-result" class="ps-bulk-result" hidden></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= Backups & 2FA modal ================= -->
+  <div id="modal-backups" class="ps-overlay center" hidden>
+    <div class="ps-modal ps-pop ps-modal-lg">
+      <div class="ps-drawer-h">
+        <div><div class="ps-eyebrow">Safety</div><div class="ps-drawer-title">Backups &amp; 2FA</div></div>
+        <button class="ps-x" data-close aria-label="Close">&#10005;</button>
+      </div>
+      <div class="ps-form">
+        <p class="ps-hint">Automatic backup every 24h per stopped profile (keeps 7 + 2 checkpoints).
+          Restore always creates a NEW profile. Plain backups contain the browser session but never
+          the proxy password or 2FA secret; set a password below for encrypted backups.</p>
+        <div class="ps-modal-foot">
+          <button type="button" class="ps-btn primary" id="bk-run-due">Run due backups</button>
+          <button type="button" class="ps-btn ghost" id="bk-checkpoint">Checkpoint all</button>
+        </div>
+        <div id="bk-list" class="ps-groups-list"></div>
+        <div class="ps-grid2">
+          <div class="ps-field"><label class="ps-flabel" for="bk-password">Backup encryption password</label>
+            <input class="ps-in" id="bk-password" type="password" autocomplete="new-password" placeholder="empty = plain backups"></div>
+          <div class="ps-field"><label class="ps-flabel">&nbsp;</label>
+            <button type="button" class="ps-btn ghost" id="bk-save-password">Save password</button></div>
+        </div>
+        <hr>
+        <div class="ps-drawer-title" style="font-size:15px">Profile 2FA (TOTP)</div>
+        <div class="ps-grid2">
+          <div class="ps-field"><label class="ps-flabel" for="totp-profile">Profile name</label>
+            <input class="ps-in" id="totp-profile" type="text"></div>
+          <div class="ps-field"><label class="ps-flabel" for="totp-secret">Secret / otpauth:// URI</label>
+            <input class="ps-in" id="totp-secret" type="password" autocomplete="off"></div>
+        </div>
+        <div class="ps-modal-foot">
+          <button type="button" class="ps-btn ghost" id="totp-save">Save secret</button>
+          <button type="button" class="ps-btn primary" id="totp-copy">Copy current code</button>
+          <button type="button" class="ps-btn ghost" id="totp-delete">Remove</button>
+        </div>
+        <div id="totp-result" class="ps-bulk-result" hidden></div>
+        <hr>
+        <div class="ps-drawer-title" style="font-size:15px">Competitor import (dry-run)</div>
+        <p class="ps-hint">CSV / TSV / JSON / XLSX export from another antidetect browser.
+          Shows the header mapping and per-row plan; creates nothing.</p>
+        <div class="ps-modal-foot">
+          <input type="file" id="comp-file" accept=".csv,.tsv,.json,.xlsx,.txt">
+          <button type="button" class="ps-btn ghost" id="comp-dry-run">Dry-run</button>
+        </div>
+        <div id="comp-result" class="ps-bulk-result" hidden></div>
+      </div>
     </div>
   </div>
 
@@ -1476,6 +1894,6 @@
 
   <div id="toasts" class="ps-toasts" aria-live="polite"></div>
 
-  <script src="app.js?v=oss1" defer></script>
+  <script src="app.js?v=20261213c" defer></script>
 </body>
 </html>

@@ -136,14 +136,18 @@ _GREASE = frozenset({
 # small helpers
 # ---------------------------------------------------------------------------
 
-def profile_for_engine(engine) -> str:
+def profile_for_engine(engine, strict=False) -> str:
     """Map a persona engine name to a tlsmask client profile.
 
     Camoufox is Firefox-based -> ``firefox_148``; Patchright drives
-    Chromium -> ``chrome_150``. Unknown/None defaults to Firefox.
+    Chromium -> ``chrome_150``. Unknown/None defaults to Firefox
+    (legacy); ``strict=True`` raises instead of silently checking
+    the wrong stack (M5).
     """
-    return _ENGINE_PROFILES.get((engine or "").strip().lower(),
-                                DEFAULT_PROFILE)
+    key = (engine or "").strip().lower()
+    if strict and key not in _ENGINE_PROFILES:
+        raise ValueError("unknown engine %r for TLS profile" % (engine,))
+    return _ENGINE_PROFILES.get(key, DEFAULT_PROFILE)
 
 
 def _strip_grease_ja3(ja3: str) -> str:
@@ -208,7 +212,10 @@ def _proxy_url(proxy: dict) -> str:
     if user:
         auth = "%s:%s@" % (quote(str(user), safe=""),
                            quote(str(password), safe=""))
-    return f"{scheme}://{auth}{host}:{port}"
+    host_text = str(host)
+    if ":" in host_text and not host_text.startswith("["):
+        host_text = "[%s]" % host_text  # IPv6 literal (M5)
+    return f"{scheme}://{auth}{host_text}:{port}"
 
 
 def _proxy_mapping(proxy: dict | None) -> dict | None:
@@ -287,9 +294,13 @@ def fetch_via_browser_tls(url: str, proxy: dict | None = None,
                 method.upper(), url, headers=headers, proxy=pmap,
                 timeout_seconds=timeout, allow_redirects=True,
                 insecure_skip_verify=not verify)
-        result.update(ok=True, status=resp.status_code,
+        status = resp.status_code
+        result.update(ok=bool(status and status < 400),
+                      status=status,
                       body=bytes(resp.content or b""),
-                      final_url=resp.url)
+                      final_url=resp.url,
+                      error=None if status and status < 400
+                      else "HTTP %s" % status)
     except Exception as exc:  # noqa: BLE001 - surfaced in result, never raised
         result["error"] = f"{type(exc).__name__}: {exc}"[:300]
     return result
@@ -328,7 +339,11 @@ def tls_profile_check(proxy: dict | None = None,
     """
     out = {"check": "tls-profile", "passed": False, "detail": "",
            "profile": profile, "observed_ja3": None,
-           "expected_ja3": EXPECTED_JA3.get(profile), "echo_url": None}
+           "expected_ja3": EXPECTED_JA3.get(profile), "echo_url": None,
+           # Honest scope (M5): this verifies the tlsmask client
+           # profile's handshake, NOT the installed browser binary's
+           # (Chromium/Firefox builds differ from the recordings).
+           "scope": "tlsmask-client-profile"}
     err = _check_tlsmask()
     if err:
         out["detail"] = f"{err}; cannot verify TLS profile"
@@ -345,8 +360,8 @@ def tls_profile_check(proxy: dict | None = None,
         resp = fetch_via_browser_tls(
             echo_url, proxy=proxy, profile=profile, timeout=per,
             headers={"Accept": "application/json"})
-        if not resp["ok"]:
-            last_err = resp["error"] or "fetch failed"
+        if not resp["ok"] or resp.get("status") != 200:
+            last_err = resp["error"] or "HTTP %s" % resp.get("status")
             continue
         try:
             data = json.loads((resp["body"] or b"").decode("utf-8",
@@ -367,8 +382,10 @@ def tls_profile_check(proxy: dict | None = None,
         if observed == expected:
             out["passed"] = True
             out["detail"] = (
-                f"TLS handshake {via} matches the {profile} profile "
-                f"(JA3 {observed[:56]}..., verified via {echo_url})")
+                f"tlsmask {profile} handshake {via} matches its "
+                f"recorded profile (JA3 {observed[:56]}..., via "
+                f"{echo_url}); this does not verify the installed "
+                f"browser binary's own TLS")
         else:
             out["detail"] = (
                 f"JA3 mismatch for {profile} {via}: observed "
@@ -428,7 +445,14 @@ def dns_leak_check(proxy: dict | None = None, timeout: int = 25) -> dict:
     """
     out = {"check": "dns-leak", "passed": False, "detail": "",
            "canary": None, "doh": None, "direct": None,
-           "locally_resolved": []}
+           "locally_resolved": [],
+           # Honest scope (M5): the Go tls-client's DNS cannot be
+           # observed from Python (the old getaddrinfo spy was
+           # structurally blind and always saw nothing). This check
+           # verifies protocol semantics + DoH completion through
+           # the proxy for the tlsmask client stack, not the
+           # browser's resolver.
+           "scope": "tlsmask-client-stack"}
     if not proxy:
         out["passed"] = True
         out["detail"] = ("no proxy configured: DNS resolves via the local "
@@ -458,6 +482,9 @@ def dns_leak_check(proxy: dict | None = None, timeout: int = 25) -> dict:
     doh_payload = None
     doh_via = None
     per = max(5, timeout // max(1, len(_DOH_URLS)))
+    # One-way signal only: Python-side resolution of a non-proxy
+    # host during the fetch IS a leak; seeing nothing proves
+    # nothing about the Go/browser resolver (scope note above).
     with _dns_spy() as seen:
         for doh_base in _DOH_URLS:
             resp = fetch_via_browser_tls(
@@ -473,7 +500,7 @@ def dns_leak_check(proxy: dict | None = None, timeout: int = 25) -> dict:
                 break
             except Exception:
                 continue
-        resolved = list(seen)
+    resolved = list(seen)
     out["locally_resolved"] = sorted(set(resolved))
     out["doh"] = _summarize_doh(doh_payload)
     if doh_via:
@@ -489,9 +516,7 @@ def dns_leak_check(proxy: dict | None = None, timeout: int = 25) -> dict:
     if doh_payload is None:
         out["detail"] = (
             f"DNS-leak check incomplete: DoH query for {canary} through "
-            f"proxy {proxy_host}:{proxy_port} ({ptype}) failed. Locally "
-            f"resolved during the attempt: "
-            f"{out['locally_resolved'] or 'none'}.")
+            f"proxy {proxy_host}:{proxy_port} ({ptype}) failed.")
         return out
 
     leaked = sorted({h for h in resolved
@@ -500,14 +525,14 @@ def dns_leak_check(proxy: dict | None = None, timeout: int = 25) -> dict:
         out["detail"] = (
             f"LEAK: {', '.join(leaked)} was resolved via the local "
             f"resolver instead of through proxy "
-            f"{proxy_host}:{proxy_port} ({ptype}) — DNS exits via the "
-            f"local ISP, not the proxy.")
+            f"{proxy_host}:{proxy_port} ({ptype})")
         return out
     out["passed"] = True
     out["detail"] = (
-        f"no DNS leak: DoH for {canary} completed through proxy "
+        f"no DNS leak observed: DoH for {canary} completed through proxy "
         f"{proxy_host}:{proxy_port} ({ptype}) via {doh_via} "
-        f"({out['doh']}); no target hostname was resolved locally "
-        f"(locally resolved: {out['locally_resolved'] or 'none'}); "
+        f"({out['doh']}); {ptype} carries hostnames to the proxy "
+        f"for remote resolution. Scope: tlsmask client stack -- "
+        f"the browser's own resolver is not observed by this check; "
         f"direct resolver: {out['direct']}")
     return out

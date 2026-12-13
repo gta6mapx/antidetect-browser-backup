@@ -28,7 +28,6 @@ import random
 import sqlite3
 import string
 import time
-import zlib
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -79,6 +78,26 @@ HIGH_TRUST_SITES = [
     ("https://www.quora.com/", "Quora - A place to share knowledge", "social"),
     ("https://twitter.com/", "X", "social"),
     ("https://www.linkedin.com/", "LinkedIn: Log In or Sign Up", "business"),
+    ("https://www.ebay.com/", "eBay", "ecommerce"),
+    ("https://www.etsy.com/", "Etsy", "ecommerce"),
+    ("https://www.bbc.com/", "BBC - Homepage", "news"),
+    ("https://www.theguardian.com/international", "The Guardian", "news"),
+    ("https://www.npr.org/", "NPR", "news"),
+    ("https://www.weather.com/", "Weather Channel", "news"),
+    ("https://www.google.com/maps", "Google Maps", "search"),
+    ("https://www.google.com/search?q=how+to+make+sourdough", "how to make sourdough - Google Search", "search"),
+    ("https://en.wikipedia.org/wiki/History", "History - Wikipedia", "organic"),
+    ("https://en.wikipedia.org/wiki/Geography", "Geography - Wikipedia", "organic"),
+    ("https://www.khanacademy.org/", "Khan Academy", "organic"),
+    ("https://www.coursera.org/", "Coursera", "organic"),
+    ("https://docs.python.org/3/", "Python documentation", "tech"),
+    ("https://www.w3schools.com/", "W3Schools", "tech"),
+    ("https://www.investopedia.com/", "Investopedia", "business"),
+    ("https://www.bloomberg.com/", "Bloomberg", "business"),
+    ("https://www.imdb.com/", "IMDb", "video"),
+    ("https://vimeo.com/", "Vimeo", "video"),
+    ("https://www.pinterest.com/", "Pinterest", "social"),
+    ("https://www.goodreads.com/", "Goodreads", "reading"),
 ]
 
 def _profile_dir(profile_name: str) -> Path:
@@ -103,6 +122,34 @@ def _guid(rng: random.Random) -> str:
     return "".join(rng.choice(alphabet) for _ in range(12))
 
 
+def _mfbt_hash(text: str) -> int:
+    """mozilla::HashString (mfbt/HashFunctions.h): per-byte AddToHash."""
+    h = 0
+    for byte in text.encode("utf-8"):
+        rot = ((h << 5) | (h >> 27)) & 0xFFFFFFFF
+        h = (0x9E3779B9 * (rot ^ byte)) & 0xFFFFFFFF
+    return h
+
+
+def _url_hash(url: str) -> int:
+    """Firefox places ``url_hash`` (F7/H6: was a plain crc32).
+
+    Places' hash() SQL function is mfbt-based with the scheme-prefix
+    hash in the high bits so prefix range queries work
+    (hash('http','prefix_lo')..hash('http','prefix_hi')). Exact
+    real-Firefox acceptance remains unproven without a profile launch;
+    this matches the documented structure instead of crc32.
+    """
+    scheme = urlparse(url).scheme.lower()
+    return ((_mfbt_hash(scheme) & 0xFFFF) << 32) | _mfbt_hash(url)
+
+
+def _origin_parts(url: str):
+    parsed = urlparse(url)
+    prefix = "%s://" % parsed.scheme.lower() if parsed.scheme else ""
+    return prefix, (parsed.hostname or "").lower()
+
+
 def seed_firefox_history(
     profile_dir: str | Path,
     entries_count: int = 30,
@@ -119,7 +166,8 @@ def seed_firefox_history(
     Args:
         profile_dir: Profile directory to write ``places.sqlite`` into.
         entries_count: How many distinct URLs to seed (5–``len(HIGH_TRUST_SITES)``).
-        niche: Reserved for future niche-weighted site selection (unused).
+        niche: Category to weight selection toward (sites whose
+            category matches are chosen first, then the rest).
         seed: Optional seed for reproducible seeding in tests.
 
     Returns:
@@ -173,75 +221,151 @@ def seed_firefox_history(
         cursor.execute("CREATE INDEX IF NOT EXISTS moz_historyvisits_fromindex ON moz_historyvisits (from_visit)")
         cursor.execute("CREATE INDEX IF NOT EXISTS moz_historyvisits_dateindex ON moz_historyvisits (visit_date)")
 
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS moz_origins(
+                id INTEGER PRIMARY KEY,
+                prefix TEXT NOT NULL,
+                host TEXT NOT NULL,
+                frecency INTEGER NOT NULL,
+                recalc_frecency INTEGER NOT NULL DEFAULT 0,
+                recalc_alt_frecency INTEGER NOT NULL DEFAULT 0,
+                alt_frecency INTEGER
+            )
+            """
+        )
+        cursor.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS moz_origins_hostprefixindex"
+            " ON moz_origins (host, prefix)")
+        origin_cols = {r[1] for r in cursor.execute(
+            "PRAGMA table_info(moz_origins)")}
+        place_cols = {r[1] for r in cursor.execute(
+            "PRAGMA table_info(moz_places)")}
+
         sample_size = min(max(5, entries_count), len(HIGH_TRUST_SITES))
-        chosen_sites = rng.sample(HIGH_TRUST_SITES, sample_size)
+        if niche:
+            preferred = [site for site in HIGH_TRUST_SITES
+                         if site[2] == str(niche).lower()]
+            rest = [site for site in HIGH_TRUST_SITES
+                    if site not in preferred]
+            rng.shuffle(preferred)
+            rng.shuffle(rest)
+            chosen_sites = (preferred + rest)[:sample_size]
+        else:
+            chosen_sites = rng.sample(HIGH_TRUST_SITES, sample_size)
 
         now_sec = time.time()
+        # Latest seeded visit is at least an hour in the past; the whole
+        # visit chain is generated inside [now-14d, now-1h] (F7/H6: the
+        # old anchor+forward-spread routinely landed in the future).
+        latest_sec = now_sec - 3600
+        earliest_sec = now_sec - 14 * 86400
         seeded = 0
+        used_guids = {r[0] for r in cursor.execute(
+            "SELECT guid FROM moz_places WHERE guid IS NOT NULL")}
 
         for site_url, site_title, _category in chosen_sites:
-            # Randomize the anchor visit within the past 1 to 14 days.
-            days_ago = rng.uniform(0.5, 14.0)
-            anchor_sec = now_sec - days_ago * 86400
-
             visit_count = rng.randint(1, 4)
             typed = rng.choice([0, 1])
+            # Sorted unique visit times, all in the past.
+            visit_secs = sorted(
+                rng.uniform(earliest_sec, latest_sec)
+                for _ in range(visit_count))
+            for i in range(1, len(visit_secs)):
+                if visit_secs[i] <= visit_secs[i - 1]:
+                    visit_secs[i] = min(latest_sec,
+                                         visit_secs[i - 1] + rng.uniform(60, 7200))
+            last_visit_sec = visit_secs[-1]
+            frecency = rng.randint(500, 9000)
 
-            cursor.execute("SELECT id, visit_count FROM moz_places WHERE url = ?", (site_url,))
+            # moz_origins row (Firefox joins places -> origins).
+            origin_id = None
+            if "origin_id" in place_cols:
+                prefix, host = _origin_parts(site_url)
+                if host:
+                    row = cursor.execute(
+                        "SELECT id FROM moz_origins"
+                        " WHERE host = ? AND prefix = ?",
+                        (host, prefix)).fetchone()
+                    if row:
+                        origin_id = row[0]
+                    else:
+                        cols = ["prefix", "host", "frecency"]
+                        vals = [prefix, host, frecency]
+                        for extra in ("recalc_frecency",
+                                      "recalc_alt_frecency"):
+                            if extra in origin_cols:
+                                cols.append(extra)
+                                vals.append(0)
+                        cursor.execute(
+                            "INSERT INTO moz_origins (%s) VALUES (%s)"
+                            % (", ".join(cols),
+                               ", ".join("?" for _ in cols)), vals)
+                        origin_id = cursor.lastrowid
+
+            cursor.execute(
+                "SELECT id, visit_count, last_visit_date"
+                " FROM moz_places WHERE url = ?", (site_url,))
             row = cursor.fetchone()
             if row:
                 place_id = row[0]
                 new_vc = row[1] + visit_count
+                existing_last = row[2] or 0
             else:
+                guid = _guid(rng)
+                while guid in used_guids:
+                    guid = _guid(rng)
+                used_guids.add(guid)
+                cols = ["url", "title", "rev_host", "visit_count",
+                        "hidden", "typed", "frecency", "last_visit_date",
+                        "guid", "url_hash"]
+                vals = [site_url, site_title, _rev_host(site_url),
+                        visit_count, 0, typed, frecency,
+                        _prtime_microsec(last_visit_sec), guid,
+                        _url_hash(site_url)]
+                if origin_id is not None:
+                    cols.append("origin_id")
+                    vals.append(origin_id)
                 cursor.execute(
-                    """
-                    INSERT INTO moz_places
-                        (url, title, rev_host, visit_count, hidden, typed,
-                         frecency, last_visit_date, guid, url_hash)
-                    VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        site_url,
-                        site_title,
-                        _rev_host(site_url),
-                        visit_count,
-                        typed,
-                        rng.randint(500, 9000),  # plausible frecency
-                        _prtime_microsec(anchor_sec),
-                        _guid(rng),
-                        zlib.crc32(site_url.encode("utf-8")) & 0xFFFFFFFF,
-                    ),
-                )
+                    "INSERT INTO moz_places (%s) VALUES (%s)"
+                    % (", ".join(cols), ", ".join("?" for _ in cols)),
+                    vals)
                 place_id = cursor.lastrowid
                 new_vc = visit_count
+                existing_last = 0
 
-            # Insert visit events with unique timestamps and from_visit chaining
-            # (same design as upstream, audit-hardened).
             last_visit_id = 0
-            current_sec = anchor_sec
             session = rng.randint(1, 1 << 30)
-            for visit_idx in range(visit_count):
+            for visit_idx, visit_sec in enumerate(visit_secs):
                 if visit_idx > 0:
-                    # Spread follow-up visits 2 hours to 3 days apart.
-                    current_sec += rng.uniform(7200, 259200)
                     from_visit_id = last_visit_id if rng.random() < 0.6 else 0
                     visit_type = rng.choice(_FOLLOWUP_VISIT_TYPES)
                 else:
                     from_visit_id = 0
-                    visit_type = VISIT_TYPED if typed else rng.choice(_FIRST_VISIT_TYPES)
+                    visit_type = VISIT_TYPED if typed else rng.choice(
+                        _FIRST_VISIT_TYPES)
                 cursor.execute(
                     """
                     INSERT INTO moz_historyvisits
                         (from_visit, place_id, visit_date, visit_type, session)
                     VALUES (?, ?, ?, ?, ?)
                     """,
-                    (from_visit_id, place_id, _prtime_microsec(current_sec), visit_type, session),
+                    (from_visit_id, place_id,
+                     _prtime_microsec(visit_sec), visit_type, session),
                 )
                 last_visit_id = cursor.lastrowid
 
+            # last_visit_date is the LATEST visit (never the anchor, and
+            # never moves backwards on re-seed); title/frecency refresh
+            # too instead of keeping stale values (F7/L5).
+            new_last = max(existing_last,
+                           _prtime_microsec(last_visit_sec))
             cursor.execute(
-                "UPDATE moz_places SET visit_count = ?, last_visit_date = ? WHERE id = ?",
-                (new_vc, _prtime_microsec(anchor_sec), place_id),
+                "UPDATE moz_places SET visit_count = ?,"
+                " last_visit_date = ?, title = ?, frecency = ?,"
+                " url_hash = ? WHERE id = ?",
+                (new_vc, new_last, site_title, frecency,
+                 _url_hash(site_url), place_id),
             )
             seeded += 1
 

@@ -120,12 +120,25 @@ class StickyPool:
     def _ban_bench_seconds(ban_streak: int) -> int:
         return min(BAN_BENCH_BASE_S * (2 ** (ban_streak - 1)), MAX_BENCH_S)
 
+    _HEALTH_DEFAULTS = {
+        "successes": 0, "failures": 0, "failure_streak": 0,
+        "ban_streak": 0, "last_failure": None, "last_success": None,
+        "benched_until": 0, "last_latency_ms": None}
+
     def _health_row(self, proxy_name):
+        """Health dict for ``proxy_name`` WITHOUT creating a row.
+
+        Reads used to INSERT (M4): health()/is_benched() on a
+        deleted/never-seen name resurrected state rows that a
+        same-name re-add then inherited.
+        """
         with self._lock, self._connect() as conn:
-            self._ensure_health_row(conn, proxy_name)
-            return conn.execute(
+            row = conn.execute(
                 "SELECT * FROM proxy_health WHERE proxy_name = ?",
                 (proxy_name,)).fetchone()
+        if row is None:
+            return {"proxy_name": proxy_name, **self._HEALTH_DEFAULTS}
+        return dict(row)
 
     # -- pinning --------------------------------------------------------
     def pin(self, profile_name: str, proxy_name: str) -> str:
@@ -166,21 +179,29 @@ class StickyPool:
                 (profile_name,)).fetchone()
         return row["proxy_name"] if row else None
 
-    def get_pinned(self, profile_name: str) -> dict | None:
+    def get_pinned(self, profile_name: str,
+                   expected_country: str | None = None) -> dict | None:
         """Return the pinned proxy dict for ``profile_name``.
 
         Returns None when nothing is pinned (or no manager is bound).
         If the pinned proxy is currently benched, the profile is
-        automatically re-pinned to the healthiest available proxy.
+        automatically re-pinned to the healthiest available proxy;
+        when no replacement exists this returns None (Phase 3 / B5:
+        it used to hand back the benched proxy silently, so benching
+        changed nothing). Launch resolution treats pin-exists-but-
+        None as fail-closed, never as "browse direct".
         """
         name = self.pinned_name(profile_name)
         if name is None or self._manager is None:
             return None
         if self.is_benched(name):
-            replacement = self._pick_replacement(exclude=name)
-            if replacement is not None:
-                self.pin(profile_name, replacement)
-                name = replacement
+            replacement = self._pick_replacement(
+                exclude=name, profile_name=profile_name,
+                expected_country=expected_country)
+            if replacement is None:
+                return None
+            self.pin(profile_name, replacement)
+            name = replacement
         try:
             return self._manager.get(name)
         except KeyError:
@@ -208,10 +229,15 @@ class StickyPool:
         with self._lock, self._connect() as conn:
             self._ensure_health_row(conn, proxy_name)
             if ok:
+                # Phase 3 / B5: a real success un-benches immediately
+                # and decays ban history (both used to stick forever).
                 conn.execute(
                     "UPDATE proxy_health SET successes = successes + 1,"
-                    " failure_streak = 0, last_success = ?,"
-                    " last_latency_ms = ? WHERE proxy_name = ?",
+                    " failure_streak = 0, benched_until = 0,"
+                    " ban_streak = MAX(0, ban_streak - 1),"
+                    " last_success = ?,"
+                    " last_latency_ms = COALESCE(?, last_latency_ms)"
+                    " WHERE proxy_name = ?",
                     (now, latency_ms, proxy_name))
             else:
                 ban = (http_status is not None) and (http_status in BAN_CODES)
@@ -223,9 +249,12 @@ class StickyPool:
                     " last_failure = ? WHERE proxy_name = ?",
                     (1, 1 if ban else 0, 1 if ban else 0, now, proxy_name))
                 row = conn.execute(
-                    "SELECT failure_streak, ban_streak FROM proxy_health"
+                    "SELECT failure_streak, ban_streak, benched_until"
+                    " FROM proxy_health"
                     " WHERE proxy_name = ?", (proxy_name,)).fetchone()
-                benched_until = 0
+                # M2: an existing (ban) bench is never cancelled by
+                # a later plain failure — benches only extend.
+                benched_until = row["benched_until"] or 0
                 if row["failure_streak"] >= FAIL_STREAK_BENCH:
                     benched_until = now + self._bench_seconds(
                         row["failure_streak"])
@@ -244,8 +273,15 @@ class StickyPool:
         return dict(row)
 
     def health(self, proxy_name: str) -> dict:
-        """Return the health row for ``proxy_name`` as a dict."""
-        return dict(self._health_row(proxy_name))
+        """Return the health row for ``proxy_name`` as a dict.
+
+        Never-checked proxies report zeroed counters with
+        ``checked=False`` — they are NOT healthy, just unknown (M4).
+        """
+        row = self._health_row(proxy_name)
+        row["checked"] = bool(row.get("last_success")
+                              or row.get("last_failure"))
+        return row
 
     def is_benched(self, proxy_name: str, now: float | None = None) -> bool:
         """True when the proxy is currently benched."""
@@ -266,39 +302,124 @@ class StickyPool:
         if self._manager is None:
             raise RuntimeError("probe() needs a StickyPool with manager")
         proxy = self._manager.get(proxy_name)  # KeyError on unknown
+        if proxy.get("_password_unreadable"):
+            result = {"ok": False, "latency_ms": None,
+                      "exit_ip": None, "detected_type": None,
+                      "http_status": None,
+                      "error": "stored proxy password cannot be "
+                               "decrypted; re-enter credentials"}
+            self.record_result(proxy_name, False)
+            return result
         result = self._manager.check_endpoint(
             proxy["host"], proxy["port"],
             proxy.get("type") or "http", timeout=10,
-            auth=(f"{proxy['username']}:{proxy['password']}"
+            # M1: username-only proxies sent password "None".
+            auth=("%s:%s" % (proxy["username"],
+                             proxy.get("password") or "")
                   if proxy.get("username") else ""))
+        # M4: self-heal a wrong stored type like test_with_latency,
+        # so green health cannot hide a launch-breaking protocol.
+        detected = (result.get("detected_type") or "").lower()
+        if result.get("ok") and detected \
+                and detected != (proxy.get("type") or "http").lower():
+            try:
+                self._manager.update(proxy_name, ptype=detected)
+                result["type_updated"] = detected
+            except Exception:
+                pass
         self.record_result(proxy_name, result["ok"],
+                           http_status=result.get("http_status"),
                            latency_ms=result.get("latency_ms"))
         return result
 
     # -- replacement selection ------------------------------------------
-    def _pick_replacement(self, exclude: str | None = None) -> str | None:
-        """Name of the healthiest non-benched proxy, or None.
+    def _proxy_country(self, proxy):
+        """Best-effort exit country for a store proxy, or None.
 
-        Ranked by lowest failure streak, then most successes.
+        Uses an explicit ``country`` field when present, else the
+        persisted bulk-check verdict's exit IP through local GeoIP.
+        Unknown is allowed (ranked below a known match) — inventing
+        a country would be worse.
+        """
+        country = proxy.get("country")
+        if country:
+            return str(country).upper()
+        try:
+            with self._lock, self._connect() as conn:
+                tables = {r[0] for r in conn.execute(
+                    "SELECT name FROM sqlite_master"
+                    " WHERE type='table'")}
+                if "proxy_check_verdicts" not in tables:
+                    return None
+                row = conn.execute(
+                    "SELECT exit_ip FROM proxy_check_verdicts"
+                    " WHERE proxy_name = ? AND exit_ip IS NOT NULL",
+                    (proxy.get("name"),)).fetchone()
+            if not row or not row["exit_ip"]:
+                return None
+            from src.proxy.geoip import lookup
+            geo = lookup(row["exit_ip"]) or {}
+            code = geo.get("country_code")
+            return str(code).upper() if code else None
+        except Exception:
+            return None
+
+    def _pick_replacement(self, exclude: str | None = None,
+                          profile_name: str | None = None,
+                          expected_country: str | None = None
+                          ) -> str | None:
+        """Name of the healthiest available replacement, or None.
+
+        M3 rules: never a proxy pinned to ANOTHER profile (shared
+        exit), never a free/warm-up proxy (``free-*`` — standing
+        rule: never for real sessions), never benched, never an
+        unreadable-credential proxy. A known country mismatch with
+        the persona is excluded; a known match ranks first.
+        Proven-healthy (a recorded success) ranks above
+        never-probed — unknown is not healthier than proven.
         """
         if self._manager is None:
             return None
+        with self._lock, self._connect() as conn:
+            pinned_elsewhere = {
+                r["proxy_name"] for r in conn.execute(
+                    "SELECT proxy_name, profile_name FROM sticky_pins")
+                if r["profile_name"] != profile_name}
+        expected = (str(expected_country).upper()
+                    if expected_country else None)
         candidates = []
         for p in self._manager.list():
             name = p["name"]
-            if name == exclude:
+            if name == exclude or name in pinned_elsewhere:
+                continue
+            if name.startswith(("free-", "warmup-")):
+                continue
+            if p.get("_password_unreadable"):
                 continue
             row = self._health_row(name)
-            if row["benched_until"] > self._now():
+            if (row["benched_until"] or 0) > self._now():
                 continue
-            candidates.append((row["failure_streak"],
+            country_rank = 1  # unknown
+            if expected:
+                country = self._proxy_country(p)
+                if country and country != expected:
+                    continue  # known geo mismatch: never assign
+                country_rank = 0 if country == expected else 1
+            proven = 0 if row["successes"] > 0 else 1
+            candidates.append((country_rank, proven,
+                               row["failure_streak"],
                                -row["successes"], name))
         candidates.sort()
-        return candidates[0][2] if candidates else None
+        return candidates[0][-1] if candidates else None
 
     # -- stats ----------------------------------------------------------
     def pool_stats(self) -> dict:
-        """``{total, healthy, benched, pinned}`` for the dashboard."""
+        """``{total, healthy, unchecked, benched, pinned}``.
+
+        M4: never-checked proxies are ``unchecked``, not
+        ``healthy``. Healthy = a recorded success, not benched,
+        and no current failure streak.
+        """
         now = self._now()
         if self._manager is not None:
             names = [p["name"] for p in self._manager.list()]
@@ -306,13 +427,21 @@ class StickyPool:
             with self._lock, self._connect() as conn:
                 names = [r["proxy_name"] for r in conn.execute(
                     "SELECT proxy_name FROM proxy_health").fetchall()]
-        total = len(names)
-        benched = sum(1 for n in names if self.is_benched(n, now=now))
+        healthy = unchecked = benched = 0
+        for name in names:
+            row = self._health_row(name)
+            if (row["benched_until"] or 0) > now:
+                benched += 1
+            elif not row["last_success"] and not row["last_failure"]:
+                unchecked += 1
+            elif row["successes"] > 0 and row["failure_streak"] == 0:
+                healthy += 1
         with self._lock, self._connect() as conn:
             pinned = conn.execute(
                 "SELECT COUNT(*) AS c FROM sticky_pins").fetchone()["c"]
-        return {"total": total,
-                "healthy": total - benched,
+        return {"total": len(names),
+                "healthy": healthy,
+                "unchecked": unchecked,
                 "benched": benched,
                 "pinned": pinned}
 
@@ -322,3 +451,147 @@ class StickyPool:
             rows = conn.execute(
                 "SELECT * FROM sticky_pins ORDER BY profile_name").fetchall()
         return [dict(r) for r in rows]
+
+
+def resolve_launch_persona(persona, proxy_manager=None):
+    """Resolve the proxy a launch must actually use (Phase 3 / B5+B12).
+
+    Every launch surface calls this on its persona copy before
+    building browser kwargs:
+
+    * a sticky pin for the profile drives the launch (re-pinning to
+      the healthiest replacement when the pinned proxy is benched);
+      pin-exists-but-benched-with-no-replacement raises
+      ``RuntimeError`` — fail closed, never direct browsing;
+    * otherwise a named proxy is resolved fresh from the store, so
+      editing a proxy in the Proxies page changes what profiles
+      launch with (the persona's embedded copy used to win forever);
+    * a named proxy MISSING from the store (deleted) refuses the
+      launch (H6) — the persona's embedded copy of a deleted proxy
+      must never keep launching with its old credentials;
+    * an unnamed embedded proxy is used as-is (custom per-profile
+      proxy), labelled via ``_proxy_source`` on the copy.
+
+    Returns a shallow persona copy; the stored persona is untouched.
+    ``proxy_manager`` defaults to the real store. A store READ
+    failure (not a clean "missing") falls back to the embedded
+    proxy — still proxied, never direct.
+    """
+    if not isinstance(persona, dict):
+        return persona
+    resolved = dict(persona)
+    proxy = persona.get("proxy") if isinstance(
+        persona.get("proxy"), dict) else None
+    name = persona.get("name")
+    manager = proxy_manager
+    if manager is None:
+        try:
+            from src.proxy.manager import ProxyManager
+            manager = ProxyManager()
+        except Exception:
+            return resolved
+    try:
+        pool = manager.sticky_pool
+        pinned_name = pool.pinned_name(name) if name else None
+    except Exception:
+        pinned_name = None
+        pool = None
+    if pinned_name:
+        # H6: a pin to a deleted proxy refuses — it used to clean
+        # the pin and fall through to the persona's embedded copy
+        # of that same deleted proxy (credentials included).
+        try:
+            manager.get(pinned_name)
+        except KeyError:
+            pool.unpin(name)
+            raise RuntimeError(
+                "sticky proxy '%s' for profile '%s' was deleted "
+                "from the proxy store; launch refused instead of "
+                "using its embedded copy or browsing direct — "
+                "assign another proxy" % (pinned_name, name))
+        except Exception:
+            pass  # store read failure: get_pinned decides below
+        expected_country = None
+        try:
+            from src.proxy.geosync import country_from_timezone
+            expected_country = country_from_timezone(
+                persona.get("timezone"))
+        except Exception:
+            expected_country = None
+        pinned = pool.get_pinned(
+            name, expected_country=expected_country)
+        if pinned is None:
+            raise RuntimeError(
+                "sticky proxy '%s' for profile '%s' is benched "
+                "(unhealthy) and no healthy replacement exists; "
+                "launch refused instead of browsing direct — "
+                "test/fix the proxy or assign another"
+                % (pinned_name, name))
+        if pinned.get("_password_unreadable"):
+            raise RuntimeError(
+                "sticky proxy '%s' password cannot be decrypted; "
+                "launch refused — re-enter the proxy credentials"
+                % pinned_name)
+        resolved["proxy"] = pinned
+        resolved["_proxy_source"] = "sticky-pin"
+        return resolved
+    if proxy and proxy.get("name"):
+        try:
+            fresh = manager.get(proxy["name"])
+        except KeyError:
+            # H6: named but not in store = deleted (or never
+            # registered). Refuse; never resurrect the embedded
+            # copy. Unnamed custom proxies remain usable below.
+            raise RuntimeError(
+                "proxy '%s' for profile '%s' is not in the proxy "
+                "store (deleted?); launch refused instead of using "
+                "its embedded copy or browsing direct — assign "
+                "another proxy" % (proxy["name"], name))
+        except Exception:
+            return resolved
+        if fresh.get("_password_unreadable"):
+            raise RuntimeError(
+                "proxy '%s' password cannot be decrypted; launch "
+                "refused — re-enter the proxy credentials"
+                % proxy["name"])
+        resolved["proxy"] = fresh
+        resolved["_proxy_source"] = "store"
+        return resolved
+    if proxy:
+        resolved["_proxy_source"] = "embedded"
+    return resolved
+
+
+def record_relay_traffic(proxy_name, relay, proxy_manager=None):
+    """Feed sticky health from real relay traffic (Phase 3 / B5).
+
+    Called once at browser close (and on upstream-death transition):
+    traffic that actually flowed (connections_ok > 0, upstream not
+    declared dead) is a success; an upstream-dead verdict or
+    failures with zero successes is a failure. No traffic at all
+    records nothing — an idle launch proves nothing either way.
+    Never raises.
+    """
+    if not proxy_name or relay is None:
+        return None
+    try:
+        status = relay.status()
+    except Exception:
+        return None
+    ok_count = status.get("connections_ok") or 0
+    failed = status.get("connections_failed") or 0
+    if status.get("upstream_alive") is False or (failed and not ok_count):
+        verdict = False
+    elif ok_count:
+        verdict = True
+    else:
+        return None
+    try:
+        manager = proxy_manager
+        if manager is None:
+            from src.proxy.manager import ProxyManager
+            manager = ProxyManager()
+        manager.get(proxy_name)  # only store proxies carry health
+        return manager.sticky_pool.record_result(proxy_name, verdict)
+    except Exception:
+        return None

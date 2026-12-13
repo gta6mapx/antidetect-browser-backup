@@ -40,30 +40,78 @@ logger = logging.getLogger(__name__)
 # nazak-browser-studio, MIT). Runs harmlessly when no dialog is present.
 COOKIE_CONSENT_JS = """
 () => {
+  // Strict consent matching (F7/H5): exact labels only. The old
+  // aria-label*="accept" / text-starts-with-"accept" matching happily
+  // clicked "Accept offer" and similar non-consent buttons.
   const selectors = [
     '#onetrust-accept-btn-handler',
     '#sp-cc-accept',
     'button#L2AGLb',
     'button[jsname="b3VHJd"]',
-    'button[aria-label*="accept" i]',
-    'button[aria-label*="agree" i]',
+    'button[aria-label="Accept" i]',
+    'button[aria-label="Accept all" i]',
+    'button[aria-label="Accept cookies" i]',
+    'button[aria-label="I agree" i]',
     '[data-testid="cookie-accept"]',
     '[data-cy="cookieAccept"]'
   ];
   for (const s of selectors) {
     const el = document.querySelector(s);
-    if (el) { el.click(); return 'selector:' + s; }
+    if (el) { el.click(); return 'clicked:' + s; }
   }
-  const words = ['accept all', 'accept cookies', 'accept', 'i agree', 'agree', 'allow all', 'got it'];
+  const words = ['accept all', 'accept cookies', 'accept', 'i agree',
+                 'agree to cookies', 'allow all', 'allow cookies', 'got it'];
   const candidates = document.querySelectorAll('button, a[role="button"], div[role="button"]');
   for (const b of Array.from(candidates)) {
     const t = (b.textContent || '').trim().toLowerCase();
-    if (t && t.length < 40 && words.some((w) => t === w || t.startsWith(w))) {
+    if (t && words.includes(t)) {
       b.click();
-      return 'text:' + t;
+      return 'clicked:text:' + t;
+    }
+  }
+  // Distinguish "no dialog" (fine) from "dialog present but nothing
+  // clickable matched" (honest failure, not silent success).
+  const containers = document.querySelectorAll(
+    '[id*="cookie" i], [class*="cookie" i], [id*="consent" i], [class*="consent" i]');
+  for (const c of Array.from(containers)) {
+    const visible = c.getClientRects().length > 0;
+    const text = (c.textContent || '').toLowerCase();
+    if (visible && (text.includes('cookie') || text.includes('consent')
+                    || text.includes('privacy'))) {
+      return 'dialog-present';
     }
   }
   return '';
+}
+"""
+
+# Video probe/play helpers for watch_youtube (F7/H5: the step must find
+# and actually play a <video>, or fail — sleeping on a SERP is not watching).
+VIDEO_PLAY_JS = """
+async () => {
+  const v = document.querySelector('video');
+  if (!v) return {ok: false, reason: 'no-video'};
+  try { v.muted = true; await v.play(); } catch (e) { /* checked below */ }
+  return {ok: !v.paused, paused: v.paused, ended: v.ended,
+          readyState: v.readyState, currentTime: v.currentTime,
+          duration: (isFinite(v.duration) ? v.duration : null)};
+}
+"""
+VIDEO_STATE_JS = """
+() => {
+  const v = document.querySelector('video');
+  if (!v) return {ok: false, reason: 'no-video'};
+  return {ok: !v.paused || v.ended, paused: v.paused, ended: v.ended,
+          readyState: v.readyState, currentTime: v.currentTime,
+          duration: (isFinite(v.duration) ? v.duration : null)};
+}
+"""
+VIDEO_LINK_CLICK_JS = """
+() => {
+  const a = document.querySelector('a[href*="/watch?v="], a[href*="/shorts/"]');
+  if (!a) return '';
+  a.click();
+  return a.href || 'clicked';
 }
 """
 
@@ -72,6 +120,11 @@ _DEFAULT_SEARCH_URL_TEMPLATE = "https://www.google.com/search?q={q}&hl=en"
 _ALLOWED_SCHEMES = {"http", "https", "about"}
 
 _MAX_STEP_SECONDS = 600.0
+
+KNOWN_ACTIONS = frozenset({
+    "open_url", "google_search", "human_scroll", "dwell",
+    "watch_youtube", "accept_cookie_dialog",
+})
 
 
 def _clamped_seconds(value: Any, default: float, *, lo: float = 0.5, hi: float = _MAX_STEP_SECONDS) -> float:
@@ -117,12 +170,23 @@ class ScenarioStep:
 
     @classmethod
     def from_dict(cls, data: dict) -> "ScenarioStep":
-        """Deserialize from the upstream JSON shape."""
-        return cls(
-            action=data.get("action", "open_url"),
-            params=data.get("params", {}),
-            description=data.get("description", ""),
-        )
+        """Deserialize from the upstream JSON shape.
+
+        F7/L4: a missing/unknown action or non-dict params is rejected
+        instead of silently navigating to Google.
+        """
+        if not isinstance(data, dict):
+            raise ValueError("scenario step must be an object")
+        action = data.get("action")
+        if action not in KNOWN_ACTIONS:
+            raise ValueError(
+                "scenario step has missing/unknown action %r (known: %s)"
+                % (action, sorted(KNOWN_ACTIONS)))
+        params = data.get("params", {})
+        if not isinstance(params, dict):
+            raise ValueError("scenario step params must be an object")
+        return cls(action=action, params=params,
+                   description=data.get("description", ""))
 
 
 @dataclass
@@ -228,14 +292,22 @@ class ScenarioExecutor:
                     pass
             ok = self.execute_step(page, step)
             results.append({"step": idx, "action": step.action, "success": ok})
-            time.sleep(0.5)
+            if idx < len(scenario.steps):
+                # Randomized inter-step pause (was a fixed 0.5s after
+                # every step including the last — a timing tell).
+                time.sleep(self._rng.uniform(0.2, 0.9))
+        completed = sum(1 for r in results if r["success"])
         return {
             "scenario_id": scenario.id,
             "scenario_name": scenario.name,
             "total_steps": len(scenario.steps),
-            "completed_steps": len(results),
+            # completed = steps that actually succeeded (F7/H5: this
+            # used to equal the total even when steps failed).
+            "completed_steps": completed,
+            "executed_steps": len(results),
             "results": results,
-            "success": all(r["success"] for r in results),
+            # An empty scenario did nothing: not a success.
+            "success": bool(results) and completed == len(results),
         }
 
     # ------------------------------------------------------------ step logic
@@ -243,11 +315,23 @@ class ScenarioExecutor:
         if page is None:
             return False
         if step.action == "open_url":
-            url = step.params.get("url", "https://www.google.com")
+            url = step.params.get("url")
+            if not url:
+                logger.warning("warmup: open_url step has no url")
+                return False
         else:  # google_search — URL template is configurable for tests
-            query = str(step.params.get("query", "tech news 2026"))
-            template = str(step.params.get("search_url_template", _DEFAULT_SEARCH_URL_TEMPLATE))
-            url = template.replace("{q}", quote_plus(query))
+            query = step.params.get("query")
+            if not query:
+                logger.warning("warmup: google_search step has no query")
+                return False
+            template = str(step.params.get(
+                "search_url_template", _DEFAULT_SEARCH_URL_TEMPLATE))
+            if "{q}" not in template:
+                logger.warning(
+                    "warmup: search_url_template %r has no {q} placeholder; "
+                    "the query would be silently discarded", template)
+                return False
+            url = template.replace("{q}", quote_plus(str(query)))
         return self._navigate(page, url)
 
     def _navigate(self, page: Any, url: str) -> bool:
@@ -257,7 +341,13 @@ class ScenarioExecutor:
             logger.warning("warmup: refused navigation target: %s", exc)
             return False
         try:
-            page.goto(safe_url, wait_until="domcontentloaded", timeout=45000)
+            response = page.goto(safe_url, wait_until="domcontentloaded",
+                                 timeout=45000)
+            status = getattr(response, "status", None)
+            if isinstance(status, int) and status >= 400:
+                logger.warning("warmup navigation to %s returned HTTP %s",
+                               url, status)
+                return False
             time.sleep(self._rng.uniform(0.6, 1.6))  # post-navigation settle
             return True
         except Exception as exc:
@@ -278,7 +368,9 @@ class ScenarioExecutor:
             # until the step's duration budget is spent.
             while time.monotonic() < deadline:
                 distance = sign * self._rng.uniform(160, 480)
-                human_scroll(page, distance=distance, seed=seed)
+                if not human_scroll(page, distance=distance, seed=seed):
+                    logger.warning("warmup scroll: wheel dispatch failed")
+                    return False
                 seed = self._rng.randrange(1 << 31)
                 if self._rng.random() < 0.15:  # occasional reader micro-pause
                     time.sleep(self._rng.uniform(0.4, 1.1))
@@ -296,21 +388,89 @@ class ScenarioExecutor:
         return True
 
     def _watch_step(self, page: Any, step: ScenarioStep) -> bool:
-        watch_s = _clamped_seconds(step.params.get("watch_seconds", 10), 10.0, hi=120.0)
+        """Actually play a <video> for ~watch_seconds, or fail honestly.
+
+        F7/H5: this used to sleep and report success even with no page,
+        no URL and no video (the built-in scenario "watched" a Google
+        SERP). Now: navigate if a URL is given, find a <video> (clicking
+        the first /watch link on a results page if needed), press play,
+        verify playback is advancing, and only then count the step.
+        """
+        if page is None:
+            return False
+        watch_s = _clamped_seconds(step.params.get("watch_seconds", 10),
+                                   10.0, hi=120.0)
         url = step.params.get("url")
-        if url and page is not None:
-            if not self._navigate(page, url):
-                return False
-        time.sleep(watch_s)
-        return True
+        if url and not self._navigate(page, url):
+            return False
+        state = self._video_state(page, play=True)
+        if not state.get("ok"):
+            # Results/listing page: open the first video link, retry.
+            try:
+                clicked = page.evaluate(VIDEO_LINK_CLICK_JS)
+            except Exception:
+                clicked = ""
+            if clicked:
+                time.sleep(self._rng.uniform(1.0, 2.5))
+                state = self._video_state(page, play=True)
+        if not state.get("ok"):
+            logger.warning("warmup watch: no playable video (%s)",
+                           state.get("reason") or state)
+            return False
+        start_t = float(state.get("currentTime") or 0)
+        # Jittered watch duration (was exactly watch_seconds every run),
+        # in chunks so a paused/ended video is noticed, with occasional
+        # natural pause/resume.
+        total = watch_s * self._rng.uniform(0.85, 1.2)
+        deadline = time.monotonic() + total
+        while time.monotonic() < deadline:
+            time.sleep(min(self._rng.uniform(1.5, 3.5),
+                           max(0.0, deadline - time.monotonic())))
+            state = self._video_state(page, play=False)
+            if state.get("ended"):
+                return True  # watched to the end
+            if not state.get("ok"):
+                state = self._video_state(page, play=True)
+                if not state.get("ok"):
+                    logger.warning("warmup watch: playback stopped (%s)",
+                                   state.get("reason") or state)
+                    return False
+        state = self._video_state(page, play=False)
+        advanced = float(state.get("currentTime") or 0) - start_t
+        if state.get("ended") or advanced > 0.5:
+            return True
+        logger.warning("warmup watch: currentTime did not advance "
+                       "(%.2fs)", advanced)
+        return False
+
+    @staticmethod
+    def _video_state(page: Any, play: bool) -> dict:
+        try:
+            result = page.evaluate(VIDEO_PLAY_JS if play else VIDEO_STATE_JS)
+        except Exception as exc:
+            return {"ok": False, "reason": str(exc)}
+        return result if isinstance(result, dict) else {
+            "ok": False, "reason": "no video state"}
 
     def _cookie_step(self, page: Any) -> bool:
+        """Accept a consent dialog if one is present.
+
+        Success means: a consent button was clicked, or no consent
+        dialog was present at all (verified by the JS). A visible
+        dialog with no matching button is an honest failure (F7/H5).
+        """
         if page is None:
             return False
         try:
             clicked = page.evaluate(COOKIE_CONSENT_JS)
             time.sleep(self._rng.uniform(0.5, 1.2))
-            logger.debug("warmup: cookie dialog click result: %s", clicked)
+            if clicked == "dialog-present":
+                logger.warning(
+                    "warmup: cookie dialog present but no consent "
+                    "button matched")
+                return False
+            logger.debug("warmup: cookie dialog result: %s",
+                         clicked or "no dialog")
             return True
         except Exception as exc:
             logger.warning("warmup: cookie dialog handling failed: %s", exc)

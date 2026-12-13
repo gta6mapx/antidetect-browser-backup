@@ -79,31 +79,45 @@ def _parse_resolution(value) -> tuple:
 def _parse_proxy(d: dict) -> Optional[dict]:
     """Parse the export's proxy block into a plain dict.
 
-    Verbatim logic from upstream; the persona-studio ``Proxy`` model was
-    replaced by a dict with the same data: ``server`` is ``"scheme://host"``
-    (port appended when present), plus ``username`` / ``password`` /
-    ``country``. Returns ``None`` when the export carries no usable proxy
-    (or explicitly says ``none`` / ``no_proxy`` / ``direct``).
+    Phase 4 / C15: proxy type is preserved exactly (https stays
+    https, socks4 stays socks4 — both used to be rewritten),
+    ``proxy_soft: no_proxy`` means DIRECT even when host/port are
+    present, and IPv6 hosts survive. Returns ``{host, port, type,
+    username, password, country}`` or None for direct/no proxy.
     """
     px = _first(d, "proxy", "proxyConfig", "user_proxy_config", default=None)
     if not isinstance(px, dict):
+        # Flat AdsPower fields at top level.
+        if _first(d, "proxy_host", "proxy_ip"):
+            px = d
+        else:
+            return None
+    soft = str(_first(px, "proxy_soft", default="") or "").lower()
+    mode = str(_first(px, "mode", "type", "proxy_type",
+                      default="") or "").lower()
+    if soft in ("no_proxy", "none", "direct") \
+            or mode in ("no_proxy", "none", "direct"):
         return None
-    host = _first(px, "host", "ip", "proxy_host", "addr")
+    host = _first(px, "host", "ip", "proxy_host", "addr", "proxy_ip")
     if not host:
         return None
-    # "mode: none" / "type: no_proxy" means the profile is really direct.
-    mode = str(_first(px, "mode", "type", "proxy_type", "proxy_soft", default="")).lower()
-    if mode in ("none", "no_proxy", "direct", ""):
-        if not _first(px, "type", "proxy_type"):
-            return None
-    scheme = "socks5" if "socks" in mode else "http"
+    host = str(host).strip().strip("[]")
+    ptype = mode or soft
+    if ptype not in _PROXY_TYPES_ALL:
+        ptype = "socks5" if "socks" in ptype else "http"
     port = _first(px, "port", "proxy_port", default="")
     return {
-        "server": f"{scheme}://{host}:{port}".rstrip(":"),
+        "host": host,
+        "port": port,
+        "type": ptype,
+        "server": "%s://%s:%s" % (ptype, host, port),
         "username": _first(px, "username", "user", "proxy_user", "login"),
         "password": _first(px, "password", "pass", "proxy_password"),
         "country": _first(px, "country", "geo"),
     }
+
+
+_PROXY_TYPES_ALL = ("http", "https", "socks5", "socks4")
 
 
 def _unwrap(data) -> list:
@@ -114,25 +128,28 @@ def _unwrap(data) -> list:
     only checked one level deep.
     """
     if isinstance(data, list):
-        return [x for x in data if isinstance(x, dict)]
+        return list(data)
     if isinstance(data, dict):
         for key in ("data", "profiles", "list", "items", "rows"):
             inner = data.get(key)
             if isinstance(inner, list):
-                return [x for x in inner if isinstance(x, dict)]
+                return list(inner)
         # Real AdsPower wire format: {"data": {"list": [...]}}.
         data_inner = data.get("data")
         if isinstance(data_inner, dict):
             for key in ("list", "profiles", "items", "rows"):
                 sub = data_inner.get(key)
                 if isinstance(sub, list):
-                    return [x for x in sub if isinstance(x, dict)]
+                    return list(sub)
         return [data]   # a single profile object
     return []
 
 
 def load_export(path) -> list:
     """Read a JSON export file and return the list of raw profile dicts."""
+    import os as _os
+    if _os.path.getsize(path) > 32 * 1024 * 1024:
+        raise ValueError("export file exceeds 32 MiB")
     return _unwrap(json.loads(Path(path).read_text(encoding="utf-8")))
 
 
@@ -155,177 +172,313 @@ _CHROME_HEIGHT = 88  # pixels reserved for browser chrome (viewport < screen)
 
 
 def _split_proxy(parsed: dict) -> Optional[dict]:
-    """Turn ``_parse_proxy`` output into our proxy dict.
+    """Validate a parsed proxy into our proxy dict (or None).
 
-    Strips the ``scheme://`` prefix of ``server`` into the ``type`` field,
-    producing ``{host, port, username, password, type}``. Returns ``None``
-    when the port is missing/invalid (a host with no port is not launchable,
-    so the profile is imported direct instead of half-configured).
+    A host with no valid port is not launchable: the profile is
+    imported direct and the caller reports it in issues.
     """
-    server = parsed.get("server") or ""
-    scheme, _, rest = server.partition("://")
-    host, _, port_raw = rest.partition(":")
-    try:
-        port = int(port_raw) if port_raw else None
-    except (TypeError, ValueError):
-        port = None
-    if not host or not port or not 1 <= port <= 65535:
+    if not parsed:
         return None
-    ptype = scheme.lower() if scheme.lower() in _PROXY_TYPES else "http"
-    return {
-        "host": host,
-        "port": port,
-        "username": parsed.get("username"),
-        "password": parsed.get("password"),
-        "type": ptype,
-    }
+    host = str(parsed.get("host") or "").strip()
+    try:
+        port = int(parsed.get("port") or 0)
+    except (TypeError, ValueError):
+        port = 0
+    if not host or not 1 <= port <= 65535:
+        return None
+    ptype = str(parsed.get("type") or "http").lower()
+    if ptype not in _PROXY_TYPES:
+        ptype = "http"
+    return {"host": host, "port": port,
+            "username": parsed.get("username"),
+            "password": parsed.get("password"), "type": ptype}
 
 
 def profile_from_export(d: dict, profile_manager: ProfileManager = None,
                         proxy_manager: ProxyManager = None,
-                        engine: str = "camoufox") -> tuple:
+                        engine: str = "patchright") -> tuple:
     """Import one exported profile dict into our managers.
 
-    Adapted from persona-studio's ``profile_from_export``: builds the persona
-    via :meth:`ProfileManager.create(name, os, proxy_dict, **overrides)` so
-    gaps are filled from our own coherent persona generator (the equivalent
-    of upstream's ``fingerprint.generate`` base), registers the imported
-    proxy with :meth:`ProxyManager.add` when it has a host, and maps
-    ``group_name``/``tags`` onto our ``client_tag`` param (group = client).
+    Phase 4 / C15: ``fingerprint_config`` is parsed fully (timezone,
+    language list, screen_resolution, ua), cookie payloads land in
+    ``cookie_json`` (applied at first launch, C5), remark/group/
+    tags/platform/open_urls map to real fields, AdsPower ``fakey``
+    becomes the profile TOTP secret, proxy name collisions register
+    under a suffixed name (C8, never silently attach another
+    proxy), and every judgement call lands in ``issues`` which the
+    batch importer returns. Default engine is patchright: AdsPower/
+    GoLogin are Chromium, and a Chrome UA on Camoufox is incoherent.
 
-    ``overrides`` passed to ``create`` are the export's own values:
-    ``user_agent``, ``viewport``, ``screen``, ``timezone``, ``locale``,
-    ``hardware_concurrency``, ``device_memory``, ``webgl_vendor``,
-    ``webgl_renderer`` (plus ``platform`` and ``notes`` when present).
-
-    :return: ``(persona_dict, issues)`` where ``issues`` lists
-        human-readable notes about judgement calls (OS remap, proxy
-        registration, tag mapping...).
-    :raises ValueError: on duplicate profile name (message contains
-        ``"already exists"``) — callers treat that as *skipped*, not error.
+    :return: ``(persona_dict, issues)``
+    :raises ValueError: on duplicate profile name.
     """
     pm = profile_manager or ProfileManager()
     pxm = proxy_manager or ProxyManager()
     issues = []
+    if not isinstance(d, dict):
+        raise ValueError("profile entry is not an object")
+    name = str(_first(d, "name", "title", "profile_name",
+                      default="imported profile")).strip() \
+        or "imported profile"
+    # Duplicate check BEFORE any proxy/group side effect (no
+    # orphans, M3). Importing over a TRASHED name refuses (H4):
+    # trash is recoverable and an import file must not purge it.
+    from src import paths as _paths
+    _paths.validate_profile_name(name)
+    try:
+        existing = pm.get(name)
+        if existing.get("deleted_at") is not None:
+            raise ValueError(
+                "profile '%s' is in trash; restore or permanently "
+                "delete it before importing over the name" % name)
+        raise ValueError("profile '%s' already exists" % name)
+    except KeyError:
+        pass
 
-    name = _first(d, "name", "title", "profile_name",
-                  default="imported profile")
-
-    # -- OS -------------------------------------------------------------
-    ua = _first(d, "navigator.userAgent", "user_agent", "ua", "useragent",
-                "fingerprint.ua", "fingerprint.userAgent", default="") or ""
+    fc = d.get("fingerprint_config") if isinstance(
+        d.get("fingerprint_config"), dict) else {}
+    ua = _first(d, "navigator.userAgent", "user_agent", "ua",
+                "useragent", "fingerprint.ua", "fingerprint.userAgent",
+                "fingerprint_config.ua", default="") or ""
     os_raw = _norm_os(_first(d, "os", "os_type", "osType",
                              "navigator.platform"), ua)
     if os_raw == "android":
-        issues.append("os 'android' is not supported by ProfileManager; "
-                      "imported as 'linux'")
+        issues.append("os 'android' is not supported; imported as 'linux'")
     os_name = _OS_MAP.get(os_raw, "windows")
 
-    # -- screen / viewport ----------------------------------------------
-    sw, sh = _parse_resolution(_first(d, "navigator.resolution",
-                                      "screen_resolution", "resolution",
-                                      "screen", default=""))
+    sw, sh = _parse_resolution(_first(
+        d, "navigator.resolution", "screen_resolution", "resolution",
+        "screen", "fingerprint_config.screen_resolution", default=""))
     overrides = {
         "screen": {"width": sw, "height": sh},
         "viewport": {"width": sw, "height": max(400, sh - _CHROME_HEIGHT)},
     }
-
-    # -- scalar overrides ------------------------------------------------
-    def _int(name_aliases, export_default=None):
-        try:
-            return int(_first(d, *name_aliases, default=export_default))
-        except (TypeError, ValueError):
-            return None
-
     if ua:
         overrides["user_agent"] = ua
     platform = _first(d, "navigator.platform")
     overrides["platform"] = platform or _PLATFORM_DEFAULTS[os_name]
     timezone = _first(d, "timezone.timezone", "timezone", "time_zone",
-                      "fingerprint.timezone")
+                      "fingerprint.timezone",
+                      "fingerprint_config.timezone")
+    # AdsPower timezone may be {"timezone": "Europe/Berlin"} handled
+    # by _first path; a dict value here means shape drift.
+    if isinstance(timezone, dict):
+        timezone = timezone.get("timezone")
     if timezone:
-        overrides["timezone"] = timezone
-    locale = _first(d, "navigator.language", "language", "locale")
-    if locale:
-        overrides["locale"] = locale
+        overrides["timezone"] = str(timezone)
+    language = _first(d, "navigator.language", "language", "locale",
+                      "fingerprint_config.language")
+    if isinstance(language, list):
+        language = language[0] if language else None
+    if language:
+        overrides["locale"] = str(language)
+    def _int(aliases):
+        try:
+            return int(_first(d, *aliases))
+        except (TypeError, ValueError):
+            return None
     cores = _int(("navigator.hardwareConcurrency", "hardware_concurrency",
-                  "cores"))
+                  "cores", "fingerprint_config.hardware_concurrency"))
     if cores:
         overrides["hardware_concurrency"] = cores
     memory = _int(("navigator.deviceMemory", "device_memory", "memory"))
     if memory:
         overrides["device_memory"] = memory
-    webgl_vendor = _first(d, "webGLMetadata.vendor", "webgl_vendor",
-                          "fingerprint.webgl_vendor",
-                          # AdsPower's real field (missing from upstream):
-                          "fingerprint_config.webgl_vendor")
-    if webgl_vendor:
-        overrides["webgl_vendor"] = webgl_vendor
-    webgl_renderer = _first(d, "webGLMetadata.renderer", "webgl_renderer",
-                            "fingerprint.webgl_renderer",
-                            # AdsPower's real field (missing from upstream):
-                            "fingerprint_config.webgl_renderer")
-    if webgl_renderer:
-        overrides["webgl_renderer"] = webgl_renderer
+    for field, aliases in (
+            ("webgl_vendor", ("webGLMetadata.vendor", "webgl_vendor",
+                              "fingerprint.webgl_vendor",
+                              "fingerprint_config.webgl_vendor")),
+            ("webgl_renderer", ("webGLMetadata.renderer",
+                                "webgl_renderer",
+                                "fingerprint.webgl_renderer",
+                                "fingerprint_config.webgl_renderer"))):
+        value = _first(d, *aliases)
+        if value:
+            overrides[field] = value
 
-    # -- tags / notes ----------------------------------------------------
+    # -- real fields: remark/group/tags/platform/startup/cookie ----
+    remark = _first(d, "remark", "notes", "description")
+    if remark:
+        overrides["remark"] = str(remark)
+    group = _first(d, "group_name", "group", "folder")
+    if group:
+        overrides["group_name"] = str(group)
+        # Group creation deferred until just before create (M3:
+        # a failed create must not orphan group/proxy).
     tags = _first(d, "tags", default=[]) or []
     if isinstance(tags, str):
         tags = [t.strip() for t in tags.split(",") if t.strip()]
-    group = _first(d, "group_name", "group", "folder")
-    if group and group not in tags:
-        tags.append(str(group))
-    client_tag = str(group) if group else (str(tags[0]) if tags else None)
+    tags = [str(t) for t in tags if str(t).strip()]
+    pm._normalize_tags(tags)  # validate before side effects
+    client_tag = str(group) if group else None
+    platform_acct = _first(d, "platform_acct", "platform_account",
+                           "account", "site")
+    if platform_acct:
+        overrides["platform_acct"] = str(platform_acct)
+    open_urls = _first(d, "open_urls", "openUrls", "startup_urls",
+                       "urls", "tabs")
+    if open_urls:
+        if isinstance(open_urls, str):
+            urls = [u.strip() for u in open_urls.replace(
+                ",", "\n").splitlines() if u.strip()]
+        elif isinstance(open_urls, list):
+            urls = [str(u.get("url") if isinstance(u, dict) else u)
+                    for u in open_urls]
+        else:
+            urls = []
+        urls = [u for u in urls if u.startswith(("http://", "https://"))]
+        if urls:
+            overrides["startup_urls"] = urls
+    cookie = _first(d, "cookie", "cookie_json", "cookies", "cookieJson")
+    if cookie:
+        overrides["cookie_json"] = (
+            cookie if isinstance(cookie, str) else json.dumps(cookie))
+        issues.append(
+            "cookie payload stored; it applies at first launch")
 
-    notes = _first(d, "notes", "description", default="") or ""
-    if tags:
-        notes = (notes + " " if notes else "") + "[imported tags: %s]" % (
-            ", ".join(str(t) for t in tags))
-    overrides["notes"] = notes
+    # M3: report fingerprint fields we do not map, instead of
+    # silently dropping them; fresh canvas seed = identity change.
+    _mapped_fc = {"ua", "timezone", "language", "screen_resolution",
+                  "hardware_concurrency", "webgl_vendor",
+                  "webgl_renderer"}
+    _dropped = sorted(k for k in fc if k not in _mapped_fc
+                      and fc.get(k) not in (None, "", [], {}))
+    for _section in ("navigator", "fingerprint"):
+        _sub = d.get(_section)
+        if isinstance(_sub, dict):
+            _known = {"userAgent", "user_agent", "resolution",
+                      "platform", "language", "hardwareConcurrency",
+                      "deviceMemory", "ua", "timezone",
+                      "webgl_vendor", "webgl_renderer"}
+            _dropped += ["%s.%s" % (_section, k) for k in _sub
+                         if k not in _known
+                         and _sub.get(k) not in (None, "", [], {})]
+    if _dropped:
+        issues.append(
+            "fingerprint fields not imported (no mapping): %s"
+            % ", ".join(_dropped))
+    issues.append(
+        "canvas seed/identity regenerated fresh (source seed is "
+        "not carried); the imported profile is a new identity")
+    # UA/engine coherence: a Firefox UA on Chromium (or Chrome UA
+    # on Camoufox) is incoherent — switch engine to match the UA.
+    _ua_l = ua.lower()
+    if "firefox/" in _ua_l and engine == "patchright":
+        engine = "camoufox"
+        issues.append("Firefox user-agent: engine set to camoufox "
+                      "for coherence")
+    elif ("chrome/" in _ua_l or "chromium/" in _ua_l) \
+            and engine == "camoufox":
+        engine = "patchright"
+        issues.append("Chrome user-agent: engine set to patchright "
+                      "for coherence")
 
-    # -- proxy ------------------------------------------------------------
+    # -- proxy (collision-explicit registration, C8) ---------------
     parsed_proxy = _parse_proxy(d)
     proxy_dict = _split_proxy(parsed_proxy) if parsed_proxy else None
     if parsed_proxy and not proxy_dict:
-        issues.append("proxy host found but port missing/invalid "
-                      "(server=%r); imported as direct" %
-                      parsed_proxy.get("server"))
+        issues.append("proxy host found but port missing/invalid; "
+                      "imported as direct")
+    _proxy_created_name = None
     if proxy_dict:
-        try:
-            pxm.add("import-%s" % name, proxy_dict["host"],
-                    proxy_dict["port"], username=proxy_dict["username"],
-                    password=proxy_dict["password"], ptype=proxy_dict["type"])
-        except Exception as exc:  # duplicate / invalid: keep the import going
-            issues.append("proxy not registered in ProxyManager: %s" % exc)
+        from src.proxy.bulk_tools import identity_hash
+        base_name = "import-%s" % name
+        candidate = dict(proxy_dict, name=base_name)
+        registered = None
+        for attempt in (base_name, "%s-%s" % (
+                base_name, (identity_hash(candidate) or "")[:8])):
+            try:
+                existing_px = pxm.get(attempt)
+            except KeyError:
+                existing_px = None
+            if existing_px is not None:
+                if identity_hash(existing_px) == identity_hash(candidate):
+                    registered = existing_px
+                    break
+                continue
+            try:
+                registered = pxm.add(
+                    attempt, proxy_dict["host"], proxy_dict["port"],
+                    username=proxy_dict["username"],
+                    password=proxy_dict["password"],
+                    ptype=proxy_dict["type"])
+                _proxy_created_name = attempt
+                if attempt != base_name:
+                    issues.append(
+                        "proxy name '%s' was taken by a different "
+                        "proxy; registered as '%s'"
+                        % (base_name, attempt))
+                break
+            except Exception as exc:
+                issues.append("proxy not registered: %s" % exc)
+                break
+        if registered is not None:
+            proxy_dict = registered
+        else:
+            # Never attach an unregistered proxy silently.
+            issues.append(
+                "proxy could not be registered without colliding "
+                "with a different existing proxy; imported direct")
+            proxy_dict = None
 
-    persona = pm.create(name, os_name, proxy_dict, client_tag=client_tag,
-                        engine=engine, **overrides)
-    return persona, issues
+    if group:
+        try:
+            pm.create_group(str(group))
+        except ValueError:
+            pass
+    try:
+        persona = pm.create(name, os_name, proxy_dict,
+                            client_tag=client_tag, engine=engine,
+                            tags=tags or None, **overrides)
+    except Exception:
+        if _proxy_created_name:
+            try:
+                pxm.delete(_proxy_created_name)
+            except Exception:
+                pass
+        raise
+    # AdsPower fakey / twofa -> TOTP secret (never returned).
+    fakey = _first(d, "fakey", "twofa", "totp", "totp_secret")
+    if fakey:
+        try:
+            from src.security.totp import TotpStore
+            TotpStore(db_path=pm.db_path).set_secret(name, str(fakey))
+            issues.append("2FA secret (fakey) imported as TOTP")
+        except Exception as exc:
+            issues.append("2FA secret not imported: %s" % exc)
+    return pm.get(name), issues
 
 
 def _import_profiles(items, profile_manager=None,
                      proxy_manager=None) -> dict:
     """Import raw export dicts; never raises.
 
-    :return: ``{'created': int, 'skipped': list, 'errors': list}`` —
-        ``skipped`` holds duplicate profile names, ``errors`` holds
-        ``{'name': ..., 'error': str}`` dicts.
+    Returns created/skipped/errors PLUS per-profile ``issues``
+    (C15: judgement calls were built then discarded, so every loss
+    was silent) and counts non-dict entries as errors.
     """
     pm = profile_manager or ProfileManager()
     pxm = proxy_manager or ProxyManager()
-    result = {"created": 0, "skipped": [], "errors": []}
+    result = {"created": 0, "skipped": [], "errors": [], "issues": {}}
     for raw in items:
+        if not isinstance(raw, dict):
+            result["errors"].append(
+                {"name": None, "error": "entry is not an object"})
+            continue
         name = _first(raw, "name", "title", "profile_name",
                       default="imported profile")
         try:
-            profile_from_export(raw, profile_manager=pm, proxy_manager=pxm)
+            _persona, issues = profile_from_export(
+                raw, profile_manager=pm, proxy_manager=pxm)
             result["created"] += 1
+            if issues:
+                result["issues"][str(name)] = issues
         except ValueError as exc:
-            if "already exists" in str(exc):
+            if "already exists" in str(exc) or "in trash" in str(exc):
                 result["skipped"].append(name)
             else:
                 result["errors"].append({"name": name, "error": str(exc)})
-        except Exception as exc:  # never let one bad row stop the batch
+        except Exception as exc:
             result["errors"].append({"name": name, "error": str(exc)})
     return result
 

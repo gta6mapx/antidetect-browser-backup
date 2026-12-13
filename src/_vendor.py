@@ -8,6 +8,16 @@ Usage (must be the FIRST import in any module that needs vendored code)::
 
     from src import _vendor  # noqa: F401  (or: import src._vendor)
     from camoufox.sync_api import Camoufox
+
+Convention fragility (audit 2026-12-13): ``vendor/`` at ``sys.path[0]``
+means vendored packages shadow any pip-installed same-name package —
+intended for patchright/camoufox/fpgen, but it also means a stray
+``vendor/requests`` would shadow the real requests. Never vendor a
+package whose name collides with a pip dependency in requirements.txt.
+Nothing enforces the "first import" rule (no lint config); a module
+that imports a vendored name without this shim fails only at runtime
+on a machine where the pip package is absent — i.e. the PC. When
+adding a vendored import, add the shim import above it.
 """
 
 import os

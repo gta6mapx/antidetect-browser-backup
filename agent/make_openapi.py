@@ -17,10 +17,13 @@ spec = app.openapi()
 
 # Keep only the external automation API — and only the Bearer-auth
 # profile/drive routes. Key and webhook management stay dashboard-admin
-# only and are deliberately NOT exposed to agents.
+# only and are deliberately NOT exposed to agents. The dashboard
+# migrate routes (/api/migrate/*) are likewise excluded on purpose
+# (D14): they are session-authenticated import tools, not Bearer API.
 spec["paths"] = {
     p: ops for p, ops in spec["paths"].items()
-    if p.startswith("/api/v1/profiles")}
+    if p.startswith("/api/v1/profiles")
+    or p.startswith("/api/v1/proxies")}
 spec["info"] = {
     "title": "Antidetect Browser — Agent API",
     "version": "1.0.0",

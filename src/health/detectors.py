@@ -66,8 +66,17 @@ def _collect(pattern, text, limit=_MAX_SIGNALS):
 # Explicit bot/automation wording (strong signal).
 _BOT_WORDING = r"(?:detected\s+as\s+a?\s*bot|bot\s+detected|you\s+are\s+a?\s*bot|headless\s+(?:browser|mode|detected)|webdriver\s+(?:detected|present|flag)|automation\s+(?:detected|flagged)|(?:puppeteer|selenium|playwright)\s+detected)"
 
-# Suspicious/fake-fingerprint wording (medium signal).
-_SUSPICIOUS_WORDING = r"(?:\blies?\b|spoof(?:ed|ing)?|fake\s+fingerprint|mismatch|inconsisten\w*|suspicious|tamper\w*|unusual|anomal\w*)"
+# Suspicious wording (M7): verdict-context phrases only. Bare
+# "lies"/"mismatch"/"unusual" match explanatory page chrome
+# ("We check for lies and mismatch") and produced false verdicts.
+_SUSPICIOUS_WORDING = (
+    r"(?:(?:[1-9]\d*)\s+lies\b|lies\s+detected|"
+    r"fingerprint\s+(?:is\s+)?(?:spoofed|fake|tampered)|"
+    r"spoofing\s+detected|fake\s+fingerprint\s+detected|"
+    r"mismatch(?:es)?\s+detected|inconsisten\w*\s+detected|"
+    r"suspicious\s+(?:fingerprint|activity|browser|behavior)|"
+    r"tamper\w*\s+detected|unusual\s+(?:fingerprint|activity)|"
+    r"anomal\w*\s+detected)")
 
 # Clean/pass wording (weak signal, only used when no bot/suspicious hit).
 _CLEAN_WORDING = r"(?:you\s+are\s+real|no\s+lies|passed|no\s+issues\s+detected|looks?\s+real|human[-\s]?like)"
@@ -129,14 +138,14 @@ def parse_creepjs(html):
         bot_signals = _collect(_BOT_WORDING, text)
         if bot_signals:
             return _verdict_dict("bot", bot_signals)
-        suspicious_signals = _collect(_SUSPICIOUS_WORDING, text)
-        if suspicious_signals:
-            return _verdict_dict("suspicious", suspicious_signals)
         trust = _trust_percentage(text)
         trust_signals = _collect(_TRUST_PCT, text)
         if trust is not None:
             verdict = "clean" if trust >= 90 else "suspicious"
             return _verdict_dict(verdict, trust_signals)
+        suspicious_signals = _collect(_SUSPICIOUS_WORDING, text)
+        if suspicious_signals:
+            return _verdict_dict("suspicious", suspicious_signals)
         clean_signals = _collect(_CLEAN_WORDING, text)
         if clean_signals:
             return _verdict_dict("clean", clean_signals)
@@ -147,7 +156,13 @@ def parse_creepjs(html):
 
 # Pixelscan renders a result summary page. Defensively look for
 # verdict-like phrases and score-like numbers.
-_PIXELSCAN_SCORE = r"(?:score|risk|rating)\s*[:\-]?\s*([0-9]{1,3}(?:\.[0-9]+)?)"
+# Only a labelled RISK score is read as risk; a labelled
+# trust/consistency score is goodness; a bare "score" is ambiguous
+# (M7: assuming risk inverted goodness scores) and stays unknown.
+_PIXELSCAN_RISK = r"risk(?:\s*score)?\s*[:\-]?\s*([0-9]{1,3}(?:\.[0-9]+)?)"
+_PIXELSCAN_GOOD = (r"(?:trust|consistency)(?:\s*score)?\s*[:\-]?"
+                   r"\s*([0-9]{1,3}(?:\.[0-9]+)?)\s*%?")
+_PIXELSCAN_SCORE = _PIXELSCAN_RISK
 
 
 def parse_pixelscan(html):
@@ -179,29 +194,37 @@ def parse_pixelscan(html):
         bot_signals = _collect(_BOT_WORDING, text)
         if bot_signals:
             return _verdict_dict("bot", bot_signals)
+        # M7: verdict-context only — "Proxy and VPN checks" chrome
+        # is not a finding; "proxy detected" is.
         suspicious_signals = _collect(
-            r"(?:inconsisten\w*|suspicious|proxy|vpn|datacenter|data\s*center|tor\s+exit|mismatch)",
+            r"(?:inconsisten\w*\s+detected|suspicious\s+"
+            r"(?:fingerprint|activity|browser)|"
+            r"(?:proxy|vpn|datacenter|data\s*center|tor\s+exit)"
+            r"\s+(?:detected|in\s+use)|"
+            r"(?:using|behind)\s+a?\s*(?:proxy|vpn)|"
+            r"mismatch(?:es)?\s+detected)",
             text,
         )
         if suspicious_signals:
             return _verdict_dict("suspicious", suspicious_signals)
-        score_signals = _collect(_PIXELSCAN_SCORE, text)
-        score = None
-        try:
-            match = re.search(_PIXELSCAN_SCORE, text, re.IGNORECASE)
-            if match:
-                value = float(match.group(1))
-                if 0 <= value <= 100:
-                    score = value
-        except Exception:
+        for pattern, is_risk in ((_PIXELSCAN_RISK, True),
+                                 (_PIXELSCAN_GOOD, False)):
+            score_signals = _collect(pattern, text)
             score = None
-        if score is not None:
-            # Risk-score reading: a very low number is low risk (clean), a
-            # very high number is high risk (suspicious); the middle band
-            # is ambiguous and stays 'unknown' rather than guessed.
-            if score <= 20:
+            try:
+                match = re.search(pattern, text, re.IGNORECASE)
+                if match:
+                    value = float(match.group(1))
+                    if 0 <= value <= 100:
+                        score = value
+            except Exception:
+                score = None
+            if score is None:
+                continue
+            goodness = (100 - score) if is_risk else score
+            if goodness >= 80:
                 return _verdict_dict("clean", score_signals)
-            if score >= 80:
+            if goodness <= 20:
                 return _verdict_dict("suspicious", score_signals)
             return _verdict_dict("unknown", score_signals)
         clean_signals = _collect(_CLEAN_WORDING, text)

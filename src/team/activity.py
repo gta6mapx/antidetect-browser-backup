@@ -5,6 +5,7 @@ proxy changes, etc.) in a SQLite table. The UI shows recent activity
 per user.
 """
 
+import os
 import sqlite3
 import threading
 import time
@@ -38,9 +39,15 @@ class ActivityLog:
         return conn
 
     def _init(self):
+        parent = os.path.dirname(os.path.abspath(self._db))
+        os.makedirs(parent, exist_ok=True)
         with self._lock, self._connect() as conn:
             conn.executescript(_SCHEMA)
             conn.commit()
+        try:
+            os.chmod(self._db, 0o600)
+        except OSError:
+            pass
 
     def record(self, username, action, target=None, detail=None):
         """Record an activity entry. Never raises."""

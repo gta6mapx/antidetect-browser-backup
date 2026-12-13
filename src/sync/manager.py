@@ -1,8 +1,17 @@
 """Master-follower action synchronizer.
 
-A sync session launches one **master** profile and N **follower** profiles
-(via :func:`src.browser.launcher.launch_profile`, all on the session's own
-thread so every Playwright object is created and used on one thread). A small
+A sync session launches one **master** profile and N **follower** profiles,
+same-engine only (improvement #21). Camoufox sessions share one entered
+``sync_playwright()`` on the session thread
+(:func:`src.browser.launcher.launch_profile_on`). Patchright sessions
+cannot do that — verified experimentally: a second ``sync_playwright()``
+start on one thread raises "Sync API inside the asyncio loop", and the
+Patchright engine (not editable from here) owns its Playwright instance
+inside ``launch_profile``. So each Patchright follower gets its own
+owner thread that launches via the engine's public ``launch_profile``
+(identical identity path to a normal launch — no forked launch logic)
+and replays its queue there; Playwright objects stay thread-affine.
+A small
 capture script installed in the master's pages reports clicks, keystrokes and
 wheel ticks through a neutral ``expose_binding`` channel (``__nse_ev``); the
 session's pump thread replays each gesture on every follower's page.
@@ -17,9 +26,10 @@ Anti-farm-signal measures (the whole point of this module):
 * **Ordered per-follower queues** — each follower has its own FIFO queue
   drained in order, so "hello" can never arrive as "oelhl", and one slow
   follower never blocks the others.
-* **Echo guard** — a follower is muted briefly after an action is
-  dispatched to it, so its own reaction can never be re-captured and
-  fanned back out.
+* **No echo path** — capture is installed only on the master, so
+  follower reactions cannot be re-captured. (Phase 5 / E10 removed
+  the dead "echo mute" that was set per follower but only checked
+  against the master name.)
 * **Element re-location** — clicks are replayed by finding the element via
   the captured selector in the follower's own DOM and clicking its centre
   (+ offset), falling back to the master's coordinates when the element is
@@ -64,10 +74,16 @@ BINDING_NAME = "__nse_ev"
 MAX_QUEUE_EVENTS = 2000
 
 #: Echo-guard mute window after dispatching an action to a follower.
-ECHO_MUTE_SEC = 0.8
-
 #: Consecutive dispatch failures before a follower is marked degraded.
 DEGRADED_AFTER_FAILURES = 5
+
+#: Consecutive failures before a follower stops receiving events
+#: entirely (E10: degraded followers used to receive forever).
+FAILED_AFTER_FAILURES = 25
+
+#: Element re-location lookup budget. 1500 ms on the shared Camoufox
+#: pump stalled replay for ALL followers on one absent element (E10).
+LOCATE_TIMEOUT_MS = 400
 
 #: Keys that may be replayed via keyboard.press (printable single chars go
 #: through keyboard.type instead).
@@ -108,10 +124,24 @@ CAPTURE_JS = """(() => {
           button: e.button === 2 ? 'right' : (e.button === 1 ? 'middle' : 'left'),
           sel: selPath(e.target)});
   }, true);
+  addEventListener('dblclick', (e) => {
+    if (!e.isTrusted) return;
+    send({t: 'dblclick', x: e.clientX, y: e.clientY, sel: selPath(e.target)});
+  }, true);
+  addEventListener('paste', (e) => {
+    if (!e.isTrusted) return;
+    const text = (e.clipboardData && e.clipboardData.getData('text')) || '';
+    if (text) send({t: 'paste', text: text.slice(0, 10000)});
+  }, true);
   addEventListener('keydown', (e) => {
     if (!e.isTrusted) return;
     const text = (e.key && e.key.length === 1 && !e.ctrlKey && !e.metaKey) ? e.key : '';
-    send({t: 'key', key: e.key || '', text: text});
+    const mods = [];
+    if (e.ctrlKey) mods.push('Control');
+    if (e.metaKey) mods.push('Meta');
+    if (e.altKey) mods.push('Alt');
+    if (e.shiftKey && e.key && e.key.length > 1) mods.push('Shift');
+    send({t: 'key', key: e.key || '', text: text, mods: mods});
   }, true);
   let lastWheel = 0, acc = {dx: 0, dy: 0, x: 0, y: 0};
   addEventListener('wheel', (e) => {
@@ -138,6 +168,14 @@ def _valid_event(event):
         return isinstance(event.get("key"), str) and bool(event.get("key"))
     if etype == "wheel":
         return isinstance(event.get("dx"), (int, float)) and isinstance(event.get("dy"), (int, float))
+    if etype == "dblclick":
+        return isinstance(event.get("x"), (int, float)) and isinstance(event.get("y"), (int, float))
+    if etype == "paste":
+        return isinstance(event.get("text"), str) and bool(event.get("text"))
+    if etype == "goto":
+        url = event.get("url")
+        return isinstance(url, str) and url.startswith(
+            ("http://", "https://"))
     return False
 
 
@@ -180,7 +218,7 @@ class _SyncSession(threading.Thread):
     """
 
     def __init__(self, manager, session_id, master_name, follower_names,
-                 headless=True, typing_enabled=True):
+                 headless=True, typing_enabled=True, engine="camoufox"):
         super().__init__(name="SyncSession-%s" % session_id[:8], daemon=True)
         self.manager = manager
         self.session_id = session_id
@@ -188,19 +226,27 @@ class _SyncSession(threading.Thread):
         self.follower_names = list(follower_names)
         self.headless = headless
         self.typing_enabled = typing_enabled
+        self.engine = engine
+        self._follower_threads = {}
         self.started_at = time.time()
         self.rng = random.Random()
         self.inbound = queue.Queue(maxsize=MAX_QUEUE_EVENTS)
         self.followers = {n: _Follower(n, self.rng) for n in self.follower_names}
         self.master_launched = None
         self.master_ready = False
+        # H1 capture honesty: ready | degraded | failed | pending.
+        # Patchright drops add_init_script, so capture is
+        # re-injected + verified on navigation (see _ensure_capture);
+        # status must never claim ready while capture is absent.
+        self.capture_state = "pending"
+        self.capture_error = None
+        self._last_capture_check = 0.0
+        self._capture_pages = set()
         self.mirrored_total = 0
         self.dropped_total = 0
         self.last_error = None
         self._stop_event = threading.Event()
-        # Echo guard: profile name -> monotonic() timestamp until which its
-        # reported gestures are dropped.
-        self._muted_until = {}
+        self._last_nav = (None, 0.0)  # (url, monotonic) nav-mirror dedupe
         self._lock = threading.Lock()
         # Drive commands: (callable, done_event, result_box). Lets other
         # threads run callables against the master's page ON this thread
@@ -215,11 +261,32 @@ class _SyncSession(threading.Thread):
 
     # ------------------------------------------------------------ lifecycle
     def run(self):
-        """Launch browsers, install capture, pump until stopped."""
+        """Launch browsers, install capture, pump until stopped.
+
+        H4: a session whose master never came up (or whose capture
+        cannot install) ends immediately instead of pumping forever
+        as a zombie that strands its profiles; _close_all in the
+        finally tears down anything that did launch, and the
+        manager prunes the dead session on the next create.
+        """
         try:
             self._launch_all()
-            if self.master_ready:
-                self._install_capture()
+            if not self.master_ready:
+                for follower in self.followers.values():
+                    if follower.state == "launching":
+                        follower.state = "failed"
+                if not self.last_error:
+                    self.last_error = "master did not launch"
+                logger.warning(
+                    "sync session %s ending: %s",
+                    self.session_id, self.last_error)
+                return
+            self._install_capture()
+            if self.capture_state == "failed":
+                logger.warning(
+                    "sync session %s ending: capture failed: %s",
+                    self.session_id, self.capture_error)
+                return
             self._pump_loop()
         except Exception as exc:  # defensive: a dead pump must be visible
             logger.warning("sync session %s pump stopped: %s", self.session_id, exc)
@@ -227,41 +294,70 @@ class _SyncSession(threading.Thread):
         finally:
             self._close_all()
 
-    def request_stop(self, timeout=10.0):
-        """Signal the session thread to stop and wait for it (never raises)."""
+    def _any_alive(self):
+        return self.is_alive() or any(
+            t.is_alive() for t in self._follower_threads.values())
+
+    def request_stop(self, timeout=None):
+        """Signal stop and wait (never raises).
+
+        M1: the old 10s join was shorter than _close_all's own
+        sequential follower joins, so healthy stops reported
+        exit_unconfirmed. Default budget now covers the close path.
+        """
+        if timeout is None:
+            timeout = 25.0 + 5.0 * len(self.follower_names)
         self._stop_event.set()
         if self.is_alive():
             self.join(timeout=timeout)
 
     # -------------------------------------------------------------- launching
     def _launch_all(self):
-        """Launch master + followers on this thread (best effort each).
+        """Launch master + followers (best effort each).
 
-        All browsers share one entered ``sync_playwright()`` — see
-        :func:`src.browser.launcher.launch_profile_on` for why.
+        Camoufox: all browsers share one entered ``sync_playwright()`` —
+        see :func:`src.browser.launcher.launch_profile_on` for why.
+        Patchright: master launches on this thread via the engine's
+        ``launch_profile``; each follower launches on its own owner
+        thread (see module docstring) and replays from there.
         """
+        if self.engine == "patchright":
+            self._launch_all_patchright()
+            return
         from playwright.sync_api import sync_playwright
-        from src.browser.launcher import launch_profile_on
 
+        launch_on = self.manager.launchers.get("camoufox_on")
+        if launch_on is None:
+            from src.browser.launcher import launch_profile_on
+            launch_on = launch_profile_on
         try:
             self._pw_manager = sync_playwright()
             pw = self._pw_manager.__enter__()
         except Exception as exc:
             self.last_error = "playwright start failed: %s" % exc
             logger.warning("sync session %s: %s", self.session_id, self.last_error)
+            for follower in self.followers.values():
+                follower.state = "failed"
             return
         try:
             persona = self.manager.persona_getter(self.master_name)
         except Exception as exc:
             self.last_error = "master persona not found: %s" % exc
             logger.warning("sync session %s: %s", self.session_id, self.last_error)
+            for follower in self.followers.values():
+                follower.state = "failed"
             return
         try:
-            self.master_launched = launch_profile_on(pw, persona, headless=self.headless)
+            self.master_launched = launch_on(pw, persona, headless=self.headless)
             self.master_ready = True
         except Exception as exc:
             self.last_error = "master launch failed: %s" % exc
             logger.warning("sync session %s: %s", self.session_id, self.last_error)
+        if not self.master_ready:
+            # H4: never launch followers to mirror a dead master.
+            for follower in self.followers.values():
+                follower.state = "failed"
+            return
         for name, follower in self.followers.items():
             if self._stop_event.is_set():
                 follower.state = "failed"
@@ -274,63 +370,370 @@ class _SyncSession(threading.Thread):
                                self.session_id, name, exc)
                 continue
             try:
-                follower.launched = launch_profile_on(pw, persona, headless=self.headless)
+                follower.launched = launch_on(pw, persona, headless=self.headless)
                 follower.state = "ready"
             except Exception as exc:
                 follower.state = "failed"
                 logger.warning("sync session %s: follower %s launch failed: %s",
                                self.session_id, name, exc)
 
-    def _install_capture(self):
-        """Install the gesture-capture binding + script in the master context."""
-        launched = self.master_launched
+    def _patchright_launcher(self):
+        fn = self.manager.launchers.get("patchright")
+        if fn is not None:
+            return fn
+        from src.engines import get_engine
+        return get_engine("patchright").launch_profile
+
+    def _launch_all_patchright(self):
+        launch = self._patchright_launcher()
         try:
-            context = launched.browser  # a BrowserContext for persistent launches
+            persona = self.manager.persona_getter(self.master_name)
+        except Exception as exc:
+            self.last_error = "master persona not found: %s" % exc
+            logger.warning("sync session %s: %s", self.session_id, self.last_error)
+            for follower in self.followers.values():
+                follower.state = "failed"
+            return
+        try:
+            self.master_launched = launch(persona, headless=self.headless)
+            self.master_ready = True
+        except Exception as exc:
+            self.last_error = "master launch failed: %s" % exc
+            logger.warning("sync session %s: %s", self.session_id, self.last_error)
+            for follower in self.followers.values():
+                follower.state = "failed"
+            return
+        for name, follower in self.followers.items():
+            thread = threading.Thread(
+                target=self._follower_worker, args=(name, follower),
+                name="SyncFollower-%s" % name, daemon=True)
+            self._follower_threads[name] = thread
+            thread.start()
+
+    def _follower_worker(self, name, follower):
+        """Patchright follower owner thread: launch, replay queue, close.
+
+        Everything Playwright touches for this follower happens here.
+        """
+        launch = self._patchright_launcher()
+        try:
+            persona = self.manager.persona_getter(name)
+            follower.launched = launch(persona, headless=self.headless)
+            follower.state = "ready"
+        except Exception as exc:
+            follower.state = "failed"
+            logger.warning("sync session %s: follower %s launch failed: %s",
+                           self.session_id, name, exc)
+            return
+        try:
+            while not self._stop_event.is_set():
+                if getattr(follower.launched,
+                           "relay_dead_reason", None):
+                    follower.state = "degraded"
+                    break
+                if self._launched_dead(follower.launched):
+                    follower.state = "failed"
+                    logger.warning(
+                        "sync: follower %s browser died; stopping "
+                        "its replay thread", name)
+                    break
+                try:
+                    action = follower.queue.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                if action.get("t") == "goto":
+                    try:
+                        follower.launched.page.goto(
+                            action.get("url", ""), timeout=30000,
+                            wait_until="domcontentloaded")
+                        follower.mirrored += 1
+                        follower.failures = 0
+                        self.mirrored_total += 1
+                    except Exception as exc:
+                        follower.failures += 1
+                        logger.warning("sync: follower %s goto failed: %s",
+                                       name, exc)
+                    continue
+                self._dispatch(name, follower, action)
+        finally:
+            try:
+                follower.launched.close()
+            except Exception:
+                pass
+            follower.launched = None
+
+    @staticmethod
+    def _launched_dead(launched):
+        """True when a launched browser is provably gone (H2/H4)."""
+        if launched is None:
+            return True
+        if getattr(launched, "_closed", False):
+            return True
+        context = getattr(launched, "browser", None)
+        if context is not None and hasattr(context, "is_connected"):
+            try:
+                if not context.is_connected():
+                    return True
+            except Exception:
+                pass
+        pages = getattr(context, "pages", None)
+        if pages is not None:
+            try:
+                pages = list(pages)
+            except Exception:
+                return True
+            if not pages:
+                return True
+            def _closed(page):
+                try:
+                    return bool(page.is_closed())
+                except Exception:
+                    return bool(getattr(page, "closed", False))
+            if all(_closed(page) for page in pages):
+                return True
+            # SIGKILL leaves stale pages; protocol probe (no page
+            # JS), throttled per launched browser to 1/s.
+            if context is not None and hasattr(context, "cookies"):
+                now = time.monotonic()
+                if now - getattr(launched, "_last_dead_probe", 0) >= 1.0:
+                    try:
+                        launched._last_dead_probe = now
+                    except Exception:
+                        pass
+                    try:
+                        context.cookies()
+                    except Exception as exc:
+                        text = "%s %s" % (type(exc).__name__, exc)
+                        if "TargetClosed" in text or \
+                                "has been closed" in text or \
+                                "disconnected" in text.lower():
+                            return True
+            return False
+        page = getattr(launched, "page", None)
+        if page is not None:
+            try:
+                return bool(page.is_closed())
+            except Exception:
+                return bool(getattr(page, "closed", False))
+        return False
+
+    def _inject_capture(self, page):
+        """Ensure CAPTURE_JS is live in ``page`` (flag-verified)."""
+        try:
+            if page.evaluate("() => !!window.__adsb_sync_on"):
+                return True
+            page.evaluate(CAPTURE_JS)
+            return True
         except Exception:
-            context = None
-        if context is None:
-            logger.warning("sync session %s: master has no browser context; capture unavailable",
-                           self.session_id)
+            return False
+
+    def _ensure_capture(self, force=False):
+        """Re-inject capture into master pages that lost it (H1).
+
+        Patchright silently drops ``add_init_script`` (documented in
+        the engine), so after any master navigation the capture
+        script is gone while status said ready. The pump re-checks
+        every 250ms on the master owner thread and re-injects;
+        CAPTURE_JS is idempotent, so this is a no-op when present.
+        Failure on every live page degrades capture_state honestly.
+        """
+        now = time.monotonic()
+        if not force and now - self._last_capture_check < 0.25:
+            return
+        self._last_capture_check = now
+        if self.master_launched is None or self._launched_dead(
+                self.master_launched):
+            return
+        context = getattr(self.master_launched, "browser", None)
+        pages = getattr(context, "pages", None)
+        if not pages:
+            pages = [self.master_launched.page]
+        ok_any = False
+        for page in list(pages):
+            try:
+                if hasattr(page, "is_closed") and page.is_closed():
+                    continue
+            except Exception:
+                continue
+            if self._inject_capture(page):
+                ok_any = True
+        if ok_any:
+            if self.capture_state != "ready":
+                self.capture_state = "ready"
+                self.capture_error = None
+        elif self.capture_state == "ready":
+            self.capture_state = "degraded"
+            self.capture_error = (
+                "capture script could not be (re)injected into "
+                "any master page")
+
+    def _install_capture(self):
+        """Install the gesture-capture binding + script in the master.
+
+        Binding first (failure = capture failed, session ends: a
+        sync that cannot capture must not report ready). The init
+        script is kept for Camoufox; Patchright drops it, so
+        navigation/load handlers plus the pump's _ensure_capture
+        re-inject after every document change (H1).
+        """
+        launched = self.master_launched
+        context = getattr(launched, "browser", None)
+        if context is None or not hasattr(context, "expose_binding"):
+            self.capture_state = "failed"
+            self.capture_error = "master has no browser context"
+            self.last_error = "capture install failed: %s" % (
+                self.capture_error,)
             return
 
         def _on_binding(source, payload):
-            # Runs on Playwright's internal thread: touch nothing but the
-            # thread-safe queue here.
             try:
                 event = json.loads(payload) if isinstance(payload, str) else None
             except (ValueError, TypeError):
                 return
             if not _valid_event(event):
                 return
-            # Echo guard: never re-ingest gestures from a muted profile.
-            if time.monotonic() < self._muted_until.get(self.master_name, 0.0):
-                return
             try:
                 self.inbound.put_nowait(event)
             except queue.Full:
                 self.dropped_total += 1
 
+        def _on_nav(frame):
+            try:
+                page = frame.page
+                if frame is not page.main_frame:
+                    return
+                url = frame.url or ""
+            except Exception:
+                return
+            # New document: capture died with the old one (H1).
+            # Patchright only: Camoufox's add_init_script survives
+            # navigation, and evaluating inside this handler wedges
+            # the Camoufox driver during a follower goto (proven
+            # live: follower load timeout). The pump re-verifies
+            # capture on both engines every 250ms regardless.
+            if self.engine == "patchright":
+                self._inject_capture(page)
+            if not url or url == "about:blank":
+                return
+            now = time.monotonic()
+            if self._last_nav[0] == url and now - self._last_nav[1] < 2.0:
+                return
+            self._last_nav = (url, now)
+            try:
+                self.inbound.put_nowait({"t": "goto", "url": url})
+            except queue.Full:
+                self.dropped_total += 1
+
+        def _attach(page):
+            if id(page) in self._capture_pages:
+                return
+            self._capture_pages.add(id(page))
+            if hasattr(page, "on"):
+                for event in ("framenavigated",):
+                    try:
+                        page.on(event, _on_nav)
+                    except Exception:
+                        pass
+                if self.engine == "patchright":
+                    for event in ("domcontentloaded", "load"):
+                        try:
+                            page.on(
+                                event,
+                                lambda _p=page: self._inject_capture(_p))
+                        except Exception:
+                            pass
+            self._inject_capture(page)
+
         try:
             context.expose_binding(BINDING_NAME, _on_binding)
-            context.add_init_script(CAPTURE_JS)
-            # Active immediately on the current page, not just future documents.
-            launched.page.evaluate(CAPTURE_JS)
         except Exception as exc:
+            self.capture_state = "failed"
+            self.capture_error = str(exc)[:300]
             self.last_error = "capture install failed: %s" % exc
-            logger.warning("sync session %s: %s", self.session_id, self.last_error)
+            logger.warning("sync session %s: %s",
+                           self.session_id, self.last_error)
+            return
+        try:
+            context.add_init_script(CAPTURE_JS)
+        except Exception:
+            pass  # re-injection below is the real mechanism
+        _attach(launched.page)
+        for page in list(getattr(context, "pages", []) or []):
+            _attach(page)
+        if hasattr(context, "on"):
+            try:
+                context.on("page", _attach)
+            except Exception:
+                pass
+        self._ensure_capture(force=True)
+        if self.capture_state == "pending":
+            self.capture_state = "degraded"
+            self.capture_error = (
+                "capture injection not yet confirmed on master page")
 
     # ------------------------------------------------------------ pump loop
+    def _check_relay_states(self):
+        """Surface monitor verdicts (Phase 3 / B3): a follower whose
+        relay died is degraded with the reason; master relay death
+        becomes the session error. The monitor already terminated
+        the browser fail-closed."""
+        master_reason = getattr(self.master_launched,
+                                "relay_dead_reason", None)
+        if master_reason and not self.last_error:
+            self.last_error = master_reason
+        for name, follower in self.followers.items():
+            reason = getattr(follower.launched,
+                             "relay_dead_reason", None)
+            if reason and follower.state in ("ready", "degraded"):
+                follower.state = "degraded"
+                logger.warning(
+                    "sync: follower %s relay dead: %s", name, reason)
+
     def _pump_loop(self):
         """Fan master gestures out to per-follower queues, then replay them
         round-robin — one action per follower per turn, staggered, so two
         followers never act at identical timestamps."""
         while not self._stop_event.is_set():
+            self._check_relay_states()
+            if self.master_ready and self._launched_dead(
+                    self.master_launched):
+                # H4/H2: master X-closed/killed — end the session
+                # and free the profiles instead of zombie-pumping.
+                self.master_ready = False
+                self.capture_state = "failed"
+                self.capture_error = "master browser closed"
+                if not self.last_error:
+                    self.last_error = "master browser closed"
+                logger.warning("sync session %s: master died; "
+                               "ending session", self.session_id)
+                break
+            if getattr(self.master_launched,
+                       "relay_dead_reason", None):
+                if not self.last_error:
+                    self.last_error = \
+                        self.master_launched.relay_dead_reason
+                break
+            # Patchright only: its add_init_script is dropped, so
+            # capture must be re-verified/re-injected. Camoufox's
+            # init script survives navigation (verified at install),
+            # and periodic master evaluate in the pump wedges
+            # follower goto replay on the shared driver (proven
+            # live: load timeout with no request reaching server).
+            if self.engine == "patchright":
+                self._ensure_capture()
             self._drain_drive()
             self._drain_inbound()
             acted = False
+            if self.engine == "patchright":
+                # Follower owner threads drain their own queues.
+                time.sleep(0.02)
+                continue
             for name in self.follower_names:
                 follower = self.followers[name]
                 if follower.state not in ("ready", "degraded"):
+                    continue
+                if self._launched_dead(follower.launched):
+                    follower.state = "failed"
                     continue
                 try:
                     action = follower.queue.get_nowait()
@@ -348,9 +751,17 @@ class _SyncSession(threading.Thread):
         thread-affine). Each item is (fn, done_event, result_box)."""
         while True:
             try:
-                fn, done, box = self._drive.get_nowait()
+                item = self._drive.get_nowait()
             except queue.Empty:
                 return
+            fn, done, box = item[0], item[1], item[2]
+            deadline = item[3] if len(item) > 3 else None
+            if deadline is not None and time.monotonic() > deadline:
+                # L9: caller timed out — never execute stale later.
+                box["error"] = TimeoutError(
+                    "drive command expired before dispatch")
+                done.set()
+                continue
             try:
                 box["result"] = fn(self)
             except Exception as exc:  # noqa: BLE001 - reported to caller
@@ -367,7 +778,7 @@ class _SyncSession(threading.Thread):
         """
         done = threading.Event()
         box = {}
-        self._drive.put((fn, done, box))
+        self._drive.put((fn, done, box, time.monotonic() + timeout))
         if not done.wait(timeout):
             raise TimeoutError("drive command not serviced within %.1fs" % timeout)
         if "error" in box:
@@ -381,7 +792,8 @@ class _SyncSession(threading.Thread):
                 event = self.inbound.get_nowait()
             except queue.Empty:
                 return
-            if event.get("t") == "key" and not self.typing_enabled:
+            if event.get("t") in ("key", "paste") \
+                    and not self.typing_enabled:
                 continue  # typing toggle: mirror clicks/scrolls only
             for follower in self.followers.values():
                 if follower.state not in ("ready", "degraded"):
@@ -406,16 +818,21 @@ class _SyncSession(threading.Thread):
             ok = False
             logger.warning("sync: replay %s failed on %s: %s",
                            event.get("t"), name, exc)
-        # Echo guard: mute this follower briefly so its own reaction to our
-        # injected action can never be re-captured and fanned back out.
-        self._muted_until[name] = time.monotonic() + ECHO_MUTE_SEC
+        if ok == "ignored":
+            return  # L9: unknown key / zero wheel is not a failure
         if ok:
             follower.mirrored += 1
             follower.failures = 0
             self.mirrored_total += 1
         else:
             follower.failures += 1
-            if (follower.failures >= DEGRADED_AFTER_FAILURES
+            if follower.failures >= FAILED_AFTER_FAILURES:
+                follower.state = "failed"
+                logger.warning(
+                    "sync: follower %s marked failed after %d "
+                    "consecutive failures; events stop", name,
+                    follower.failures)
+            elif (follower.failures >= DEGRADED_AFTER_FAILURES
                     and follower.state == "ready"):
                 follower.state = "degraded"
                 logger.warning("sync: follower %s marked degraded after %d failures",
@@ -431,6 +848,23 @@ class _SyncSession(threading.Thread):
                 return self._replay_key(page, event)
             if etype == "wheel":
                 return self._replay_wheel(page, follower, event)
+            if etype == "dblclick":
+                center = self._locate_center(page, event.get("sel") or "")
+                if center is None:
+                    center = (float(event.get("x", 0)),
+                              float(event.get("y", 0)))
+                page.mouse.dblclick(center[0] + follower.offset[0],
+                                    center[1] + follower.offset[1])
+                return True
+            if etype == "paste":
+                # Real key events, not value assignment. Clipboard
+                # contents themselves are never read on followers.
+                page.keyboard.type(str(event.get("text") or "")[:10000])
+                return True
+            if etype == "goto":
+                page.goto(event.get("url") or "", timeout=30000,
+                      wait_until="domcontentloaded")
+                return True
         except Exception as exc:
             logger.warning("sync: replay %s failed: %s", etype, exc)
         return False
@@ -445,7 +879,7 @@ class _SyncSession(threading.Thread):
         if not selector:
             return None
         try:
-            box = page.locator(selector).first.bounding_box(timeout=1500)
+            box = page.locator(selector).first.bounding_box(timeout=LOCATE_TIMEOUT_MS)
         except Exception:
             return None
         if not box or box.get("width", 0) <= 0 or box.get("height", 0) <= 0:
@@ -472,6 +906,21 @@ class _SyncSession(threading.Thread):
     def _replay_key(self, page, event):
         text = event.get("text") or ""
         key = event.get("key") or ""
+        mods = [m for m in (event.get("mods") or [])
+                if m in ("Control", "Meta", "Alt", "Shift")]
+        if mods and key and key not in ("Control", "Meta", "Alt",
+                                        "Shift"):
+            # Shortcut replay (Ctrl/Cmd/Alt combos, E10). Paste is
+            # mirrored via the paste event with its text, so a bare
+            # Ctrl+V here would paste the FOLLOWER's clipboard —
+            # skip it; the paste event carries the content.
+            if key.lower() == "v" and ("Control" in mods
+                                       or "Meta" in mods):
+                return "ignored"
+            combo = "+".join(mods + [key if len(key) > 1
+                                     else key.lower()])
+            page.keyboard.press(combo)
+            return True
         if text:
             # Real key events per character (keydown/keypress/keyup) —
             # never value assignment.
@@ -480,13 +929,13 @@ class _SyncSession(threading.Thread):
         if key in _SPECIAL_KEYS:
             page.keyboard.press("Space" if key == " " else key)
             return True
-        return False  # unknown non-printable key: skip rather than mistype
+        return "ignored"  # unknown key: skip, not a follower failure
 
     def _replay_wheel(self, page, follower, event):
         dx = max(-2000.0, min(2000.0, float(event.get("dx", 0))))
         dy = max(-2000.0, min(2000.0, float(event.get("dy", 0))))
         if dx == 0 and dy == 0:
-            return False
+            return "ignored"
         # Move the cursor near the gesture point first, like a real wheel user.
         try:
             page.mouse.move(float(event.get("x", 0)) + follower.offset[0],
@@ -498,15 +947,32 @@ class _SyncSession(threading.Thread):
 
     # --------------------------------------------------------------- teardown
     def _close_all(self):
-        """Close every browser this session launched (never raises, never
-        deletes profile data — closing only tears down the browser), then
-        stop the shared Playwright."""
+        """Close every browser this session launched (never raises)."""
+        if self.engine == "patchright":
+            # M1: join follower threads against ONE deadline, not
+            # 10s each sequentially.
+            deadline = time.monotonic() + 12.0
+            for thread in list(self._follower_threads.values()):
+                thread.join(timeout=max(
+                    0.0, deadline - time.monotonic()))
+            self._follower_threads = {
+                n: t for n, t in self._follower_threads.items()
+                if t.is_alive()}
+            if self.master_launched is not None:
+                try:
+                    self.master_launched.close()
+                except Exception:
+                    pass
+                self.master_launched = None
+            return
         launched = [self.master_launched] + [f.launched for f in self.followers.values()]
         for item in launched:
             if item is None:
                 continue
             try:
-                item.close()
+                if item.close() is False and not self.last_error:
+                    self.last_error = "a session browser close " \
+                        "was not confirmed"
             except Exception:
                 pass
         self.master_launched = None
@@ -529,6 +995,13 @@ class _SyncSession(threading.Thread):
                     "queue_depth": f.queue.qsize(),
                     "mirrored": f.mirrored,
                     "dropped": f.dropped,
+                    # Phase 3 / B3: relay/upstream state per window.
+                    "proxy_status": getattr(f.launched,
+                                            "proxy_status", None),
+                    "proxy_error": getattr(f.launched,
+                                           "proxy_error", None),
+                    "relay_dead_reason": getattr(
+                        f.launched, "relay_dead_reason", None),
                 }
                 for name, f in self.followers.items()
             }
@@ -537,14 +1010,38 @@ class _SyncSession(threading.Thread):
                 "master": self.master_name,
                 "followers": followers,
                 "master_ready": self.master_ready,
+                "capture_state": self.capture_state,
+                "capture_error": self.capture_error,
+                "state": ("stopped" if self._stop_event.is_set()
+                          or not self._any_alive() else
+                          "ready" if self.master_ready
+                          and self.capture_state == "ready" else
+                          "degraded" if self.master_ready else
+                          "launching"),
+                "master_proxy_status": getattr(
+                    self.master_launched, "proxy_status", None),
+                "master_proxy_error": getattr(
+                    self.master_launched, "proxy_error", None),
+                "master_relay_dead_reason": getattr(
+                    self.master_launched, "relay_dead_reason", None),
+                "engine": self.engine,
                 "headless": self.headless,
                 "typing_enabled": self.typing_enabled,
                 "queue_depth": self.inbound.qsize(),
                 "mirrored_total": self.mirrored_total,
                 "dropped_total": self.dropped_total,
-                "alive": self.is_alive() and not self._stop_event.is_set(),
+                "alive": self._any_alive()
+                         and not self._stop_event.is_set(),
                 "started_at": self.started_at,
                 "last_error": self.last_error,
+                "limitations": (
+                    "mirrors clicks/keys/paste/shortcuts/wheel/"
+                    "double-click and main-frame navigation; not "
+                    "mirrored: drag, text selection, IME, file "
+                    "dialogs, tab switching. Followers click near "
+                    "the element centre with a small per-window "
+                    "offset and 20-80ms delay — timing/position "
+                    "correlation across windows remains possible."),
             }
 
 
@@ -557,11 +1054,15 @@ class SyncManager:
             :class:`src.profiles.manager.ProfileManager` ``get``.
     """
 
-    def __init__(self, persona_getter=None):
+    def __init__(self, persona_getter=None, launchers=None):
+        """``launchers``: optional test overrides —
+        ``{"camoufox_on": fn(pw, persona, headless), "patchright":
+        fn(persona, headless)}``; defaults are the real engine paths."""
         if persona_getter is None:
             from src.profiles.manager import ProfileManager
             persona_getter = ProfileManager().get
         self.persona_getter = persona_getter
+        self.launchers = dict(launchers or {})
         self._sessions = {}
         self._lock = threading.Lock()
 
@@ -597,25 +1098,38 @@ class SyncManager:
         if master_name in followers:
             raise ValueError("master %r cannot also be a follower" % master_name)
         # Resolve personas up front so bad names fail fast, before launch.
-        # Synchronizer is Camoufox-only: refuse non-Camoufox profiles.
+        # Same-engine sessions only (#21): master and followers must all
+        # be Camoufox or all Patchright — capture/replay semantics and
+        # identity paths differ per engine.
+        def _engine_of(persona):
+            engine = (persona.get("engine") or "camoufox").strip().lower()
+            return {"chromium": "patchright", "chrome": "patchright",
+                    "firefox": "camoufox"}.get(engine, engine)
+
         try:
             master_persona = self.persona_getter(master_name)
         except Exception as exc:
             raise ValueError("unknown master profile %r: %s" % (master_name, exc))
-        if (master_persona.get("engine") or "camoufox") != "camoufox":
+        engine = _engine_of(master_persona)
+        if engine not in ("camoufox", "patchright"):
             raise ValueError(
-                "sync is Camoufox-only; master %r uses engine %r"
+                "sync supports camoufox/patchright; master %r uses engine %r"
                 % (master_name, master_persona.get("engine")))
         for name in followers:
             try:
                 persona = self.persona_getter(name)
             except Exception as exc:
                 raise ValueError("unknown follower profile %r: %s" % (name, exc))
-            if (persona.get("engine") or "camoufox") != "camoufox":
+            if _engine_of(persona) != engine:
                 raise ValueError(
-                    "sync is Camoufox-only; follower %r uses engine %r"
-                    % (name, persona.get("engine")))
+                    "sync is same-engine only; master %r is %s but "
+                    "follower %r is %s"
+                    % (master_name, engine, name, _engine_of(persona)))
         with self._lock:
+            # M2: dead sessions never strand their profiles.
+            for sid in [sid for sid, s in self._sessions.items()
+                        if s.ident is not None and not s._any_alive()]:
+                self._sessions.pop(sid, None)
             busy = {s.master_name for s in self._sessions.values()}
             busy.update(n for s in self._sessions.values() for n in s.follower_names)
             clash = [n for n in [master_name, *followers] if n in busy]
@@ -623,7 +1137,9 @@ class SyncManager:
                 raise ValueError("profiles already in a sync session: %s" % ", ".join(clash))
             session_id = uuid.uuid4().hex[:12]
             session = _SyncSession(self, session_id, master_name, followers,
-                                   headless=headless, typing_enabled=typing_enabled)
+                                   headless=headless,
+                                   typing_enabled=typing_enabled,
+                                   engine=engine)
             self._sessions[session_id] = session
         session.start()
         logger.info("sync session %s started: master=%s followers=%s",
@@ -641,12 +1157,19 @@ class SyncManager:
             KeyError: If no session has ``session_id``.
         """
         with self._lock:
-            session = self._sessions.pop(session_id, None)
+            session = self._sessions.get(session_id)
         if session is None:
             raise KeyError("no sync session %r" % session_id)
         session.request_stop()
         final = session.status_dict()
-        final["alive"] = False
+        # Honest exit state (Lane F): a wedged session thread means
+        # its browsers are not proven dead — retain the session so
+        # Stop can be retried and callers keep profile locks held.
+        final["alive"] = session._any_alive()
+        final["exit_unconfirmed"] = session._any_alive()
+        if not session._any_alive():
+            with self._lock:
+                self._sessions.pop(session_id, None)
         logger.info("sync session %s stopped (mirrored=%d)",
                     session_id, final["mirrored_total"])
         return final
@@ -680,12 +1203,37 @@ class SyncManager:
             KeyError: If ``session_id`` names no active session.
         """
         def _go(session):
-            session.master_launched.page.goto(url)
+            if not session.master_ready or session.master_launched is None:
+                raise RuntimeError(
+                    "sync master is not ready: %s"
+                    % (session.last_error or session.capture_error
+                       or "not launched"))
+            # Dedupe the framenavigated nav-mirror for this goto,
+            # then queue follower gotos through their ordered
+            # queues (both engines). Direct follower goto inside
+            # this drive call wedged the shared Camoufox driver
+            # (load timeout, request never reached the server;
+            # proven live), and queueing keeps navigate from
+            # blocking the pump on follower loads (M1). Mirrored
+            # counts land when the replay actually runs.
+            session._last_nav = (url, time.monotonic())
+            session.master_launched.page.goto(
+                url, timeout=30000, wait_until="domcontentloaded")
+            errors = []
             for name in session.follower_names:
                 follower = session.followers[name]
-                if follower.launched is not None:
-                    time.sleep(session.rng.uniform(0.15, 0.6))
-                    follower.launched.page.goto(url)
+                if follower.state not in ("ready", "degraded"):
+                    errors.append("%s: follower %s" % (name,
+                                                       follower.state))
+                    continue
+                if not follower.enqueue({"t": "goto", "url": url}):
+                    errors.append("%s: queue full" % name)
+            if errors:
+                # L9: master moved but followers did not all follow —
+                # say so instead of returning plain success.
+                session.last_error = "navigate partial failure: %s" % (
+                    "; ".join(errors))[:500]
+                raise RuntimeError(session.last_error)
             return url
         return self.drive_master(session_id, _go, timeout=timeout)
 

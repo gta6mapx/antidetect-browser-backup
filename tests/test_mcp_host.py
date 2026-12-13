@@ -35,6 +35,19 @@ EXPECTED_TOOLS = {
     "drive_open", "drive_close", "drive_goto", "drive_click",
     "drive_fill", "drive_type", "drive_press", "drive_wait_for",
     "drive_content", "drive_screenshot", "drive_eval",
+    # Improvement #11 expansion (see src/api/v1.MCP_TOOL_TABLE):
+    "drive_snapshot", "drive_back", "drive_forward", "drive_tabs",
+    "drive_tab_new", "drive_tab_select", "drive_tab_close",
+    "drive_scroll", "drive_hover", "drive_select", "drive_upload",
+    "drive_request_human", "drive_human_status",
+    "cookie_export", "cookie_import", "warmup_run", "warmup_status",
+    # Lane G expansion (see src/api/v1.MCP_TOOL_TABLE):
+    "get_profile", "create_profiles_bulk", "clone_profile",
+    "list_extensions", "set_proxies", "check_proxy",
+    "check_profile_ip", "check_fingerprint",
+    "drive_reload", "drive_drag", "drive_keyboard_type",
+    "drive_click_at", "drive_fill_form", "drive_console_logs",
+    "drive_network_log", "drive_get_storage", "drive_set_storage",
 }
 
 _ALL_SCOPES = ["profiles:read", "profiles:write",

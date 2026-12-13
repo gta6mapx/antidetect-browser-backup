@@ -18,6 +18,7 @@ import hmac
 import os
 import secrets
 import sqlite3
+import threading
 import time
 
 from src import paths as _paths
@@ -28,7 +29,9 @@ def _db_path() -> str:
     return _paths.users_db()
 
 _HASH_ALGO = "pbkdf2_sha256"
-_HASH_ITERS = 260_000
+_HASH_ITERS = 600_000
+_MAX_HASH_ITERS = 2_000_000
+_MIN_PASSWORD_LEN = 8
 _SALT_BYTES = 32
 
 #: Roles the system understands, ordered by power.
@@ -62,6 +65,8 @@ def check_password(password: str, stored: str) -> bool:
         return False
     try:
         iters = int(iters)
+        if not (1 <= iters <= _MAX_HASH_ITERS):
+            return False
         salt = bytes.fromhex(salt_hex)
         expected = bytes.fromhex(hash_hex)
     except ValueError:
@@ -82,9 +87,19 @@ class UserStore:
 
     def __init__(self, db_path: str | None = None):
         self.db_path = db_path or _db_path()
+        self._lock = threading.RLock()
         os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
-        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self._conn = sqlite3.connect(
+            self.db_path, check_same_thread=False, timeout=30)
         self._conn.row_factory = sqlite3.Row
+        try:
+            # WAL + busy_timeout like the profile store: a previous
+            # dashboard still holding the DB must not make startup
+            # (or every auth check) fail/hang on "database is locked".
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA busy_timeout=30000")
+        except sqlite3.Error:
+            pass
         self._conn.execute(
             """
             CREATE TABLE IF NOT EXISTS users (
@@ -96,7 +111,19 @@ class UserStore:
             )
             """
         )
+        # session_version: bumped on password change / revoke-all;
+        # tokens carry the version they were minted under (D7).
+        cols = {r["name"] for r in self._conn.execute(
+            "PRAGMA table_info(users)")}
+        if "session_version" not in cols:
+            self._conn.execute(
+                "ALTER TABLE users ADD COLUMN session_version "
+                "INTEGER NOT NULL DEFAULT 0")
         self._conn.commit()
+        try:
+            os.chmod(self.db_path, 0o600)
+        except OSError:
+            pass
 
     # -- helpers ------------------------------------------------------
     def _now(self) -> str:
@@ -129,6 +156,17 @@ class UserStore:
             raise ValueError("username must be non-empty")
         if not password:
             raise ValueError("password must be non-empty")
+        # NOTE: minimum length is enforced at the HTTP layer
+        # (create-user endpoint) + change_password; the store is
+        # also the first-boot seed path.
+        # Username uniqueness is case-insensitive (Admin != a second
+        # account distinct from admin); stored spelling is kept.
+        try:
+            self.get_user(username)
+        except KeyError:
+            pass
+        else:
+            raise KeyError("user '%s' already exists" % username)
         if role not in ROLES:
             raise ValueError("role must be one of %s" % (list(ROLES),))
         try:
@@ -145,7 +183,7 @@ class UserStore:
     def get_user(self, username: str) -> dict:
         """Public user dict; raises ``KeyError`` when unknown."""
         cur = self._conn.execute(
-            "SELECT username, role, created_at FROM users WHERE username = ?",
+            "SELECT username, role, created_at FROM users WHERE username = ? COLLATE NOCASE",
             (username,),
         )
         row = cur.fetchone()
@@ -153,19 +191,71 @@ class UserStore:
             raise KeyError("unknown user '%s'" % username)
         return dict(row)
 
+    # Precomputed-shape dummy hash: unknown users pay the same
+    # PBKDF2 cost as known ones (timing enumeration oracle, D7).
+    _DUMMY_HASH = None
+
     def verify_login(self, username: str, password: str) -> str | None:
         """Check credentials. Returns the user's role on success, ``None``
         on failure (unknown user or wrong password)."""
         cur = self._conn.execute(
-            "SELECT password_hash, role FROM users WHERE username = ?",
+            "SELECT password_hash, role FROM users WHERE username = ? COLLATE NOCASE",
             ((username or "").strip(),),
         )
         row = cur.fetchone()
         if row is None:
+            if UserStore._DUMMY_HASH is None:
+                UserStore._DUMMY_HASH = hash_password(
+                    "dummy-" + secrets.token_hex(8))
+            check_password(password or "", UserStore._DUMMY_HASH)
             return None
         if not check_password(password or "", row["password_hash"]):
             return None
         return row["role"]
+
+    def session_version(self, username: str) -> int:
+        cur = self._conn.execute(
+            "SELECT session_version FROM users WHERE username = ? COLLATE NOCASE",
+            ((username or "").strip(),))
+        row = cur.fetchone()
+        return int(row["session_version"]) if row else -1
+
+    def change_password(self, username: str, current: str,
+                        new: str) -> bool:
+        """Change own password after verifying the current one.
+
+        Bumps session_version: every existing session (including
+        the caller's other browsers) is revoked; the caller gets a
+        fresh token from the endpoint. Returns False on a wrong
+        current password / unknown user.
+        """
+        if not new or len(new) < 8:
+            raise ValueError(
+                "new password must be at least 8 characters")
+        cur = self._conn.execute(
+            "SELECT password_hash FROM users WHERE username = ? COLLATE NOCASE",
+            ((username or "").strip(),))
+        row = cur.fetchone()
+        if row is None:
+            check_password(current or "", hash_password("dummy"))
+            return False
+        if not check_password(current or "", row["password_hash"]):
+            return False
+        self._conn.execute(
+            "UPDATE users SET password_hash = ?, "
+            "session_version = session_version + 1 "
+            "WHERE username = ? COLLATE NOCASE",
+            (hash_password(new), (username or "").strip()))
+        self._conn.commit()
+        return True
+
+    def revoke_sessions(self, username: str) -> bool:
+        """Revoke all sessions for a user (logout-everywhere)."""
+        cur = self._conn.execute(
+            "UPDATE users SET session_version = session_version + 1 "
+            "WHERE username = ? COLLATE NOCASE", ((username or "").strip(),))
+        self._conn.commit()
+        return cur.rowcount > 0
 
     def list_users(self) -> list[dict]:
         """All users as public dicts (no password hashes), sorted by name."""
@@ -177,7 +267,7 @@ class UserStore:
     def delete_user(self, username: str) -> bool:
         """Delete a user. Returns True when a row was removed."""
         cur = self._conn.execute(
-            "DELETE FROM users WHERE username = ?", ((username or "").strip(),)
+            "DELETE FROM users WHERE username = ? COLLATE NOCASE", ((username or "").strip(),)
         )
         self._conn.commit()
         return cur.rowcount > 0
@@ -188,7 +278,7 @@ class UserStore:
         if role not in ROLES:
             raise ValueError("role must be one of %s" % (list(ROLES),))
         cur = self._conn.execute(
-            "UPDATE users SET role = ? WHERE username = ?",
+            "UPDATE users SET role = ? WHERE username = ? COLLATE NOCASE",
             (role, (username or "").strip()),
         )
         self._conn.commit()

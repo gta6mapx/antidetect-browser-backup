@@ -13,3 +13,15 @@ venv/
 .venv/
 vendor/patchright/driver/node
 .github-token
+.prev-sha.txt
+# Stray profile/data dirs in the repo root must never be committed
+/profiles/
+/logs/
+.antidetect*/
+*.key
+*.sqlite
+*.sqlite3
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+vendor/patchright/driver/node.exe

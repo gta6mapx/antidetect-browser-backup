@@ -1,0 +1,9 @@
+fingerprint-suite (Apify) - fingerprint-injector utils.js, adapted subset
+Copyright Apify Technologies s.r.o.
+Licensed under the Apache License, Version 2.0 (see LICENSE in this
+directory). Upstream: https://github.com/apify/fingerprint-suite
+
+This product includes software adapted from fingerprint-suite.
+Modifications are listed in the header of utils.js. The upstream
+header-order-collector package is NOT included (it contains a private
+key upstream and must never be copied).
