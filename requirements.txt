@@ -26,7 +26,6 @@ PySocks==1.7.1
 pproxy==2.7.9
 maxminddb==3.2.0
 geoip2==5.3.0
-python-ghost-cursor==0.1.1
 starlette==1.7.0
 anyio==4.15.1
 tlsmask==1.16.0
@@ -47,3 +46,7 @@ rookie-cookies==0.6.0
 proxy-scraper-cli==1.28.0
 psutil==7.2.2
 openpyxl>=3.1,<4
+
+# python-ghost-cursor REMOVED 2026-12-13: its bezier dependency
+# does not support Python 3.14 (Husnain PC) and broke dashboard
+# startup. ghost_click falls back to built-in bezier path.

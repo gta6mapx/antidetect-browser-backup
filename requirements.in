@@ -20,7 +20,6 @@ PySocks
 pproxy>=2.7.9
 maxminddb
 geoip2
-python-ghost-cursor
 starlette
 anyio
 tlsmask==1.16.0

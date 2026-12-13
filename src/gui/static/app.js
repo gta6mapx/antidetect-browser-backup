@@ -35,8 +35,17 @@ async function req(method, path, body, opts = {}) {
   try { data = await res.json(); } catch { /* non-JSON body */ }
   if (!res.ok) {
     const msg = (data && data.error) || ("HTTP " + res.status);
-    if (res.status === 401 && !window.location.pathname.startsWith("/login"))
+    // A wrong CURRENT password also answers 401 — the change-password
+    // dialog opts out of the session-expired redirect so it can show
+    // the error inline instead of bouncing to /login.
+    if (res.status === 401 && !opts.noAuthRedirect
+        && !window.location.pathname.startsWith("/login"))
       window.location.href = "/login";  // session expired mid-use
+    // Seeded-admin gate hit mid-session (stale page): surface the
+    // blocking change-password dialog instead of a dead error toast.
+    if (res.status === 403 && msg.startsWith("must_change_password")
+        && typeof openChangePassword === "function")
+      openChangePassword({ blocking: true });
     throw new ApiError(res.status, msg);
   }
   if (data && data.error) throw new ApiError(res.status, data.error);
@@ -131,6 +140,9 @@ const api = {
     JSON.stringify({ enabled })),
   activity: () => req("GET", "/api/activity").then(d => d.activity || []),
   clearActivity: () => req("DELETE", "/api/activity"),
+  changePassword: (current, next) => req("POST", "/api/me/password",
+    JSON.stringify({ current_password: current, new_password: next }),
+    { noAuthRedirect: true }),
   listUsers: () => req("GET", "/api/users").then(d => d.users || []),
   createUser: (username, password, role) => req("POST", "/api/users",
     JSON.stringify({ username, password, role })),
@@ -242,6 +254,9 @@ async function requireAuth() {
       document.getElementById("user-role").textContent = me.role || "";
       chip.hidden = false;
     }
+    // Seeded admin password still active: the backend blocks every
+    // other /api/ call, so the change dialog is blocking, not a hint.
+    if (me.must_change_password) openChangePassword({ blocking: true });
     return me;
   } catch (e) {
     if (e instanceof ApiError && e.status === 401) window.location.href = "/login";
@@ -251,6 +266,91 @@ async function requireAuth() {
 async function logout() {
   try { await req("POST", "/api/logout"); } catch { /* already gone */ }
   window.location.href = "/login";
+}
+
+/* ---------------- Change password ----------------
+ * One dialog, two entries: the permanent user-chip button, and the
+ * blocking seeded-admin gate (must_change_password). Blocking mode
+ * hides close/cancel and refuses backdrop/Escape dismissal — the
+ * backend refuses every other /api/ call until the password
+ * changes, so dismissing it would strand a dead dashboard (the
+ * Dec 13 lockout: gate existed, dialog did not). */
+let _cpBlocking = false;
+function openChangePassword({ blocking = false } = {}) {
+  const modal = document.getElementById("modal-change-password");
+  if (!modal) return;
+  if (blocking) _cpBlocking = true;
+  // Already up (e.g. auto-refresh keeps hitting the 403 gate):
+  // refresh blocking chrome only — never clear typed fields.
+  if (!modal.hidden) {
+    modal.dataset.blocking = _cpBlocking ? "1" : "";
+    for (const id of ["cp-close", "cp-cancel"]) {
+      const el = document.getElementById(id);
+      if (el) el.hidden = _cpBlocking;
+    }
+    return;
+  }
+  modal.dataset.blocking = _cpBlocking ? "1" : "";
+  const hint = document.getElementById("cp-hint");
+  if (hint) hint.textContent = _cpBlocking
+    ? "The seeded admin password must be changed before the dashboard can be used. Enter the current password, then choose a new one."
+    : "Change your dashboard password. Other signed-in sessions will be signed out.";
+  for (const id of ["cp-close", "cp-cancel"]) {
+    const el = document.getElementById(id);
+    if (el) el.hidden = _cpBlocking;
+  }
+  for (const id of ["cp-current", "cp-new", "cp-confirm"]) {
+    const el = document.getElementById(id);
+    if (el) el.value = "";
+  }
+  const err = document.getElementById("cp-error");
+  if (err) { err.hidden = true; err.innerHTML = ""; }
+  openModal("modal-change-password");
+  const first = document.getElementById("cp-current");
+  if (first) setTimeout(() => first.focus(), 60);
+}
+function cpShowError(message) {
+  const err = document.getElementById("cp-error");
+  if (!err) { toast(message, "error"); return; }
+  err.innerHTML = `<span class="err">${esc(message)}</span>`;
+  err.hidden = false;
+}
+async function submitChangePassword(e) {
+  e.preventDefault();
+  const current = document.getElementById("cp-current").value;
+  const next = document.getElementById("cp-new").value;
+  const confirm = document.getElementById("cp-confirm").value;
+  if (!current) { cpShowError("Enter your current password."); return; }
+  if (next.length < 8) {
+    cpShowError("New password must be at least 8 characters."); return;
+  }
+  if (next !== confirm) {
+    cpShowError("New password and confirmation do not match."); return;
+  }
+  const submit = document.getElementById("cp-submit");
+  if (submit) submit.disabled = true;
+  try {
+    await api.changePassword(current, next);
+  } catch (err) {
+    // 401 wrong current / 400 too short / 429 throttled — all shaped
+    // {"error": msg} by the backend; shown inline, dialog stays up.
+    cpShowError(err.message || "Password change failed.");
+    return;
+  } finally {
+    if (submit) submit.disabled = false;
+  }
+  const wasBlocking = _cpBlocking;
+  _cpBlocking = false;
+  const modal = document.getElementById("modal-change-password");
+  if (modal) { modal.dataset.blocking = ""; modal.hidden = true; }
+  toast("Password changed. Other sessions were signed out.", "success");
+  if (wasBlocking) {
+    // The gate is lifted: load everything boot could not.
+    try { await requireAuth(); } catch { /* list shows the error */ }
+    try { state.proxies = await api.listProxies(); } catch { /* non-fatal */ }
+    try { await refreshGroups(); } catch { /* non-fatal */ }
+    await refreshProfiles();
+  }
 }
 
 /* ---------------- State ---------------- */
@@ -2961,6 +3061,8 @@ document.querySelectorAll("[data-close]").forEach(b =>
   b.addEventListener("click", () => closeModal(b)));
 document.querySelectorAll(".ps-overlay").forEach(bd =>
   bd.addEventListener("mousedown", (e) => {
+    // Blocking change-password (seeded-admin gate) is not dismissable.
+    if (bd.id === "modal-change-password" && bd.dataset.blocking) return;
     if (e.target === bd && bd.id !== "modal-confirm") closeOverlayGuarded(bd);
   }));
 document.addEventListener("keydown", (e) => {
@@ -2974,6 +3076,9 @@ document.addEventListener("keydown", (e) => {
   const open = [...document.querySelectorAll(".ps-overlay:not([hidden])")]
     .sort((a, b) => (+a.dataset.openSeq || 0) - (+b.dataset.openSeq || 0));
   const top = open[open.length - 1];
+  // Blocking change-password (seeded-admin gate) ignores Escape.
+  if (top && top.id === "modal-change-password" && top.dataset.blocking)
+    return;
   if (top) {
     // The guarded close may open the confirm dialog synchronously;
     // this same keypress must not then settle it via the confirm
@@ -5292,6 +5397,10 @@ function wireBootForms() {
   if (themeBtn) themeBtn.addEventListener("click", () =>
     setTheme(currentTheme() === "light" ? "dark" : "light"));
   if (logoutBtn) logoutBtn.addEventListener("click", logout);
+  const cpBtn = $("btn-change-password");
+  if (cpBtn) cpBtn.addEventListener("click", () => openChangePassword());
+  const cpForm = $("form-change-password");
+  if (cpForm) cpForm.addEventListener("submit", submitChangePassword);
   // Boot must reach the profile list even if an early call hangs or
   // fails — skeleton-forever is the Dec 12 regression. requireAuth
   // still redirects on 401; other failures fall through to the list,

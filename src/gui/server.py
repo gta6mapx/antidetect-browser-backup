@@ -2608,7 +2608,14 @@ def create_app() -> FastAPI:
         """
         user = request.state.user
         return {"username": user["username"], "role": user["role"],
-                "build": get_build_commit()}
+                "build": get_build_commit(),
+                # The dashboard boot check needs this too (it was
+                # login-response-only): without it a legacy install
+                # carrying the .admin_seed marker hit the middleware
+                # block with no change-password path in the UI.
+                "must_change_password":
+                    user["username"] == "admin"
+                    and os.path.exists(_admin_seed_file())}
 
     # -- user management (admin only; enforced by the auth middleware) ----
     @app.get("/api/users")

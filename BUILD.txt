@@ -1,1 +1,1 @@
-2026-12-13 full deep debug 10-agent: ~250 findings fixed (server/UI/fingerprint/engines/proxy/data/security/RPA/packaging/tests), suite 906
+2026-12-13 admin password-change lockout fix: blocking change-password dialog for seeded admin + permanent Change Password entry, /api/me reports must_change_password, suite 910

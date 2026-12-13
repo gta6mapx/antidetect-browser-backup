@@ -11,7 +11,7 @@
       if (t === "light") document.documentElement.setAttribute("data-theme", "light");
     } catch (e) {}
   </script>
-  <link rel="stylesheet" href="style.css?v=20261213c">
+  <link rel="stylesheet" href="style.css?v=20261213d">
 </head>
 <body>
   <div class="ps-shell">
@@ -80,6 +80,7 @@
         </button>
         <span class="ps-user-chip" id="user-chip" hidden>
           <span id="user-name"></span><span class="ps-role" id="user-role"></span>
+          <button class="ps-btn ghost sm" id="btn-change-password" title="Change your dashboard password">Change Password</button>
           <button class="ps-btn ghost sm" id="btn-logout" title="Sign out">Logout</button>
         </span>
         <button class="ps-btn ghost" id="btn-theme" title="Toggle light/dark theme"><span id="theme-ic">&#9790;</span></button>
@@ -1878,6 +1879,40 @@
     </div>
   </div>
 
+  <!-- ================= Change password modal =================
+       Blocking mode (seeded admin password not yet changed): no
+       close/cancel — the backend refuses every other /api/ call
+       until the password changes, so the dialog must not be
+       dismissable into a dead dashboard. -->
+  <div id="modal-change-password" class="ps-overlay center" hidden>
+    <div class="ps-modal ps-pop" style="max-width:440px" role="dialog" aria-modal="true" aria-labelledby="cp-title">
+      <div class="ps-drawer-h">
+        <div><div class="ps-eyebrow">Account</div><div class="ps-drawer-title" id="cp-title">Change Password</div></div>
+        <button class="ps-x" id="cp-close" data-close aria-label="Close">&#10005;</button>
+      </div>
+      <form id="form-change-password" class="ps-form">
+        <p class="ps-hint" id="cp-hint">Change your dashboard password. Other signed-in sessions will be signed out.</p>
+        <div class="ps-field">
+          <label class="ps-flabel" for="cp-current">Current password</label>
+          <input class="ps-in" id="cp-current" type="password" autocomplete="current-password" required>
+        </div>
+        <div class="ps-field">
+          <label class="ps-flabel" for="cp-new">New password</label>
+          <input class="ps-in" id="cp-new" type="password" autocomplete="new-password" required minlength="8" placeholder="At least 8 characters">
+        </div>
+        <div class="ps-field">
+          <label class="ps-flabel" for="cp-confirm">Confirm new password</label>
+          <input class="ps-in" id="cp-confirm" type="password" autocomplete="new-password" required minlength="8">
+        </div>
+        <div id="cp-error" class="ps-bulk-result" hidden></div>
+        <div class="ps-modal-foot">
+          <button type="button" class="ps-btn ghost" id="cp-cancel" data-close>Cancel</button>
+          <button type="submit" class="ps-btn primary" id="cp-submit">Change Password</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- ================= Confirm dialog (psConfirm) ================= -->
   <div id="modal-confirm" class="ps-overlay center" hidden>
     <div class="ps-modal ps-pop" style="max-width:440px" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-body">
@@ -1894,6 +1929,6 @@
 
   <div id="toasts" class="ps-toasts" aria-live="polite"></div>
 
-  <script src="app.js?v=20261213c" defer></script>
+  <script src="app.js?v=20261213d" defer></script>
 </body>
 </html>
