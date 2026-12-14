@@ -4528,21 +4528,14 @@ def create_app() -> FastAPI:
         """
         import random as _random
         try:
-            from src.fingerprints.generator import chrome_user_agent
-            rng = _random.Random()
+            from src.fingerprints.generator import (chrome_user_agent,
+                                                    firefox_user_agent)
             os = os if os in ("windows", "macos", "linux") else "windows"
             if browser == "firefox":
-                rv = rng.randint(120, 135)
-                # Firefox UA templates per OS.
-                ff_templates = {
-                    "windows": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64; "
-                                "rv:{rv}) Gecko/20100101 Firefox/{rv}.0"),
-                    "macos": ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; "
-                              "rv:{rv}) Gecko/20100101 Firefox/{rv}.0"),
-                    "linux": ("Mozilla/5.0 (X11; Linux x86_64; rv:{rv}) "
-                              "Gecko/20100101 Firefox/{rv}.0"),
-                }
-                ua = ff_templates[os].format(rv=rv)
+                # Version from the installed Camoufox binary: a stale
+                # shuffle range (120-135 vs installed 150+) fails the
+                # launch gate, same class as the Chrome 131-135 bug.
+                ua = firefox_user_agent(os)
             else:
                 # Chrome UA must match the installed Chromium major:
                 # a stale shuffle version (131-135 vs installed 153)

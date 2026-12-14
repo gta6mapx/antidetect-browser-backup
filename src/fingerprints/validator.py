@@ -1062,8 +1062,13 @@ def validate(profile: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 #: Checks whose failure is an identity CONTRADICTION: launching would
 #: present a self-inconsistent device, so the launch is hard-blocked
-#: (UA<->OS, UA version vs installed binary, timezone<->locale,
-#: viewport>screen, plus structural name/os/proxy-shape sanity).
+#: (UA<->OS, timezone<->locale, viewport>screen, plus structural
+#: name/os/proxy-shape sanity).
+#: UA *version* vs installed binary is deliberately warn-tier: an
+#: imported profile (AdsPower UA) that worked for months must not
+#: become unlaunchable because the local binary moved on — injection
+#: presents the stored UA coherently; the warning names the fix
+#: (Edit -> shuffle UA). Family/OS contradictions stay hard.
 HARD_CHECKS = frozenset({
     "name_present",
     "os_value_valid",
@@ -1071,13 +1076,30 @@ HARD_CHECKS = frozenset({
     "ua_firefox_sane",
     "ua_chrome_sane",
     "platform_matches_os",
-    "ua_matches_installed_browser",
-    "ua_matches_installed_chromium",
     "timezone_valid",
     "timezone_locale_region",
     "viewport_within_screen",
     "proxy_shape_valid",
 })
+
+#: Per-check fix guidance appended to the block message so the user
+#: knows exactly what to change in Edit.
+_CHECK_FIX_HINTS = {
+    "ua_os_token": "Edit -> General: OS pill and User-Agent must "
+                   "name the same OS (shuffle the UA after switching)",
+    "ua_firefox_sane": "Edit -> General: User-Agent must be a "
+                       "Firefox UA for the Camoufox engine",
+    "ua_chrome_sane": "Edit -> General: User-Agent must be a "
+                      "Chrome UA for the Chromium engine",
+    "platform_matches_os": "Edit -> Fingerprint -> Show more: "
+                           "Platform must match the OS",
+    "timezone_locale_region": "Edit -> Fingerprint: Timezone and "
+                              "Language must agree (or Based on IP)",
+    "viewport_within_screen": "Edit -> Fingerprint: Screen "
+                              "Resolution must be >= the viewport",
+    "os_value_valid": "Edit -> General: pick Windows/macOS/Linux",
+    "proxy_shape_valid": "Edit -> Proxy: fix host/port/type",
+}
 
 #: Every other check is statistical/plausibility: warn-only, never blocks.
 # (Derived, so a new check defaults to warn tier until promoted.)
@@ -1092,12 +1114,15 @@ class LaunchGateError(ValueError):
 
     def __init__(self, verdict: Dict[str, Any]):
         self.verdict = verdict
-        names = ", ".join(f["check"] for f in verdict["hard_failures"])
+        names = "; ".join(
+            "%s (%s)%s" % (f["check"], f["detail"],
+                           (" — fix: " + _CHECK_FIX_HINTS[f["check"]])
+                           if f["check"] in _CHECK_FIX_HINTS else "")
+            for f in verdict["hard_failures"])
         super().__init__(
             "launch blocked by fingerprint validator (identity "
-            "contradictions: %s). Fix the persona, regenerate the "
-            "fingerprint, or set validator_override=true on the "
-            "profile to launch anyway (logged)." % names)
+            "contradictions: %s). Or set validator_override=true on "
+            "the profile to launch anyway (logged)." % names)
 
 
 def gate_verdict(profile: Dict[str, Any]) -> Dict[str, Any]:

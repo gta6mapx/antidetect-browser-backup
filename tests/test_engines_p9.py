@@ -320,11 +320,13 @@ def test_profile_engine_field(tmp_path):
     assert "Chrome/" in chrom["user_agent"]
     updated = pm.update("eng-default", engine="patchright")
     assert updated["engine"] == "patchright"
-    # Switching engine on an existing persona keeps its old UA, so the
-    # engine-aware validator now (correctly) flags the mismatch.
+    # Switching engine regenerates a coherent UA/WebGL pair
+    # (Dec 13 2026): the old Firefox UA on a Chromium persona was
+    # launch-blocked by the validator gate.
+    assert "Chrome/" in updated["user_agent"]
     mismatched = [r for r in validator_mod.validate(pm.get("eng-default"))
                   if not r["passed"]]
-    assert any(r["check"] == "ua_chrome_sane" for r in mismatched)
+    assert not any(r["check"] == "ua_chrome_sane" for r in mismatched)
     try:
         pm.create("eng-bad", engine="safari")
     except ValueError:

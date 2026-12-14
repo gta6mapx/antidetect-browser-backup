@@ -129,7 +129,7 @@ def test_coordinates_zero_preserved():
 
 def test_sidebar_tags_reachable_css():
     assert ".ps-nav { flex: 1 1 auto; min-height: 0; overflow-y: auto; }" in CSS
-    assert "min-height: 110px" in CSS
+    assert "min-height: 76px" in CSS
     assert ".ps-nav-item" not in CSS                  # dead class gone
     for cls in (".ps-error", ".ps-glist-row", ".ps-pager-info",
                 "#view-analytics", "#view-scraper"):

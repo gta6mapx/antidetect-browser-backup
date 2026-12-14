@@ -1081,6 +1081,7 @@ document.addEventListener("click", (e) => {
   if (osp) {
     document.querySelectorAll("#edit-os-pills .ps-os-pill").forEach(x =>
       x.classList.toggle("active", x === osp));
+    regenEditUaIfMismatched();
     e.preventDefault();
     return;
   }
@@ -1142,6 +1143,26 @@ function editToggleOn(val) {
   const el = document.querySelector(`#modal-edit .ps-toggle[data-val="${val}"]`);
   return el ? el.classList.contains("on") : false;
 }
+function uaCoherent(ua, os, browser) {
+  if (!ua) return false;
+  const osOk = os === "windows" ? ua.includes("Windows NT")
+    : os === "macos" ? (ua.includes("Macintosh") || ua.includes("Mac OS X"))
+    : (ua.includes("Linux") || ua.includes("X11"));
+  const brOk = browser === "chrome" ? ua.includes("Chrome/")
+    : ua.includes("Firefox/");
+  return osOk && brOk;
+}
+async function regenEditUaIfMismatched() {
+  if (window.__editUaDirty) return;  // user-typed UA is theirs
+  const os = editOsVal();
+  const browser = ($("edit-browser")?.value || "camoufox") === "patchright"
+    ? "chrome" : "firefox";
+  if (uaCoherent($("edit-ua").value, os, browser)) return;
+  try {
+    const r = await api.randomUA(os, browser);
+    if (!window.__editUaDirty) $("edit-ua").value = r.user_agent;
+  } catch { /* backend coherence guard still protects save */ }
+}
 function editOsVal() {
   const el = document.querySelector("#edit-os-pills .ps-os-pill.active");
   return el ? el.dataset.val : "windows";
@@ -1166,7 +1187,13 @@ document.addEventListener("input", (e) => {
     updateEditCounters();
 });
 document.addEventListener("change", (e) => {
-  if (e.target.id === "edit-browser") updateKernelNote();
+  if (e.target.id === "edit-browser") {
+    updateKernelNote();
+    regenEditUaIfMismatched();
+  }
+});
+document.addEventListener("input", (e) => {
+  if (e.target.id === "edit-ua") window.__editUaDirty = true;
 });
 
 /* ---- Shared create/edit form helpers ---- */
@@ -1326,7 +1353,8 @@ async function initNewProfilePage() {
   const _defPill = (gid, val) => document.querySelectorAll(
     `#${gid} .ps-pill`).forEach(pl =>
       pl.classList.toggle("active", pl.dataset.val === val));
-  _defPill("np-browser", "camoufox"); _defPill("np-os", "linux");
+  _defPill("np-browser", "camoufox"); _defPill("np-os", "windows");
+  window.__npUaAuto = true;  // UA auto-generated until user types
   _defPill("np-webrtc", "proxy"); _defPill("np-timezone", "ip");
   _defPill("np-loc-mode", "ip"); _defPill("np-lang-mode", "ip");
   _defPill("np-displang-mode", "based"); _defPill("np-screen-mode", "predefined");
@@ -1423,6 +1451,20 @@ async function initNewProfilePage() {
           $("np-display-locale").hidden = pill.dataset.val !== "custom";
         if (group.id === "np-fonts-mode" && $("np-fonts"))
           $("np-fonts").hidden = pill.dataset.val !== "custom";
+        if ((group.id === "np-os" || group.id === "np-browser")
+            && window.__npUaAuto !== false) {
+          // Auto UA must follow OS/engine: switching the pill used
+          // to leave a Linux UA on a Windows persona.
+          const os = pillVal("np-os") || "windows";
+          const browser = pillVal("np-browser") === "patchright"
+            ? "chrome" : "firefox";
+          api.randomUA(os, browser).then(r => {
+            if (window.__npUaAuto !== false) {
+              $("np-ua").value = r.user_agent;
+              renderNewOverview();
+            }
+          }).catch(() => {});
+        }
         renderNewOverview();
       };
     });
@@ -1455,13 +1497,14 @@ async function initNewProfilePage() {
   $("np-name").oninput = () => {
     $("np-name-count").textContent = `${$("np-name").value.length} / 100`;
   };
+  if ($("np-ua")) $("np-ua").oninput = () => { window.__npUaAuto = false; };
   $("np-remark").oninput = () => {
     $("np-remark-count").textContent = `${$("np-remark").value.length} / 2000`;
   };
   // Auto-generate a random UA on page open (AdsPower shows a default UA).
   if (!$("np-ua").value && _npGen === window.__npGen) {
     try {
-      const r = await api.randomUA(pillVal("np-os") || "linux",
+      const r = await api.randomUA(pillVal("np-os") || "windows",
         pillVal("np-browser") === "patchright" ? "chrome" : "firefox");
       // Only fill if still empty and this open is still current —
       // never overwrite a UA the user typed meanwhile.
@@ -1570,6 +1613,7 @@ if ($("np-new-fp")) $("np-new-fp").addEventListener("click", async () => {
     const browser = pillVal("np-browser") === "patchright" ? "chrome" : "firefox";
     const r = await api.randomUA(os, browser);
     $("np-ua").value = r.user_agent;
+    window.__npUaAuto = true;
     renderNewOverview();
     toast("New fingerprint UA generated", "success");
   } catch (err) {
@@ -1583,6 +1627,8 @@ if ($("np-ua-shuffle")) $("np-ua-shuffle").addEventListener("click", async () =>
   try {
     const r = await api.randomUA(os, browser);
     $("np-ua").value = r.user_agent;
+    window.__npUaAuto = true;
+    renderNewOverview();
     toast("New User-Agent generated", "success");
   } catch (err) {
     toast("Failed: " + (err.message || err), "error");
@@ -1704,7 +1750,7 @@ if ($("form-new-page")) $("form-new-page").addEventListener("submit", async (e) 
   }
   const payload = {
     name,
-    os: pillVal("np-os") || "linux",
+    os: pillVal("np-os") || "windows",
     engine: pillVal("np-browser") === "patchright" ? "patchright" : "camoufox",
     user_agent: $("np-ua").value.trim() || null,
     group_name: $("np-group").value || null,
@@ -1724,7 +1770,11 @@ if ($("form-new-page")) $("form-new-page").addEventListener("submit", async (e) 
     screen_mode: pillVal("np-screen-mode") || null,
     fonts_mode: pillVal("np-fonts-mode") || null,
     webgl_mode: pillVal("np-webgl-mode") || null,
-    webgl_vendor: $("np-webgl-vendor").value || null,
+    // Vendor only with a renderer: the dropdown default alone
+    // paired an Intel Chrome-form vendor with a generated NVIDIA
+    // renderer on Firefox profiles.
+    webgl_vendor: $("np-webgl-renderer").value.trim()
+      ? ($("np-webgl-vendor").value || null) : null,
     webgl_renderer: $("np-webgl-renderer").value.trim() || null,
     webgpu_mode: pillVal("np-webgpu-mode") || null,
     platform: $("np-platform").value.trim() || null,
@@ -3611,6 +3661,7 @@ function fillEditForm(prof) {
   $("edit-tz").value = fp.timezone || "";
   $("edit-locale").value = fp.locale || "";
   $("edit-ua").value = fp.user_agent || "";
+  window.__editUaDirty = false;
   $("edit-platform").value = fp.platform || "";
   // fingerprint pills (AdsPower-style)
   const setPill = (id, val, def) => {

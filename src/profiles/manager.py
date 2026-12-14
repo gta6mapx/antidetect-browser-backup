@@ -34,6 +34,7 @@ import src._vendor  # noqa: F401  -- enables vendored imports
 
 import datetime
 import json
+import logging
 import os
 import secrets
 import shutil
@@ -57,6 +58,102 @@ _DEFAULT_TIMEZONES = {
 }
 
 _CHROME_HEIGHT = 80  # pixels reserved for browser chrome (viewport < screen)
+
+_log = logging.getLogger(__name__)
+
+
+def _ua_os_family(user_agent):
+    """OS family named by a UA string, or None when unrecognised."""
+    ua = user_agent or ""
+    if "Windows NT" in ua:
+        return "windows"
+    if "Macintosh" in ua or "Mac OS X" in ua:
+        return "macos"
+    if "Linux" in ua or "X11" in ua:
+        return "linux"
+    return None
+
+
+def _ua_browser_family(user_agent):
+    """Browser family named by a UA string, or None."""
+    ua = user_agent or ""
+    if "Firefox/" in ua:
+        return "firefox"
+    if "Chrome/" in ua or "Chromium/" in ua:
+        return "chromium"
+    return None
+
+
+def _coerce_ua_coherence(persona, engine):
+    """Regenerate a UA that contradicts the persona OS / engine.
+
+    The create form auto-filled a Linux UA, then the OS pill was
+    switched to Windows without regenerating — the mismatched UA was
+    persisted verbatim (overrides win) and presented at launch.
+    A UA whose OS token or browser family contradicts the persona
+    can never be a deliberate identity, so replace it with a fresh
+    coherent one and log loudly. Matching custom UAs are untouched.
+    """
+    ua = persona.get("user_agent")
+    os_name = persona.get("os")
+    if not ua or os_name not in _VALID_OS:
+        return
+    want_family = _ENGINE_GENERATOR_MAP.get(engine, "firefox")
+    if (_ua_os_family(ua) in (None, os_name)
+            and _ua_browser_family(ua) in (None, want_family)):
+        return
+    from src.fingerprints.generator import (chrome_user_agent,
+                                            firefox_user_agent)
+    persona["user_agent"] = (
+        chrome_user_agent(os_name) if want_family == "chromium"
+        else firefox_user_agent(os_name))
+    _log.warning(
+        "[UA] profile %r: user_agent contradicted os=%s engine=%s; "
+        "regenerated coherent UA", persona.get("name"), os_name, engine)
+
+
+_GPU_FAMILIES = ("NVIDIA", "Intel", "AMD", "Apple", "Qualcomm")
+
+
+def _gpu_family(text):
+    for fam in _GPU_FAMILIES:
+        if fam.lower() in (text or "").lower():
+            return fam
+    return None
+
+
+def _coerce_webgl_coherence(persona, engine):
+    """Repair a vendor/renderer pair that contradicts itself/engine.
+
+    The create form always sent its default vendor dropdown value
+    ("Google Inc. (Intel)") even with an empty renderer, so the
+    generated renderer (e.g. NVIDIA GTX 1650) paired with an Intel
+    Chrome-form vendor on a Firefox profile. On family mismatch or
+    wrong engine form, replace the pair from the generator pool
+    for this OS+engine, preferring the renderer's GPU family.
+    """
+    vendor = persona.get("webgl_vendor") or ""
+    renderer = persona.get("webgl_renderer") or ""
+    os_name = persona.get("os")
+    if not vendor or not renderer or os_name not in _VALID_OS:
+        return
+    vfam, rfam = _gpu_family(vendor), _gpu_family(renderer)
+    chrome_form = vendor.startswith("Google Inc. (")
+    family_bad = vfam and rfam and vfam != rfam
+    form_bad = chrome_form if engine != "patchright" else (
+        not chrome_form and os_name != "linux")
+    if not family_bad and not form_bad:
+        return
+    from src.fingerprints.generator import (_WEBGL_POOLS,
+                                            _WEBGL_POOLS_CHROMIUM)
+    pool = (_WEBGL_POOLS_CHROMIUM if engine == "patchright"
+            else _WEBGL_POOLS)[os_name]
+    pair = next((p for p in pool if _gpu_family(p[1]) == rfam), pool[0])
+    persona["webgl_vendor"], persona["webgl_renderer"] = pair
+    _log.warning(
+        "[WEBGL] profile %r: vendor/renderer contradicted "
+        "(%r / %r, engine=%s); replaced with coherent pair %r",
+        persona.get("name"), vendor, renderer, engine, pair)
 
 # Fallback fingerprints used when high-entropy generation raises (or the
 # legacy generator="browserforge" alias is requested). One realistic entry
@@ -932,6 +1029,8 @@ class ProfileManager:
                 overrides[key] = _validate_column_value(key, overrides[key])
         persona = _generate_persona(name, os, proxy, overrides,
                                     generator=generator, engine=engine)
+        _coerce_ua_coherence(persona, engine)
+        _coerce_webgl_coherence(persona, engine)
         persona["client_tag"] = client_tag
         persona["template"] = template
         persona["engine"] = engine
@@ -1204,6 +1303,9 @@ class ProfileManager:
             persona["template"] = template
         if engine is not _UNSET:
             persona["engine"] = engine
+        _coerce_ua_coherence(persona, persona.get("engine") or "camoufox")
+        _coerce_webgl_coherence(persona,
+                                persona.get("engine") or "camoufox")
         clean = {k: v for k, v in persona.items() if k not in _META_KEYS}
         from src.security.crypto import encrypt_value
         _clean_enc = _encrypt_persona_secrets(clean)

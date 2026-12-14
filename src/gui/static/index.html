@@ -11,7 +11,7 @@
       if (t === "light") document.documentElement.setAttribute("data-theme", "light");
     } catch (e) {}
   </script>
-  <link rel="stylesheet" href="style.css?v=20261213d">
+  <link rel="stylesheet" href="style.css?v=20261213e">
 </head>
 <body>
   <div class="ps-shell">
@@ -26,24 +26,24 @@
       </div>
       <nav class="ps-nav">
         <button class="ps-navitem active" id="nav-profiles"><span class="ps-nav-ic">&#9783;</span><span>Profiles</span></button>
-        <button class="ps-navitem" id="nav-trash"><span class="ps-nav-ic">&#128465;</span><span>Trash</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
+        <button class="ps-navitem" id="nav-trash"><span class="ps-nav-ic">&#128465;</span><span>Trash</span></button>
         <button class="ps-navitem" id="nav-analytics"><span class="ps-nav-ic">&#128202;</span><span>Analytics</span></button>
-        <button class="ps-navitem" id="nav-proxies"><span class="ps-nav-ic">&#128737;</span><span>Proxies</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
+        <button class="ps-navitem" id="nav-proxies"><span class="ps-nav-ic">&#128737;</span><span>Proxies</span></button>
         <div class="ps-nav-h">Automation</div>
-        <button class="ps-navitem" id="nav-sync"><span class="ps-nav-ic">&#8646;</span><span>Synchronizer</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
-        <button class="ps-navitem" id="nav-rpa"><span class="ps-nav-ic">&#129302;</span><span>RPA</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
-        <button class="ps-navitem" id="nav-warmup"><span class="ps-nav-ic">&#128293;</span><span>Warm-up</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
+        <button class="ps-navitem" id="nav-sync"><span class="ps-nav-ic">&#8646;</span><span>Synchronizer</span></button>
+        <button class="ps-navitem" id="nav-rpa"><span class="ps-nav-ic">&#129302;</span><span>RPA</span></button>
+        <button class="ps-navitem" id="nav-warmup"><span class="ps-nav-ic">&#128293;</span><span>Warm-up</span></button>
         <div class="ps-nav-h">Team</div>
-        <button class="ps-navitem" id="nav-activity"><span class="ps-nav-ic">&#128221;</span><span>Activity</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
-        <button class="ps-navitem" id="nav-users"><span class="ps-nav-ic">&#128101;</span><span>Users</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
+        <button class="ps-navitem" id="nav-activity"><span class="ps-nav-ic">&#128221;</span><span>Activity</span></button>
+        <button class="ps-navitem" id="nav-users"><span class="ps-nav-ic">&#128101;</span><span>Users</span></button>
         <div class="ps-nav-h">Tools</div>
         <button class="ps-navitem" id="nav-scraper"><span class="ps-nav-ic">&#127758;</span><span>Proxy Scraper</span></button>
-        <button class="ps-navitem" id="nav-bulk"><span class="ps-nav-ic">&#8681;</span><span>Bulk Import</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
-        <button class="ps-navitem" id="nav-import" title="Import profiles from an AdsPower / GoLogin export file"><span class="ps-nav-ic">&#8678;</span><span>Import (AdsPower)</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
-        <button class="ps-navitem" id="nav-proxy-tools"><span class="ps-nav-ic">&#128295;</span><span>Bulk Proxy Tools</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
-        <button class="ps-navitem" id="nav-backups"><span class="ps-nav-ic">&#128190;</span><span>Backups &amp; 2FA</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
-        <button class="ps-navitem" id="nav-api"><span class="ps-nav-ic">&#128273;</span><span>API</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
-        <button class="ps-navitem" id="nav-prefs"><span class="ps-nav-ic">&#9881;</span><span>Preferences</span><span class="ps-nav-pop" aria-hidden="true" title="Opens a dialog">&#8599;</span></button>
+        <button class="ps-navitem" id="nav-bulk"><span class="ps-nav-ic">&#8681;</span><span>Bulk Import</span></button>
+        <button class="ps-navitem" id="nav-import" title="Import profiles from an AdsPower / GoLogin export file"><span class="ps-nav-ic">&#8678;</span><span>Import (AdsPower)</span></button>
+        <button class="ps-navitem" id="nav-proxy-tools"><span class="ps-nav-ic">&#128295;</span><span>Bulk Proxy Tools</span></button>
+        <button class="ps-navitem" id="nav-backups"><span class="ps-nav-ic">&#128190;</span><span>Backups &amp; 2FA</span></button>
+        <button class="ps-navitem" id="nav-api"><span class="ps-nav-ic">&#128273;</span><span>API</span></button>
+        <button class="ps-navitem" id="nav-prefs"><span class="ps-nav-ic">&#9881;</span><span>Preferences</span></button>
       </nav>
 
       <div class="ps-folders">
@@ -233,9 +233,9 @@
               <div class="ps-field">
                 <label class="ps-flabel">OS</label>
                 <div class="ps-pills" id="np-os">
-                  <button type="button" class="ps-pill" data-val="windows">🪟 Windows</button>
+                  <button type="button" class="ps-pill active" data-val="windows">🪟 Windows</button>
                   <button type="button" class="ps-pill" data-val="macos">🍎 macOS</button>
-                  <button type="button" class="ps-pill active" data-val="linux">🐧 Linux</button>
+                  <button type="button" class="ps-pill" data-val="linux">🐧 Linux</button>
                   <button type="button" class="ps-pill" data-val="android">🤖 Android</button>
                   <button type="button" class="ps-pill" data-val="ios">📱 iOS</button>
                 </div>
@@ -1929,6 +1929,6 @@
 
   <div id="toasts" class="ps-toasts" aria-live="polite"></div>
 
-  <script src="app.js?v=20261213d" defer></script>
+  <script src="app.js?v=20261213e" defer></script>
 </body>
 </html>

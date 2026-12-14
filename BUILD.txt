@@ -1,1 +1,1 @@
-2026-12-13 admin password-change lockout fix: blocking change-password dialog for seeded admin + permanent Change Password entry, /api/me reports must_change_password, suite 910
+2026-12-13 UA/OS coherence + sidebar + validator gate: create form defaults Windows, auto UA follows OS/engine pill, backend regenerates contradictory UA/WebGL pair, UA version mismatch warns instead of launch-block, sidebar pop markers removed, suite 927
