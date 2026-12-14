@@ -306,6 +306,68 @@ def _maxminddb_available() -> bool:
         return False
 
 
+def _geoip_db_ready() -> bool:
+    """True when Camoufox's GeoIP MMDB is already on disk and fresh.
+
+    ``camoufox.geolocation.get_geolocation`` downloads the ~54MB
+    GeoIP AIO database inline when it is missing or stale — inside
+    the launch, on the owner thread. On a slow connection that
+    blocked a profile launch for 10+ minutes and Stop could not
+    unwedge it (Dec 14 2026). Launch must therefore only enable
+    geoip when the DB is already present; otherwise it proceeds
+    with derived locale/timezone and prefetches in the background.
+    """
+    if not _maxminddb_available():
+        return False
+    try:
+        from camoufox.geolocation import get_mmdb_path, needs_update
+        if not get_mmdb_path("ipv4").exists():
+            return False
+        return not needs_update()
+    except Exception:
+        return False
+
+
+_geoip_prefetch_lock = None
+_geoip_prefetch_started = False
+
+
+def _prefetch_geoip_background() -> bool:
+    """Download the GeoIP DB in a daemon thread (once per process).
+
+    Returns True when a prefetch is running/started. Never blocks
+    the caller; progress/result are logged with [GEOIP] lines.
+    """
+    global _geoip_prefetch_lock, _geoip_prefetch_started
+    import threading
+    if _geoip_prefetch_lock is None:
+        _geoip_prefetch_lock = threading.Lock()
+    with _geoip_prefetch_lock:
+        if _geoip_prefetch_started:
+            return True
+        _geoip_prefetch_started = True
+
+    def _run():
+        print("[GEOIP] downloading GeoIP database in background "
+              "(~54MB); launches use derived locale/timezone until "
+              "it lands", flush=True)
+        try:
+            from camoufox.geolocation import download_mmdb
+            download_mmdb(progress_callback=lambda *a, **k: None)
+            print("[GEOIP] GeoIP database ready; Based-on-IP "
+                  "derivation active from next launch", flush=True)
+        except Exception as exc:
+            print("[GEOIP] background download failed (%s); will "
+                  "retry next dashboard start" % exc, flush=True)
+            global _geoip_prefetch_started
+            with _geoip_prefetch_lock:
+                _geoip_prefetch_started = False
+
+    threading.Thread(target=_run, daemon=True,
+                     name="geoip-prefetch").start()
+    return True
+
+
 def _detect_from_real_ip() -> tuple:
     """Detect (locale, timezone_id) from the real (no-proxy) IP via GeoIP.
 
@@ -396,9 +458,20 @@ def build_launch_kwargs(persona: dict, headless: bool = False,
     timezone_mode = (persona.get("timezone_mode") or "ip").lower()
     proxy = persona.get("proxy")
     # geoip derives locale/timezone from the exit IP — via proxy when set,
-    # else from the real IP. Only when maxminddb is installed (else the
-    # launch would crash).
-    geoip_possible = _maxminddb_available()
+    # else from the real IP. Only when maxminddb is installed AND the
+    # GeoIP database is already on disk: a missing/stale DB would be
+    # downloaded inline by camoufox (~54MB) and block the launch for
+    # minutes on a slow connection. Missing DB -> launch now with
+    # derived values, download in the background for next time.
+    geoip_possible = _geoip_db_ready()
+    if not geoip_possible and _maxminddb_available():
+        _prefetch_geoip_background()
+        persona["_geoip_warning"] = (
+            "GeoIP database not downloaded yet: launching with "
+            "derived locale/timezone; download running in background")
+        print("[GEOIP] profile '%s': GeoIP database not ready; "
+              "launching without geoip (background download started)"
+              % name, flush=True)
     geoip_active = bool(proxy) and geoip_possible
     # "Based on IP" with no proxy: detect once from the REAL IP so stale
     # saved values can't survive (they caused IP/locale mismatches).
@@ -415,9 +488,20 @@ def build_launch_kwargs(persona: dict, headless: bool = False,
         # Camoufox derives it from the exit IP.
         pass
     elif not geoip_active:
-        # No geoip possible: keep old behavior (saved locale or en-US
-        # default; bare Camoufox without a locale picks German).
+        # No geoip possible (package/DB missing): effective-derived
+        # locale (timezone country) over stale stored, else saved
+        # locale or en-US (bare Camoufox without a locale picks German).
         kwargs["locale"] = locale or "en-US"
+        if language_mode == "ip":
+            try:
+                from src.fingerprint.effective import (
+                    resolve_effective_persona)
+                _eff_locale = resolve_effective_persona(
+                    persona).get("locale")
+                if _eff_locale:
+                    kwargs["locale"] = _eff_locale
+            except Exception:
+                pass
 
     timezone = persona.get("timezone")
     if timezone_mode == "custom" and timezone:
@@ -480,19 +564,22 @@ def build_launch_kwargs(persona: dict, headless: bool = False,
             kwargs["permissions"] = ["geolocation"]
     elif proxy:
         # geoip=True makes Camoufox derive locale/timezone/geolocation
-        # from the proxy's exit IP — but it needs the maxminddb package
-        # (camoufox[geoip] extra). If missing, launch WITHOUT geoip rather
-        # than crashing: a profile must always open.
-        if _maxminddb_available():
+        # from the proxy's exit IP — but only when the GeoIP database
+        # is already on disk (geoip_possible). Missing package or DB:
+        # launch WITHOUT geoip rather than crashing or blocking on a
+        # ~54MB inline download: a profile must always open.
+        if geoip_possible:
             kwargs["geoip"] = True
         else:
-            print("[LAUNCH] maxminddb missing — launching without geoip "
-                  "(run: pip install -r requirements.txt)")
-            # L4: surface the identity/exit mismatch, not just log it.
-            persona["_geoip_warning"] = (
-                "geoip unavailable (maxminddb missing): locale/"
-                "timezone may not match the proxy exit")
-    elif (language_mode, timezone_mode).count("ip") and _maxminddb_available():
+            kwargs["geoip"] = False
+            if not _maxminddb_available():
+                print("[LAUNCH] maxminddb missing — launching without "
+                      "geoip (run: pip install -r requirements.txt)")
+                # L4: surface the identity/exit mismatch, not just log it.
+                persona["_geoip_warning"] = (
+                    "geoip unavailable (maxminddb missing): locale/"
+                    "timezone may not match the proxy exit")
+    elif (language_mode, timezone_mode).count("ip") and geoip_possible:
         # "Based on IP" with no proxy: derive locale/timezone from the
         # REAL IP via Camoufox geoip (public_ip lookup is non-fatal since
         # the vendored patch — launch continues if it fails).
@@ -555,9 +642,17 @@ def build_launch_kwargs(persona: dict, headless: bool = False,
         kwargs["firefox_user_prefs"]["network.proxy.no_proxies_on"] = ""
         kwargs["firefox_user_prefs"][
             "network.proxy.allow_hijacking_localhost"] = True
-    # Desktop touch=0 at the pref layer too (the pin already forces
-    # navigator.maxTouchPoints=0; this keeps DOM touch events off).
+        # DNS must resolve at the proxy, never locally (whoer DNS
+        # country mismatch, Dec 14 2026): SOCKS remote DNS on, and
+        # DoH/TRR off so no resolver bypasses the proxy either.
+        kwargs["firefox_user_prefs"][
+            "network.proxy.socks_remote_dns"] = True
+    kwargs["firefox_user_prefs"]["network.trr.mode"] = 5
+    # Desktop touch=0 at every layer: pin, pref, and explicit
+    # Camoufox config override (whoer reported touch=5 on a Windows
+    # host despite the pin; the config value is authoritative).
     kwargs["firefox_user_prefs"].setdefault("dom.w3c_touch_events.enabled", 0)
+    kwargs["config"] = {"navigator.maxTouchPoints": 0}
     return kwargs
 
 
@@ -774,6 +869,11 @@ def _prepare_launch_kwargs(persona: dict, headless: bool = False) -> dict:
     # Camoufox geoip resolves the actual exit at launch below.
     from src.fingerprint.effective import resolve_effective_persona
     from src.fingerprints.validator import enforce_launch_gate
+    # Existing profiles created before create/update coercion carry
+    # our own contradictory UA/WebGL pair; repair + persist instead
+    # of hard-blocking a profile our software broke.
+    from src.profiles.manager import repair_and_persist
+    repair_and_persist(persona, engine="camoufox")
     enforce_launch_gate(resolve_effective_persona(persona))
     user_data_dir = os.path.join(_profile_root(), persona["name"])
     os.makedirs(user_data_dir, exist_ok=True)

@@ -134,23 +134,22 @@ def test_stop_during_starting_ends_stopped_and_closes_late_browser(gui, monkeypa
     assert _wait_for(lambda: engine.launch_calls == 1)
     assert srv._v1_status("p-stop") == "starting"
 
-    # Lane F: stop during starting is NOT "stopped" until the worker
-    # proves exit — it reports stopping/exit_unconfirmed meanwhile,
-    # and relaunch is refused.
+    # Stop during starting must WORK (Dec 14 2026: owner wedged in
+    # the GeoIP download, no browser tree existed, exit_unconfirmed
+    # stranded the lock for ~10 minutes). With no launched handle
+    # and no pinned tree, the confirmer finalizes stopped after the
+    # grace period instead of wedging; cancel stays set so a
+    # late-arriving browser is closed, never leaked.
     result = endpoints["stop"](srv._v1_request(), "p-stop")
-    assert result["status"] in ("stopping", "exit_unconfirmed")
-    assert srv._v1_status("p-stop") in ("stopping", "exit_unconfirmed")
-    from fastapi import HTTPException
-    with pytest.raises(HTTPException) as exc:
-        endpoints["launch"](srv._v1_request(), "p-stop")
-    assert exc.value.status_code == 409
+    assert result["status"] in ("stopping", "exit_unconfirmed",
+                                "stopped")
+    assert _wait_for(lambda: srv._v1_status("p-stop") == "stopped")
 
     # The browser finally comes up: the worker must close it (shared
-    # cleanup path), not leak it or flip the profile back to running;
-    # the confirmer then proves exit and marks stopped.
+    # cleanup path), not leak it or flip the profile back to running.
     gate.set()
     assert _wait_for(lambda: engine.launched.closed)
-    assert _wait_for(lambda: srv._v1_status("p-stop") == "stopped")
+    assert srv._v1_status("p-stop") == "stopped"
 
 
 # ---------------------------------------------------------------------------

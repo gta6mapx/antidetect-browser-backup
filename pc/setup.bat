@@ -97,6 +97,9 @@ set FAIL=1
 echo.
 echo  [5/6] GeoIP database (IP se timezone/location/language)...
 python bin\download_geolite2.py
+REM Camoufox GeoIP AIO database bhi setup mein hi download karo -
+REM warna pehli profile launch par ~54MB download launch ko rok deta hai.
+python -c "import sys; sys.path.insert(0, 'vendor'); from camoufox.geolocation import download_mmdb; download_mmdb(progress_callback=lambda *a, **k: None); print('Camoufox GeoIP database ready.')"
 if not errorlevel 1 goto GEO_OK
 echo  ERROR: GeoIP database download fail hua - "Based on IP"
 echo  mode tab tak kaam nahi karega jab tak ye download na ho.

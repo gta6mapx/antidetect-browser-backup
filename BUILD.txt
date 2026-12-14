@@ -1,1 +1,1 @@
-2026-12-13 UA/OS coherence + sidebar + validator gate: create form defaults Windows, auto UA follows OS/engine pill, backend regenerates contradictory UA/WebGL pair, UA version mismatch warns instead of launch-block, sidebar pop markers removed, suite 927
+2026-12-14 launch repair + GeoIP non-blocking + stop-during-launch + DNS/touch: existing contradictory UA/WebGL/platform repaired+persisted at launch, GeoIP DB prefetched in background/setup never blocks launch, Stop finalizes pre-browser launches, SOCKS remote DNS + DoH off, desktop touch=0 config override, suite 941

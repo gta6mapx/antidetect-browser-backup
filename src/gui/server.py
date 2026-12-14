@@ -1634,6 +1634,29 @@ def _confirm_stop_once(name, entry):
                         "thread wedged in close)")
             _finalize_stop(name, entry)
             return
+        # Stop during launch, before any browser exists: owner
+        # wedged in a pre-browser phase (binary/GeoIP download,
+        # slot queue) with no launched handle and no pinned tree.
+        # There is no browser to prove dead, so exit-unconfirmed
+        # would strand the lock for the whole download (Dec 14
+        # 2026: GeoIP AIO ~54MB at ~70KB/s). Finalize stopped and
+        # release the lock; cancel is set, so if the owner ever
+        # returns with a browser it is closed as late-arriving
+        # (worker still_wanted check) and never leaked.
+        if (entry.get("launched") is None and tree is None
+                and entry.get("cancel") is not None
+                and entry["cancel"].is_set()):
+            print("[STOP] profile '%s': stop during launch before "
+                  "browser start; owner wedged in launch phase, "
+                  "finalizing stopped and releasing lock" % name,
+                  flush=True)
+            with _running_lock:
+                entry["exit_verified"] = False
+                entry["error"] = (
+                    "launch cancelled before browser start "
+                    "(stop during launch)")
+            _finalize_stop(name, entry)
+            return
         _mark_exit_unconfirmed(
             name, entry,
             EXIT_UNCONFIRMED_MESSAGE
@@ -2408,6 +2431,15 @@ def create_app() -> FastAPI:
     # -- error handlers: every error is JSON {"error": "message"} ----------
     @app.exception_handler(StarletteHTTPException)
     async def http_exception_handler(request, exc):
+        # Attribute client rejections in the log (detail only, never
+        # the request body): a bare "POST /api/profiles 400" in the
+        # console left create failures undiagnosable (Dec 14 2026).
+        if exc.status_code in (400, 409, 422) \
+                and request.method in ("POST", "PUT", "PATCH"):
+            print("[REJECT] %s %s -> %d: %s"
+                  % (request.method, request.url.path,
+                     exc.status_code, str(exc.detail)[:300]),
+                  flush=True)
         return JSONResponse(
             {"error": str(exc.detail)},
             status_code=exc.status_code,

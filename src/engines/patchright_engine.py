@@ -807,6 +807,11 @@ class PatchrightEngine(Engine):
         # the launch (fail-closed when the pin is benched).
         from src.proxy.sticky import resolve_launch_persona
         profile = resolve_launch_persona(profile)
+        # Existing profiles created before create/update coercion
+        # carry our own contradictory UA/WebGL pair; repair +
+        # persist instead of hard-blocking a profile we broke.
+        from src.profiles.manager import repair_and_persist
+        repair_and_persist(profile, engine="patchright")
         # Phase 2 identity truth: resolve the EFFECTIVE persona
         # (mode pills + exit geo) and gate/launch on that; the
         # stored persona is never rewritten by a launch.

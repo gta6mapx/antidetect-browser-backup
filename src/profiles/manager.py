@@ -84,6 +84,28 @@ def _ua_browser_family(user_agent):
     return None
 
 
+def _ua_is_sane(user_agent, want_family):
+    """True when the UA passes the validator's family sanity tier.
+
+    Mirrors ``ua_firefox_sane`` / ``ua_chrome_sane`` (major >= 100,
+    rv: agrees with Firefox/, no HeadlessChrome leak token) so a
+    stored UA our own generator could never have produced is
+    repaired instead of hard-blocking the launch.
+    """
+    import re
+    ua = user_agent or ""
+    if want_family == "chromium":
+        if "HeadlessChrome" in ua:
+            return False
+        m = re.search(r"Chrome/(\d+)", ua)
+        return bool(m) and int(m.group(1)) >= 100
+    m = re.search(r"Firefox/(\d+)", ua)
+    if not m or int(m.group(1)) < 100:
+        return False
+    rv = re.search(r"rv:(\d+)\.0", ua)
+    return not rv or int(rv.group(1)) == int(m.group(1))
+
+
 def _coerce_ua_coherence(persona, engine):
     """Regenerate a UA that contradicts the persona OS / engine.
 
@@ -93,23 +115,33 @@ def _coerce_ua_coherence(persona, engine):
     A UA whose OS token or browser family contradicts the persona
     can never be a deliberate identity, so replace it with a fresh
     coherent one and log loudly. Matching custom UAs are untouched.
+    Returns True when the persona was changed.
     """
     ua = persona.get("user_agent")
     os_name = persona.get("os")
-    if not ua or os_name not in _VALID_OS:
-        return
+    if os_name not in _VALID_OS:
+        return False
     want_family = _ENGINE_GENERATOR_MAP.get(engine, "firefox")
-    if (_ua_os_family(ua) in (None, os_name)
-            and _ua_browser_family(ua) in (None, want_family)):
-        return
+    # An unrecognised UA (no OS/browser family at all, e.g. a
+    # deliberate custom string) is left verbatim — clone/copy must
+    # round-trip it; the launch gate + override own that case.
+    # Repair only recognised contradictions and recognised-family
+    # UAs that fail sanity (stale major, rv mismatch, headless leak).
+    if (ua and _ua_os_family(ua) in (None, os_name)
+            and _ua_browser_family(ua) in (None, want_family)
+            and (_ua_browser_family(ua) is None
+                 or _ua_is_sane(ua, want_family))):
+        return False
     from src.fingerprints.generator import (chrome_user_agent,
                                             firefox_user_agent)
     persona["user_agent"] = (
         chrome_user_agent(os_name) if want_family == "chromium"
         else firefox_user_agent(os_name))
     _log.warning(
-        "[UA] profile %r: user_agent contradicted os=%s engine=%s; "
-        "regenerated coherent UA", persona.get("name"), os_name, engine)
+        "[UA] repaired profile %r: user_agent contradicted os=%s "
+        "engine=%s; regenerated coherent UA %r",
+        persona.get("name"), os_name, engine, persona["user_agent"])
+    return True
 
 
 _GPU_FAMILIES = ("NVIDIA", "Intel", "AMD", "Apple", "Qualcomm")
@@ -136,14 +168,14 @@ def _coerce_webgl_coherence(persona, engine):
     renderer = persona.get("webgl_renderer") or ""
     os_name = persona.get("os")
     if not vendor or not renderer or os_name not in _VALID_OS:
-        return
+        return False
     vfam, rfam = _gpu_family(vendor), _gpu_family(renderer)
     chrome_form = vendor.startswith("Google Inc. (")
     family_bad = vfam and rfam and vfam != rfam
     form_bad = chrome_form if engine != "patchright" else (
         not chrome_form and os_name != "linux")
     if not family_bad and not form_bad:
-        return
+        return False
     from src.fingerprints.generator import (_WEBGL_POOLS,
                                             _WEBGL_POOLS_CHROMIUM)
     pool = (_WEBGL_POOLS_CHROMIUM if engine == "patchright"
@@ -151,9 +183,96 @@ def _coerce_webgl_coherence(persona, engine):
     pair = next((p for p in pool if _gpu_family(p[1]) == rfam), pool[0])
     persona["webgl_vendor"], persona["webgl_renderer"] = pair
     _log.warning(
-        "[WEBGL] profile %r: vendor/renderer contradicted "
+        "[WEBGL] repaired profile %r: vendor/renderer contradicted "
         "(%r / %r, engine=%s); replaced with coherent pair %r",
         persona.get("name"), vendor, renderer, engine, pair)
+    return True
+
+
+_PLATFORM_FOR_OS = {
+    "windows": "Win32",
+    "macos": "MacIntel",
+    "linux": "Linux x86_64",
+}
+
+
+def _coerce_platform_coherence(persona):
+    """Repair navigator.platform contradicting the persona OS.
+
+    Platform is fully determined by the OS pill, so a mismatch is
+    always our own stale write, never a deliberate identity.
+    Returns True when changed.
+    """
+    os_name = persona.get("os")
+    if os_name not in _VALID_OS:
+        return False
+    expected = _PLATFORM_FOR_OS[os_name]
+    if persona.get("platform") == expected:
+        return False
+    _log.warning(
+        "[PLATFORM] repaired profile %r: platform %r contradicted "
+        "os=%s; set to %r", persona.get("name"),
+        persona.get("platform"), os_name, expected)
+    persona["platform"] = expected
+    return True
+
+
+def repair_persona_coherence(persona, engine=None):
+    """Repair self-contradictions our own software can create.
+
+    Mutates ``persona`` in place and returns ``{field: new_value}``
+    for every field changed (empty dict when already coherent).
+    Covers UA vs OS/engine/sanity, WebGL vendor/renderer pair, and
+    platform vs OS — all fully determined by the persona's own
+    OS/engine, so repairing never guesses user intent. Coherent
+    custom values are untouched. Contradictions that DO need user
+    intent (timezone/locale region, viewport vs screen, proxy
+    shape, invalid OS/name) are left for the launch gate.
+    """
+    if not isinstance(persona, dict):
+        return {}
+    engine = engine or persona.get("engine") or "camoufox"
+    before = {k: persona.get(k) for k in
+              ("user_agent", "platform",
+               "webgl_vendor", "webgl_renderer")}
+    _coerce_ua_coherence(persona, engine)
+    _coerce_webgl_coherence(persona, engine)
+    _coerce_platform_coherence(persona)
+    return {k: persona[k] for k, old in before.items()
+            if persona.get(k) != old}
+
+
+def repair_and_persist(persona, engine=None):
+    """Launch-time repair: fix ``persona`` and persist to the store.
+
+    Existing profiles created before the create/update coercion
+    landed carry the old contradictory UA/WebGL pair and would
+    hard-block forever without a manual Edit. Repair the in-memory
+    persona (so this launch proceeds coherent) and write the same
+    repair back through the profile store so the next launch is
+    clean. Persistence is best-effort: a store failure logs loudly
+    but never blocks the launch — the in-memory persona is already
+    repaired and the next launch repairs again. Returns the
+    changed-fields dict.
+    """
+    changed = repair_persona_coherence(persona, engine)
+    if not changed:
+        return changed
+    name = persona.get("name") if isinstance(persona, dict) else None
+    if not name:
+        return changed
+    try:
+        manager = ProfileManager()
+        if manager.get(name) is not None:
+            manager.update(name, **changed)
+            _log.warning(
+                "[UA] repaired profile %r persisted fields %s",
+                name, sorted(changed))
+    except Exception as exc:  # noqa: BLE001 - never block launch
+        _log.warning(
+            "[UA] repaired profile %r in memory but persist failed: "
+            "%s (next launch will repair again)", name, exc)
+    return changed
 
 # Fallback fingerprints used when high-entropy generation raises (or the
 # legacy generator="browserforge" alias is requested). One realistic entry
