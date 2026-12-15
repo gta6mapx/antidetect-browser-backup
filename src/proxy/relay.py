@@ -371,6 +371,7 @@ class LocalProxyRelay:
         self._last_event = None  # "connect" | "error" | "online" | "offline"
         self._last_event_at = None
         self._last_error_kind = None
+        self._last_doh_fail_at = None
         self._udp_error = None
         # H2 verdict decay evidence.
         self._fail_streak = 0
@@ -439,7 +440,17 @@ class LocalProxyRelay:
             if resolver is None:
                 return await original(reader_remote, writer_remote,
                                       host, port)
-            ips = await resolver.resolve_all(host)
+            try:
+                ips = await resolver.resolve_all(host)
+            except Exception:
+                # Honest status: pproxy turns this into a generic
+                # "Unknown remote protocol", which used to read as
+                # auth_or_protocol. Remember it was DNS/DoH so
+                # _verbose classifies it as such (Dec 16).
+                with self._stats_lock:
+                    self._last_error_kind = "dns_doh_failed"
+                    self._last_doh_fail_at = time.time()
+                raise
             # No per-host log line: visited hostnames do not belong
             # in the on-disk log (adversarial re-test, Dec 15).
             ptype = str(self._proxy.get("type") or "").lower()
@@ -538,6 +549,13 @@ class LocalProxyRelay:
                 low = text.lower()
                 if "timeout" in low:
                     self._last_error_kind = "timeout"
+                elif "unknown remote protocol" in low and \
+                        self._last_doh_fail_at is not None and \
+                        now - self._last_doh_fail_at < 10:
+                    # prepare_connection just failed in DoH
+                    # resolution; pproxy's generic line is that
+                    # failure, not an auth/protocol problem.
+                    self._last_error_kind = "dns_doh_failed"
                 elif "unknown remote protocol" in low or "auth" in low:
                     self._last_error_kind = "auth_or_protocol"
                 elif "unsupported protocol" in low:

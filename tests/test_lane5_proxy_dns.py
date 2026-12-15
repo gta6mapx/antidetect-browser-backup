@@ -522,3 +522,338 @@ def test_free_fetch_transparency_filter(monkeypatch):
                             direct_ip_fn=lambda: "1.2.3.4")
     assert [p["host"] for p in out] == ["203.0.113.1"]
     assert out[0]["transparency_checked"] is True
+
+
+# Dec 16 Windows empty-page: auth-method offer + loud DoH failure --------
+def _socks5_capture_server(choose_no_auth_if_offered=True,
+                           force_no_auth=False):
+    """Mock upstream: picks no-auth when offered (Decodo-style
+    IP-whitelist OR user/pass), else does user/pass auth, then
+    refuses CONNECT when unauthenticated / accepts when authed."""
+    seen = {}
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(5)
+
+    def handle():
+        conn, _ = srv.accept()
+        greet = conn.recv(16)
+        seen["greeting"] = greet
+        methods = list(greet[2:2 + greet[1]])
+        if force_no_auth or (choose_no_auth_if_offered
+                             and 0x00 in methods):
+            conn.sendall(b"\x05\x00")
+            seen["connect"] = conn.recv(64)
+            conn.sendall(b"\x05\x02\x00\x01\x00\x00\x00\x00\x00\x00")
+        else:
+            conn.sendall(b"\x05\x02")
+            seen["auth"] = conn.recv(64)
+            conn.sendall(b"\x01\x00")
+            seen["connect"] = conn.recv(64)
+            conn.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x50")
+            conn.sendall(b"HELLO")
+        time.sleep(0.2)
+        conn.close()
+
+    threading.Thread(target=handle, daemon=True).start()
+    return srv, seen
+
+
+def test_dial_upstream_offers_only_userpass_when_credentials():
+    from src.proxy.dns_doh import _dial_upstream
+
+    srv, seen = _socks5_capture_server()
+    proxy = {"type": "socks5", "host": "127.0.0.1",
+             "port": srv.getsockname()[1],
+             "username": "user1", "password": "secretpw"}
+
+    async def main():
+        reader, writer = await _dial_upstream(
+            proxy, "dns.quad9.net", 443, timeout=5)
+        data = await asyncio.wait_for(reader.read(5), 5)
+        writer.close()
+        return data
+
+    assert asyncio.run(main()) == b"HELLO"
+    # Only 0x02 offered: upstream cannot pick no-auth and then
+    # refuse CONNECT with credentials never sent.
+    assert seen["greeting"] == b"\x05\x01\x02"
+    assert seen["auth"] == b"\x01\x05user1\x08secretpw"
+    srv.close()
+
+
+def test_dial_upstream_refuses_no_auth_choice_with_credentials():
+    from src.proxy.dns_doh import _dial_upstream
+
+    srv, seen = _socks5_capture_server(force_no_auth=True)
+    proxy = {"type": "socks5", "host": "127.0.0.1",
+             "port": srv.getsockname()[1],
+             "username": "user1", "password": "secretpw"}
+    with pytest.raises(OSError, match="method refused"):
+        asyncio.run(_dial_upstream(proxy, "dns.quad9.net", 443,
+                                   timeout=5))
+    assert not seen.get("connect")  # never dialed unauthenticated
+    srv.close()
+
+
+def test_doh_failure_logged_once_per_kind_without_hostname(caplog):
+    import logging
+
+    from src.proxy.dns_doh import DohResolver
+
+    resolver = DohResolver(
+        {"type": "socks5", "host": "127.0.0.1", "port": 9,
+         "username": "u", "password": "p"},
+        "https://dns.quad9.net/dns-query")
+
+    async def dead_query(host, qtype):
+        raise ConnectionResetError(
+            "[WinError 10054] forcibly closed for %s" % host)
+
+    resolver._query = dead_query
+    with caplog.at_level(logging.WARNING,
+                         logger="src.proxy.dns_doh"):
+        for host in ("visited-one.example", "visited-two.example"):
+            with pytest.raises(OSError):
+                asyncio.run(resolver.resolve_all(host))
+    lines = [r.getMessage() for r in caplog.records
+             if "[DNS] DoH query failed" in r.getMessage()]
+    assert len(lines) == 1  # deduped, not per-host spam
+    assert "provider=Quad9" in lines[0]
+    assert "error=connection_reset" in lines[0]
+    assert "visited-one" not in lines[0]
+    assert "visited-two" not in lines[0]
+
+
+def test_relay_classifies_doh_failure_not_auth_or_protocol():
+    from src.proxy.relay import LocalProxyRelay
+
+    relay = LocalProxyRelay(
+        {"type": "socks5", "host": "203.0.113.9", "port": 1080,
+         "username": "user", "password": "secret-pw"},
+        dns_plan={"active": True,
+                  "doh_url": "https://dns.quad9.net/dns-query"})
+
+    async def dead_query(host, qtype):
+        raise ConnectionResetError("reset")
+
+    relay._doh_resolver._query = dead_query
+
+    class _Remote:
+        async def prepare_connection(self, r, w, host, port):
+            return r, w
+
+        def udp_prepare_connection(self, host, port, data):
+            return host, port, data
+
+    remote = _Remote()
+    relay._install_target_guard(remote)
+    with pytest.raises(OSError):
+        asyncio.run(remote.prepare_connection(
+            None, None, "example.com", 443))
+    assert relay._last_error_kind == "dns_doh_failed"
+    # pproxy's generic follow-up line must not overwrite it.
+    relay._verbose("Unknown remote protocol")
+    assert relay._last_error_kind == "dns_doh_failed"
+    # Without a recent DoH failure it stays auth_or_protocol.
+    relay._last_doh_fail_at = time.time() - 3600
+    relay._verbose("Unknown remote protocol")
+    assert relay._last_error_kind == "auth_or_protocol"
+
+
+# Dec 16: port-80 check blocked (Decodo + IPRoyal 0x02) -> 443 fallback --
+def _self_signed_tls_context(tmp_path):
+    """Server TLS context with a throwaway cert (test only)."""
+    import datetime
+    import ssl as _ssl
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    key = rsa.generate_private_key(public_exponent=65537,
+                                   key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME,
+                                         "api.ipify.org")])
+    cert = (x509.CertificateBuilder()
+            .subject_name(name).issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(datetime.datetime.now(
+                datetime.timezone.utc))
+            .not_valid_after(datetime.datetime.now(
+                datetime.timezone.utc)
+                + datetime.timedelta(days=1))
+            .add_extension(x509.SubjectAlternativeName(
+                [x509.DNSName("api.ipify.org"),
+                 x509.DNSName("httpbin.org")]), critical=False)
+            .sign(key, hashes.SHA256()))
+    cert_path = tmp_path / "cert.pem"
+    key_path = tmp_path / "key.pem"
+    cert_path.write_bytes(cert.public_bytes(
+        serialization.Encoding.PEM))
+    key_path.write_bytes(key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.TraditionalOpenSSL,
+        serialization.NoEncryption()))
+    ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(str(cert_path), str(key_path))
+    return ctx
+
+
+def _mock_socks5_ruleset80_tls443(tls_ctx, auth_ok=True):
+    """SOCKS5 upstream: auth, CONNECT :80 -> 0x02 ruleset refusal,
+    CONNECT :443 -> tunnel + TLS + exit-IP JSON."""
+    seen = {"connects": []}
+    srv = socket.socket()
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(50)
+
+    def handle(conn):
+        try:
+            greet = conn.recv(16)
+            if 0x02 in greet[2:2 + greet[1]]:
+                conn.sendall(b"\x05\x02")
+                conn.recv(64)
+                conn.sendall(b"\x01\x00" if auth_ok else b"\x01\x01")
+                if not auth_ok:
+                    return
+            else:
+                conn.sendall(b"\x05\x00")
+            req = conn.recv(64)
+            atyp = req[3]
+            if atyp == 0x03:
+                ln = req[4]
+                host = req[5:5 + ln].decode()
+                port = struct.unpack(">H", req[5 + ln:7 + ln])[0]
+            else:
+                host, port = "?", 0
+            seen["connects"].append((host, port))
+            if port == 80:
+                conn.sendall(b"\x05\x02\x00\x01\x00\x00\x00\x00"
+                             b"\x00\x00")
+                return
+            conn.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x50")
+            tls = tls_ctx.wrap_socket(conn, server_side=True)
+            tls.recv(4096)
+            body = b'{"ip": "5.6.7.8"}'
+            tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d"
+                        b"\r\n\r\n%s" % (len(body), body))
+            tls.close()
+        except Exception:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def loop():
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=handle, args=(conn,),
+                             daemon=True).start()
+
+    threading.Thread(target=loop, daemon=True).start()
+    return srv, seen
+
+
+def test_check_socks5_ruleset80_falls_back_to_https443(
+        tmp_path, monkeypatch):
+    import ssl as _ssl
+    monkeypatch.setattr(_ssl, "create_default_context",
+                        lambda *a, **k: _ssl._create_unverified_context())
+    srv, seen = _mock_socks5_ruleset80_tls443(
+        _self_signed_tls_context(tmp_path))
+    try:
+        result = _checker().check_endpoint(
+            "127.0.0.1", srv.getsockname()[1], "socks5", timeout=5,
+            auth="user1:secretpw")
+    finally:
+        srv.close()
+    assert result["ok"] is True, result
+    assert result["exit_ip"] == "5.6.7.8"
+    # Port 80 refused by ruleset, then exactly the 443 TLS leg.
+    assert seen["connects"] == [("api.ipify.org", 80),
+                                ("api.ipify.org", 443)]
+
+
+def test_check_socks5_auth_failure_no_tls_fallback(tmp_path):
+    srv, seen = _mock_socks5_ruleset80_tls443(
+        _self_signed_tls_context(tmp_path), auth_ok=False)
+    try:
+        result = _checker().check_endpoint(
+            "127.0.0.1", srv.getsockname()[1], "socks5", timeout=5,
+            auth="user1:wrongpw")
+    finally:
+        srv.close()
+    assert result["ok"] is False, result
+    assert seen["connects"] == []  # fail fast: no 443 retry
+
+
+def test_check_http_403_port80_falls_back_to_connect443(
+        tmp_path, monkeypatch):
+    import ssl as _ssl
+    monkeypatch.setattr(_ssl, "create_default_context",
+                        lambda *a, **k: _ssl._create_unverified_context())
+    tls_ctx = _self_signed_tls_context(tmp_path)
+    requests = []
+    srv = socket.socket()
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(50)
+
+    def handle(conn):
+        try:
+            data = b""
+            while b"\r\n\r\n" not in data:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                data += chunk
+            requests.append(data.split(b"\r\n", 1)[0])
+            if data.startswith(b"CONNECT"):
+                conn.sendall(b"HTTP/1.1 200 Connection Established"
+                             b"\r\n\r\n")
+                tls = tls_ctx.wrap_socket(conn, server_side=True)
+                tls.recv(4096)
+                body = b'{"ip": "5.6.7.8"}'
+                tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d"
+                            b"\r\n\r\n%s" % (len(body), body))
+                tls.close()
+            else:
+                conn.sendall(b"HTTP/1.1 403 Forbidden\r\n"
+                             b"Content-Length: 0\r\n\r\n")
+        except Exception:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def loop():
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=handle, args=(conn,),
+                             daemon=True).start()
+
+    threading.Thread(target=loop, daemon=True).start()
+    try:
+        result = _checker().check_endpoint(
+            "127.0.0.1", srv.getsockname()[1], "http", timeout=5,
+            auth="u:p")
+    finally:
+        srv.close()
+    assert result["ok"] is True, result
+    assert result["exit_ip"] == "5.6.7.8"
+    assert any(r.startswith(b"CONNECT api.ipify.org:443")
+               for r in requests)

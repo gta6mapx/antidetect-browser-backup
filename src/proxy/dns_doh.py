@@ -94,6 +94,56 @@ _MAX_CACHE = 1024
 _NEGATIVE_TTL_S = 10.0
 _MAX_PARALLEL = 16
 _MAX_POOL = 8
+#: Same provider+error-kind failure is logged at most this often:
+#: a dead DoH path fails every hostname, and the console/log must
+#: show the cause once, not once per page asset.
+_FAIL_LOG_INTERVAL_S = 60.0
+
+
+def _provider_label(host):
+    """Short provider name for log lines (never a visited host)."""
+    h = str(host or "").lower()
+    if "quad9" in h:
+        return "Quad9"
+    if "digitalcourage" in h:
+        return "Digitalcourage"
+    if "mullvad" in h:
+        return "Mullvad"
+    return h or "unknown"
+
+
+def _doh_error_kind(exc):
+    """Coarse failure kind for logs/status; no hostnames, no raw
+    exception text (it can embed the visited hostname)."""
+    if exc is None:
+        return "no_answer"
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return "timeout"
+    if isinstance(exc, ConnectionResetError):
+        return "connection_reset"
+    if isinstance(exc, ConnectionRefusedError):
+        return "connection_refused"
+    if isinstance(exc, ssl.SSLError):
+        return "tls_error"
+    text = str(exc).lower()
+    if "10054" in text or "forcibly closed" in text \
+            or "connection reset" in text:
+        return "connection_reset"
+    if "auth refused" in text or "method refused" in text:
+        return "auth_refused"
+    if "connect refused" in text:
+        return "connect_refused"
+    if "timeout" in text or "timed out" in text:
+        return "timeout"
+    if "ssl" in text or "certificate" in text or "tls" in text:
+        return "tls_error"
+    if "http error" in text:
+        return "http_error"
+    if "closed" in text or "eof" in text:
+        return "connection_closed"
+    if "no a/aaaa" in text or "no answer" in text:
+        return "no_answer"
+    return "query_failed"
 
 
 def validate_doh_url(url):
@@ -539,7 +589,13 @@ async def _dial_upstream(proxy, host, port, timeout=10.0):
             user = proxy.get("username") or ""
             password = proxy.get("password") or ""
             if user:
-                writer.write(b"\x05\x02\x00\x02")
+                # Offer ONLY user/pass when credentials exist (like
+                # pproxy/PySocks): offering no-auth too lets an
+                # upstream that supports IP-whitelist OR user/pass
+                # pick 0x00, then refuse CONNECT unauthenticated —
+                # credentials never sent, DoH dead, pages empty
+                # (Windows NS_ERROR_NET_EMPTY_RESPONSE, Dec 16).
+                writer.write(b"\x05\x01\x02")
             else:
                 writer.write(b"\x05\x01\x00")
             await writer.drain()
@@ -558,7 +614,9 @@ async def _dial_upstream(proxy, host, port, timeout=10.0):
                     reader.readexactly(2), timeout)
                 if resp[0] != 0x01 or resp[1] != 0x00:
                     raise OSError("upstream SOCKS auth refused")
-            elif resp[1] != 0x00:
+            elif user or resp[1] != 0x00:
+                # Credentials configured but upstream chose no-auth
+                # (or refused): never dial unauthenticated.
                 raise OSError("upstream SOCKS method refused")
             host_b = host.encode("idna")
             if len(host_b) > 255:
@@ -659,6 +717,23 @@ class DohResolver:
         self._sem = asyncio.Semaphore(_MAX_PARALLEL)
         self._pool = []        # idle (reader, writer) to provider
         self._pool_lock = asyncio.Lock()
+        self._fail_logged = {}  # error kind -> last log time
+
+    def _log_failure(self, exc):
+        """One clear console/log line per provider+error-kind,
+        deduped. Fail-closed used to be silent: pages died with
+        NS_ERROR_NET_EMPTY_RESPONSE and the console showed nothing
+        (Dec 16). Never logs the visited hostname."""
+        kind = _doh_error_kind(exc)
+        now = time.time()
+        if now - self._fail_logged.get(kind, 0) \
+                < _FAIL_LOG_INTERVAL_S:
+            return
+        self._fail_logged[kind] = now
+        _log.warning("[DNS] DoH query failed provider=%s error=%s "
+                     "(fail-closed: page connections will fail "
+                     "until the proxy/DoH path recovers)",
+                     _provider_label(self._host), kind)
 
     @property
     def doh_host(self):
@@ -751,6 +826,7 @@ class DohResolver:
             if len(self._negative) > _MAX_CACHE:
                 self._negative.pop(next(iter(self._negative)))
             last_exc = errors.get(1) or errors.get(28)
+            self._log_failure(last_exc)
             raise OSError("DoH resolution failed for %s: %s"
                           % (host, last_exc or "no A/AAAA answer"))
 

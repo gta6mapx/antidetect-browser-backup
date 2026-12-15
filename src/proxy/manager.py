@@ -491,6 +491,17 @@ class ProxyManager:
     #: unparseable body), never on proxy-auth (407) or protocol
     #: failures, so dead proxies still fail fast (MED-7).
     _CHECK_TARGETS = (("api.ipify.org", 80), ("httpbin.org", 80))
+    #: HTTPS check targets (Dec 16): residential providers (Decodo
+    #: AND IPRoyal, same error) refuse plain-HTTP/port-80 CONNECTs
+    #: with SOCKS 0x02 "Connection not allowed by ruleset" or a
+    #: reset, while HTTPS browsing through the same proxy works —
+    #: a port-80-only check marked a working proxy dead and left
+    #: exit geo unresolved. On ruleset/reset failures (never auth
+    #: failures) the check retries over TLS to port 443 through
+    #: the same tunnel; exit IP still comes from the target's
+    #: reply, so the real IP is never exposed.
+    _TLS_CHECK_TARGETS = (("api.ipify.org", 443),
+                          ("httpbin.org", 443))
 
     def check_endpoint(self, host: str, port: int, ptype: str = "http",
                        timeout: int = 10, auth: str = "",
@@ -589,7 +600,11 @@ class ProxyManager:
                 return None, "unparseable proxy reply (no exit IP)", False
             return exit_ip, None, transparent
 
-        def _try_http(target_host, target_port, deadline, use_tls=False):
+        def _path_for(target_host):
+            return "/?format=json" if "ipify" in target_host else "/ip"
+
+        def _try_http(target_host, target_port, deadline, use_tls=False,
+                      target_tls=False):
             left = _remaining(deadline)
             if left <= 0:
                 raise TimeoutError("check deadline exceeded")
@@ -600,16 +615,57 @@ class ProxyManager:
                     import ssl as _ssl
                     context = _ssl.create_default_context()
                     s = context.wrap_socket(s, server_hostname=host)
-                headers = [
-                    f"GET http://{target_host}:{target_port}/ip HTTP/1.0",
-                    f"Host: {target_host}",
-                    "User-Agent: Mozilla/5.0",
-                    "Connection: close",
-                ]
+                auth_header = []
                 if auth:
                     token = base64.b64encode(auth.encode()).decode()
-                    headers.append(
+                    auth_header.append(
                         f"Proxy-Authorization: Basic {token}")
+                if target_tls:
+                    # CONNECT tunnel, then TLS to the check target
+                    # itself (port-443 fallback, see _TLS_CHECK_TARGETS).
+                    authority = f"{target_host}:{target_port}"
+                    lines = [f"CONNECT {authority} HTTP/1.1",
+                             f"Host: {authority}"] + auth_header
+                    s.sendall(("\r\n".join(lines)
+                               + "\r\n\r\n").encode())
+                    raw = b""
+                    while b"\r\n\r\n" not in raw:
+                        s.settimeout(max(0.05, _remaining(deadline)))
+                        chunk = s.recv(4096)
+                        if not chunk:
+                            break
+                        raw += chunk
+                        if len(raw) > 65536:
+                            break
+                    head, _, leftover = raw.partition(b"\r\n\r\n")
+                    code = _status_of(head)
+                    if code is None or not 200 <= code < 300:
+                        status = head.split(b"\r\n", 1)[0].decode(
+                            "latin1", "replace")[:60]
+                        return (None, "proxy replied %s"
+                                % (status or "no status"), head, False)
+                    if leftover:
+                        return (None, "unparseable proxy reply "
+                                "(bytes before TLS)", head, False)
+                    import ssl as _ssl
+                    context = _ssl.create_default_context()
+                    s = context.wrap_socket(
+                        s, server_hostname=target_host)
+                    s.settimeout(max(0.05, _remaining(deadline)))
+                    headers = [
+                        f"GET {_path_for(target_host)} HTTP/1.0",
+                        f"Host: {target_host}",
+                        "User-Agent: Mozilla/5.0",
+                        "Connection: close",
+                    ]
+                else:
+                    headers = [
+                        f"GET http://{target_host}:{target_port}/ip "
+                        "HTTP/1.0",
+                        f"Host: {target_host}",
+                        "User-Agent: Mozilla/5.0",
+                        "Connection: close",
+                    ] + auth_header
                 s.sendall(("\r\n".join(headers) + "\r\n\r\n").encode())
                 head, body = self._read_http_body(
                     s, budget, deadline=deadline)
@@ -621,7 +677,8 @@ class ProxyManager:
             exit_ip, err, transparent = _verdict(head, body)
             return exit_ip, err, head, transparent
 
-        def _try_socks(stype, target_host, target_port, deadline):
+        def _try_socks(stype, target_host, target_port, deadline,
+                       target_tls=False):
             try:
                 import socks as _socks
             except ImportError:
@@ -635,7 +692,17 @@ class ProxyManager:
                     password=pwd or None)
                 s.settimeout(max(0.05, _remaining(deadline)))
                 s.connect((target_host, target_port))
-                s.sendall(b"GET /ip HTTP/1.0\r\nHost: "
+                if target_tls:
+                    # TLS to the check target through the SOCKS
+                    # tunnel (port-443 fallback): the target sees
+                    # only the proxy exit, never the real IP.
+                    import ssl as _ssl
+                    context = _ssl.create_default_context()
+                    s = context.wrap_socket(
+                        s, server_hostname=target_host)
+                    s.settimeout(max(0.05, _remaining(deadline)))
+                s.sendall(b"GET " + _path_for(target_host).encode()
+                          + b" HTTP/1.0\r\nHost: "
                           + target_host.encode()
                           + b"\r\nUser-Agent: Mozilla/5.0\r\n"
                           b"Connection: close\r\n\r\n")
@@ -649,22 +716,29 @@ class ProxyManager:
             exit_ip, err, transparent = _verdict(head, body)
             return exit_ip, err, head, transparent
 
-        def _try(t, target_host, target_port, deadline):
+        def _try(t, target_host, target_port, deadline,
+                 target_tls=False):
             if t in ("socks5", "socks4"):
-                return _try_socks(t, target_host, target_port, deadline)
+                return _try_socks(t, target_host, target_port, deadline,
+                                  target_tls=target_tls)
             return _try_http(target_host, target_port, deadline,
-                             use_tls=(t == "https"))
+                             use_tls=(t == "https"),
+                             target_tls=target_tls)
 
-        def _attempt(t, deadline):
+        def _attempt(t, deadline, extend_for_tls=True):
             """(exit_ip, error, head, elapsed_ms, transparent)."""
             last = (None, "check failed", b"", None, False)
-            for target_host, target_port in targets:
+            queue = [(h, p, False) for h, p in targets]
+            tls_tried = False
+            while queue:
+                target_host, target_port, target_tls = queue.pop(0)
                 if _remaining(deadline) <= 0:
                     break
                 started = time.monotonic()
                 try:
                     exit_ip, err, head, transparent = _try(
-                        t, target_host, target_port, deadline)
+                        t, target_host, target_port, deadline,
+                        target_tls=target_tls)
                 except Exception as exc:
                     exit_ip, err, head, transparent = None, exc, b"", False
                 elapsed = int((time.monotonic() - started) * 1000)
@@ -672,14 +746,52 @@ class ProxyManager:
                     return exit_ip, None, head, elapsed, transparent
                 last = (None, err, head, elapsed, transparent)
                 status_code = _status_of(head) if head else None
+                err_text = str(err).lower()
+                # Genuine auth failure: fail fast, no fallback
+                # (retrying 443 cannot fix wrong credentials).
+                if status_code == 407 or "auth" in err_text:
+                    break
                 # MED-7: 403/429 from the TARGET (httpbin/Cloudflare
                 # blocking the exit) fall back like 5xx; only 407
                 # is proxy-auth and stops here.
                 target_side = status_code is not None and (
                     status_code >= 500 or status_code in (403, 429)
                     or 200 <= status_code < 300)
-                if not target_side:
-                    break
+                if target_side:
+                    if not queue and status_code == 403 \
+                            and not tls_tried and not target_tls \
+                            and not check_host:
+                        # Both port-80 targets 403: an HTTP proxy
+                        # ruleset refusing plain HTTP looks exactly
+                        # like this; one TLS leg settles it.
+                        tls_tried = True
+                        queue = [(h, p, True) for h, p
+                                 in self._TLS_CHECK_TARGETS]
+                        if extend_for_tls:
+                            deadline = max(
+                                deadline, time.monotonic() + budget)
+                    continue
+                # Port-80 blocked by provider ruleset/reset (Decodo
+                # + IPRoyal both, Dec 16): retry the check over
+                # HTTPS/443 through the same tunnel instead of
+                # calling a working proxy dead. Pinned check_host
+                # callers keep their exact target.
+                port_blocked = any(marker in err_text for marker in (
+                    "not allowed by ruleset", "0x02",
+                    "forcibly closed", "10054",
+                    "connection reset", "reset by peer"))
+                if port_blocked and not tls_tried and not target_tls \
+                        and not check_host:
+                    tls_tried = True
+                    queue = [(h, p, True)
+                             for h, p in self._TLS_CHECK_TARGETS]
+                    if extend_for_tls:
+                        # One extra equal budget for the TLS leg,
+                        # like credential-free auto-detect.
+                        deadline = max(deadline,
+                                       time.monotonic() + budget)
+                    continue
+                break
             return last
 
         def _finish(exit_ip, err, detected=None, head=b"",
@@ -712,7 +824,7 @@ class ProxyManager:
                 if alt == ptype or _remaining(alt_deadline) <= 0:
                     continue
                 exit2, err2, head2, elapsed2, transp2 = _attempt(
-                    alt, alt_deadline)
+                    alt, alt_deadline, extend_for_tls=False)
                 if err2 is None:
                     return _finish(exit2, None, detected=alt,
                                    head=head2, elapsed=elapsed2,
