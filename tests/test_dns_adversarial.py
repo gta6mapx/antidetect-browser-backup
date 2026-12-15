@@ -219,7 +219,7 @@ def test_invalid_custom_doh_url_falls_back_and_validates():
         assert validate_doh_url(bad), bad
         plan = dns_plan(dict(persona, dns_doh_url=bad))
         assert plan["active"] is True
-        assert "digitalcourage" in plan["doh_url"], plan
+        assert "dnsforge" in plan["doh_url"]  # Digitalcourage is DoT-only, plan
         assert plan["custom_invalid"]
     assert validate_doh_url("https://dns.example/dns-query") is None
     assert validate_doh_url(

@@ -20,6 +20,19 @@ hostname is never handed to the upstream resolver as a fallback
 upstream resolver still sees is the DoH provider's own, which reveals
 nothing about visited sites.
 
+Provider fallback (Dec 16 2026, Husnain's PC): the single-provider
+version bricked browsing when Quad9 was unreachable through his
+Decodo exit — every resolution failed fail-closed and every page
+died NS_ERROR_NET_EMPTY_RESPONSE. Resolution now walks a chain
+(country-pinned -> Quad9 -> Cloudflare -> dnsforge -> ffmuc ->
+Google LAST, the old Singapore-leak resolver: browsing alive and
+logged beats a dead profile), all still through the upstream
+proxy, still fail-closed if EVERY provider fails. A failed
+provider cools down 30s; per-attempt ~6s, total budget ~15s.
+NXDOMAIN and private-only answers are authoritative (no
+fallback); REFUSED (Quad9 refuses French exits, court order)
+falls back like any provider failure.
+
 Adversarial re-test (Dec 15 2026) hardened this module:
 * resolutions run in parallel (per-host in-flight dedupe + a
   concurrency cap) with a keep-alive connection pool to the DoH
@@ -60,6 +73,7 @@ local-DNS path.
 
 import asyncio
 import base64
+import contextvars
 import ipaddress
 import logging
 import secrets
@@ -71,13 +85,17 @@ from urllib.parse import urlsplit
 _log = logging.getLogger(__name__)
 
 #: Country-pinned DoH providers (free, no account, reputable).
-#: DE: Digitalcourage e.V. (German non-profit, no-logging policy,
-#: servers in Germany) — whoer DNS should read Germany.
+#: DE/AT: dnsforge (German, DE-only unicast). Digitalcourage was
+#: the old DE pin but has NO DoH service (DoT only, research
+#: Dec 16 2026) — the DE-pinned DNS could never have worked.
+#: dnsforge rate-limits heavy use (caveat); doh.ffmuc.net (Munich
+#: Freifunk, DE) is the next German fallback in the chain.
+#: Mullvad public DNS shut down 2026-11-02, so SE has no pin and
+#: uses the default chain.
 _COUNTRY_PROVIDERS = {
-    "DE": ("Digitalcourage (DE)", "https://dns3.digitalcourage.de/dns-query"),
-    "AT": ("Digitalcourage (DE)", "https://dns3.digitalcourage.de/dns-query"),
+    "DE": ("dnsforge (DE)", "https://blank.dnsforge.de/dns-query"),
+    "AT": ("dnsforge (DE)", "https://blank.dnsforge.de/dns-query"),
     "CH": ("Quad9 (CH)", "https://dns.quad9.net/dns-query"),
-    "SE": ("Mullvad (SE)", "https://dns.mullvad.net/dns-query"),
 }
 #: Default: Quad9 anycast — queried through the proxy exit, so the
 #: answering node is USUALLY near the exit country, but anycast is
@@ -87,6 +105,28 @@ _COUNTRY_PROVIDERS = {
 _DEFAULT_PROVIDER = ("Quad9 (anycast via proxy exit, "
                      "NOT country-guaranteed)",
                      "https://dns.quad9.net/dns-query")
+#: Fallback chain after the primary (country-pinned or custom).
+#: Google is LAST on purpose: it is the resolver whose Singapore
+#: egress caused the original whoer mismatch — used only when
+#: every better provider failed through this proxy exit, with a
+#: loud log line, because a live profile beats a dead one.
+_FALLBACK_CHAIN = (
+    ("Quad9", "https://dns.quad9.net/dns-query"),
+    ("Cloudflare", "https://cloudflare-dns.com/dns-query"),
+    ("dnsforge (DE)", "https://blank.dnsforge.de/dns-query"),
+    ("ffmuc (DE)", "https://doh.ffmuc.net/dns-query"),
+    ("Google (last resort)", "https://dns.google/dns-query"),
+)
+
+
+def _provider_chain(primary):
+    """[primary] + fallback chain, deduped by URL, order kept."""
+    chain, seen = [], set()
+    for label, url in [primary] + list(_FALLBACK_CHAIN):
+        if url not in seen:
+            seen.add(url)
+            chain.append((label, url))
+    return chain
 
 DNS_MODES = ("auto", "doh", "proxy")
 
@@ -98,6 +138,21 @@ _MAX_POOL = 8
 #: a dead DoH path fails every hostname, and the console/log must
 #: show the cause once, not once per page asset.
 _FAIL_LOG_INTERVAL_S = 60.0
+#: Provider fallback timing (Dec 16): a failed provider is skipped
+#: for this long, each attempt is bounded, and the whole chain
+#: walk has a total budget so launch/page loads cannot stall.
+_PROVIDER_COOLDOWN_S = 30.0
+_ATTEMPT_TIMEOUT_S = 6.0
+_TOTAL_BUDGET_S = 15.0
+
+
+class _AuthoritativeDnsError(OSError):
+    """Authoritative answer (NXDOMAIN / private-only): trying
+    another provider cannot change it, so NO fallback."""
+
+
+class _NxDomainError(_AuthoritativeDnsError):
+    pass
 
 
 def _provider_label(host):
@@ -105,10 +160,14 @@ def _provider_label(host):
     h = str(host or "").lower()
     if "quad9" in h:
         return "Quad9"
-    if "digitalcourage" in h:
-        return "Digitalcourage"
-    if "mullvad" in h:
-        return "Mullvad"
+    if "cloudflare" in h:
+        return "Cloudflare"
+    if "dnsforge" in h:
+        return "dnsforge"
+    if "ffmuc" in h:
+        return "ffmuc"
+    if "dns.google" in h:
+        return "Google"
     return h or "unknown"
 
 
@@ -131,6 +190,8 @@ def _doh_error_kind(exc):
         return "connection_reset"
     if "auth refused" in text or "method refused" in text:
         return "auth_refused"
+    if "refused rcode" in text:
+        return "dns_refused"
     if "connect refused" in text:
         return "connect_refused"
     if "timeout" in text or "timed out" in text:
@@ -361,8 +422,13 @@ def dns_plan(persona, default_mode=None):
         warnings.append(
             "DNS country from %s, not verified against the actual "
             "proxy exit" % (country_source or "no source"))
+    # Custom endpoint stays FIRST (operator choice wins), but a
+    # dead custom endpoint now falls back to the standard chain
+    # with a loud log instead of bricking the profile (Dec 16).
+    chain = _provider_chain((provider, url))
     return {"mode": mode, "effective_mode": effective_mode,
             "doh_url": url, "provider": provider,
+            "doh_chain": chain,
             "country": country, "country_source": country_source,
             "country_guaranteed": guaranteed, "active": active,
             "has_proxy": has_proxy, "custom_invalid": custom_invalid,
@@ -492,8 +558,10 @@ def _parse_answers(data, qtype, txid=None, qname=None):
     question must echo qname/qtype/qclass, answer owners must be
     the qname or in its CNAME chain, and rdlen must match the
     qtype exactly (an A answer with 16-byte rdata is refused, not
-    reinterpreted as IPv6). SERVFAIL is an error; NXDOMAIN is a
-    real empty answer.
+    reinterpreted as IPv6). SERVFAIL/REFUSED are provider errors
+    (fallback: Quad9 REFUSEDs French exits by court order, that
+    is not an authoritative answer); NXDOMAIN raises
+    _NxDomainError (authoritative, no fallback).
     """
     if len(data) < 12:
         raise OSError("DoH response too short")
@@ -508,7 +576,9 @@ def _parse_answers(data, qtype, txid=None, qname=None):
         raise OSError("DoH response opcode not QUERY")
     rcode = flags & 0x000F
     if rcode == 3:
-        return [], 0  # NXDOMAIN: a real "no such host" answer
+        raise _NxDomainError("NXDOMAIN (no such host)")
+    if rcode == 5:
+        raise OSError("DoH DNS REFUSED rcode=5")
     if rcode != 0:
         raise OSError("DoH DNS error rcode=%d" % rcode)
     if qd < 1:
@@ -692,6 +762,25 @@ async def _dial_upstream(proxy, host, port, timeout=10.0):
     return reader, writer
 
 
+#: Provider currently being tried by this resolution task.
+#: ContextVar (not an instance attr) so parallel resolutions on
+#: different providers never cross wires, and _query(host, qtype)
+#: keeps its old two-arg shape.
+_current_provider = contextvars.ContextVar(
+    "doh_current_provider", default=None)
+
+
+def _provider_state(label, url):
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    return {"label": label, "url": url, "scheme": scheme,
+            "host": parts.hostname,
+            "port": parts.port or (443 if scheme == "https" else 80),
+            "path": parts.path or "/dns-query",
+            "query": parts.query, "pool": [],
+            "cooldown_until": 0.0}
+
+
 class DohResolver:
     """Resolve hostnames via DoH carried through the upstream proxy.
 
@@ -699,27 +788,49 @@ class DohResolver:
     identical in-flight hosts share one query, and provider
     connections are pooled keep-alive so a page full of new hosts
     costs ~one proxy RTT, not one TCP+TLS dial per host serialized.
+
+    Provider fallback (Dec 16): ``chain`` is [(label, url), ...]
+    walked in order when a provider fails through this proxy exit
+    (30s cooldown per failed provider, ~6s per attempt, ~15s
+    total). Without ``chain`` the single ``doh_url`` is the whole
+    chain (old behaviour, dev/test endpoints). The last provider
+    that worked is tried first while the primary cools down, so
+    a dead primary costs one failure, not one per hostname.
     """
 
-    def __init__(self, proxy, doh_url, timeout=8.0):
+    def __init__(self, proxy, doh_url=None, timeout=_ATTEMPT_TIMEOUT_S,
+                 chain=None, total_budget=_TOTAL_BUDGET_S,
+                 cooldown=_PROVIDER_COOLDOWN_S):
         self._proxy = dict(proxy)
-        self._url = doh_url
-        parts = urlsplit(doh_url)
-        self._scheme = parts.scheme.lower()
-        self._host = parts.hostname
-        self._port = parts.port or (443 if self._scheme == "https" else 80)
-        self._path = parts.path or "/dns-query"
-        self._url_query = parts.query
+        if chain:
+            entries = [(str(label), str(url)) for label, url in chain]
+        elif doh_url:
+            entries = [(_provider_label(urlsplit(doh_url).hostname),
+                        doh_url)]
+        else:
+            raise ValueError("DohResolver needs doh_url or chain")
+        self._providers = [_provider_state(label, url)
+                           for label, url in entries]
+        primary = self._providers[0]
+        self._url = primary["url"]
+        self._scheme = primary["scheme"]
+        self._host = primary["host"]
+        self._port = primary["port"]
+        self._path = primary["path"]
+        self._url_query = primary["query"]
         self._timeout = timeout
+        self._total_budget = total_budget
+        self._cooldown = cooldown
+        self._last_good = None  # provider dict that last answered
         self._cache = {}       # host -> ([ips], expiry)
         self._negative = {}    # host -> expiry
         self._inflight = {}    # host -> asyncio.Task
         self._sem = asyncio.Semaphore(_MAX_PARALLEL)
-        self._pool = []        # idle (reader, writer) to provider
         self._pool_lock = asyncio.Lock()
         self._fail_logged = {}  # error kind -> last log time
+        self._fallback_logged = {}  # (from,to) -> last log time
 
-    def _log_failure(self, exc):
+    def _log_failure(self, exc, provider=None):
         """One clear console/log line per provider+error-kind,
         deduped. Fail-closed used to be silent: pages died with
         NS_ERROR_NET_EMPTY_RESPONSE and the console showed nothing
@@ -733,11 +844,43 @@ class DohResolver:
         _log.warning("[DNS] DoH query failed provider=%s error=%s "
                      "(fail-closed: page connections will fail "
                      "until the proxy/DoH path recovers)",
-                     _provider_label(self._host), kind)
+                     (provider or {}).get("label")
+                     or _provider_label(self._host), kind)
+
+    def _log_fallback(self, failed, exc, nxt):
+        """Provider-switch lines (Dec 16 spec), deduped per
+        (failed, next) pair. Provider + error class only — never
+        the visited hostname."""
+        now = time.time()
+        key = (failed["url"], nxt["url"] if nxt else "")
+        if now - self._fallback_logged.get(key, 0) \
+                < _FAIL_LOG_INTERVAL_S:
+            return
+        self._fallback_logged[key] = now
+        _log.warning("[DNS] provider %s failed through proxy: %s; "
+                     "trying fallback…",
+                     failed["label"], type(exc).__name__)
+        if nxt is not None:
+            _log.warning("[DNS] using fallback provider %s…",
+                         nxt["label"])
 
     @property
     def doh_host(self):
         return self._host
+
+    @property
+    def doh_hosts(self):
+        """Every chain provider hostname (relay bypass check)."""
+        return {p["host"] for p in self._providers if p["host"]}
+
+    @property
+    def dns_providers(self):
+        """Chain status for relay-status/Advanced display."""
+        now = time.monotonic()
+        return [{"label": p["label"], "host": p["host"],
+                 "cooldown": p["cooldown_until"] > now,
+                 "last_good": p is self._last_good}
+                for p in self._providers]
 
     async def resolve(self, host):
         """Return one IP for host (first answer). Raises OSError on
@@ -777,14 +920,75 @@ class DohResolver:
         # query for the others.
         return list(await asyncio.shield(task))
 
+    def _provider_order(self):
+        """Providers to try now: last-good first (a dead primary
+        must not cost a failure per hostname), then chain order,
+        skipping providers in cooldown. If ALL are cooling down,
+        try only the one whose cooldown expires soonest — one
+        bounded attempt beats bricking browsing for 30s."""
+        now = time.monotonic()
+        ordered = []
+        if self._last_good is not None:
+            ordered.append(self._last_good)
+        ordered += [p for p in self._providers
+                    if p is not self._last_good]
+        ready = [p for p in ordered if p["cooldown_until"] <= now]
+        if ready:
+            return ready
+        return [min(ordered, key=lambda p: p["cooldown_until"])]
+
     async def _resolve_uncached(self, host):
         async with self._sem:
-            # LOW-15: race A and AAAA instead of serializing them
-            # under the semaphore (worst case was 2x timeout per
-            # host, in waves). A is preferred: an AAAA-first win
-            # gives A a short grace; an A win returns at once.
+            deadline = time.monotonic() + self._total_budget
+            order = self._provider_order()
+            last_exc = None
+            for index, provider in enumerate(order):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    ips, ttl = await self._resolve_via(
+                        provider, host, remaining)
+                except _AuthoritativeDnsError as exc:
+                    # NXDOMAIN / private-only: authoritative, the
+                    # next provider would answer the same. No
+                    # fallback, no cooldown (provider is healthy).
+                    self._last_good = provider
+                    self._negative[host] = \
+                        time.time() + _NEGATIVE_TTL_S
+                    raise OSError(
+                        "DoH resolution failed for %s: %s"
+                        % (host, exc)) from exc
+                except Exception as exc:
+                    last_exc = exc
+                    provider["cooldown_until"] = \
+                        time.monotonic() + self._cooldown
+                    nxt = order[index + 1] \
+                        if index + 1 < len(order) else None
+                    if nxt is not None:
+                        self._log_fallback(provider, exc, nxt)
+                    continue
+                self._last_good = provider
+                provider["cooldown_until"] = 0.0
+                self._store(host, ips, ttl)
+                return ips
+            self._negative[host] = time.time() + _NEGATIVE_TTL_S
+            if len(self._negative) > _MAX_CACHE:
+                self._negative.pop(next(iter(self._negative)))
+            self._log_failure(last_exc, order[-1] if order else None)
+            raise OSError("DoH resolution failed for %s: %s"
+                          % (host, last_exc or "no A/AAAA answer"))
+
+    async def _resolve_via(self, provider, host, budget):
+        """One provider attempt: race A/AAAA (LOW-15), A preferred.
+        Returns (ips, ttl). Raises _AuthoritativeDnsError for
+        NXDOMAIN/private-only, other exceptions for provider
+        failure (caller falls back)."""
+        token = _current_provider.set(provider)
+        try:
+            attempt = max(0.1, min(self._timeout, budget))
             tasks = {qtype: asyncio.ensure_future(asyncio.wait_for(
-                self._query(host, qtype), self._timeout))
+                self._query(host, qtype), attempt))
                 for qtype in (1, 28)}
             results, errors = {}, {}
             pending = set(tasks.values())
@@ -800,13 +1004,13 @@ class DohResolver:
                         qtype = next(q for q, t in tasks.items()
                                      if t is task)
                         try:
-                            ips, ttl = task.result()
-                            ips = [ip for ip in ips
+                            raw_ips, ttl = task.result()
+                            ips = [ip for ip in raw_ips
                                    if _is_global_ip(ip)]
                             if ips:
                                 results[qtype] = (ips, ttl)
-                            elif task.result()[0]:
-                                errors[qtype] = OSError(
+                            elif raw_ips:
+                                errors[qtype] = _AuthoritativeDnsError(
                                     "only private/reserved answers "
                                     "(rebinding blocked)")
                         except Exception as exc:
@@ -819,16 +1023,18 @@ class DohResolver:
                         task.cancel()
             for qtype in (1, 28):
                 if qtype in results:
-                    ips, ttl = results[qtype]
-                    self._store(host, ips, ttl)
-                    return ips
-            self._negative[host] = time.time() + _NEGATIVE_TTL_S
-            if len(self._negative) > _MAX_CACHE:
-                self._negative.pop(next(iter(self._negative)))
-            last_exc = errors.get(1) or errors.get(28)
-            self._log_failure(last_exc)
-            raise OSError("DoH resolution failed for %s: %s"
-                          % (host, last_exc or "no A/AAAA answer"))
+                    return results[qtype]
+            # Authoritative beats provider-error: NXDOMAIN on one
+            # qtype is a real answer even if the other qtype's
+            # query died on the wire.
+            for qtype in (1, 28):
+                if isinstance(errors.get(qtype),
+                              _AuthoritativeDnsError):
+                    raise errors[qtype]
+            raise errors.get(1) or errors.get(28) or OSError(
+                "no A/AAAA answer")
+        finally:
+            _current_provider.reset(token)
 
     def _store(self, host, ips, ttl):
         # LOW-15: honour short TTLs instead of flooring at 30s
@@ -840,22 +1046,27 @@ class DohResolver:
         while len(self._cache) > _MAX_CACHE:
             self._cache.pop(next(iter(self._cache)))
 
-    async def _acquire(self):
+    def _provider(self):
+        return _current_provider.get() or self._providers[0]
+
+    async def _acquire(self, provider):
         async with self._pool_lock:
-            while self._pool:
-                reader, writer = self._pool.pop()
+            while provider["pool"]:
+                reader, writer = provider["pool"].pop()
                 if not writer.is_closing():
                     return reader, writer, True
         reader, writer = await _dial_upstream(
-            self._proxy, self._host, self._port, self._timeout)
+            self._proxy, provider["host"], provider["port"],
+            self._timeout)
         try:
-            if self._scheme == "https":
+            if provider["scheme"] == "https":
                 loop = asyncio.get_running_loop()
                 context = ssl.create_default_context()
                 new_transport = await asyncio.wait_for(
                     loop.start_tls(writer.transport,
                                    writer.transport.get_protocol(),
-                                   context, server_hostname=self._host),
+                                   context,
+                                   server_hostname=provider["host"]),
                     self._timeout)
                 writer._transport = new_transport
                 reader._transport = new_transport
@@ -867,11 +1078,11 @@ class DohResolver:
             raise
         return reader, writer, False
 
-    async def _release(self, reader, writer, reusable):
+    async def _release(self, provider, reader, writer, reusable):
         if reusable and not writer.is_closing():
             async with self._pool_lock:
-                if len(self._pool) < _MAX_POOL:
-                    self._pool.append((reader, writer))
+                if len(provider["pool"]) < _MAX_POOL:
+                    provider["pool"].append((reader, writer))
                     return
         try:
             writer.close()
@@ -879,31 +1090,33 @@ class DohResolver:
             pass
 
     async def _query(self, host, qtype):
+        provider = self._provider()
         txid, query = _build_query(host, qtype)
         encoded = base64.urlsafe_b64encode(query).rstrip(b"=").decode()
-        sep = "&" if self._url_query else ""
-        path = "%s?%s%sdns=%s" % (self._path, self._url_query, sep, encoded)
+        sep = "&" if provider["query"] else ""
+        path = "%s?%s%sdns=%s" % (provider["path"],
+                                  provider["query"], sep, encoded)
         last_exc = None
         # One retry on a fresh connection when a pooled one turns
         # out dead (provider closed idle keep-alive).
         for attempt in (0, 1):
-            reader, writer, pooled = await self._acquire()
+            reader, writer, pooled = await self._acquire(provider)
             try:
                 request = (
                     "GET %s HTTP/1.1\r\nHost: %s\r\n"
                     "Accept: application/dns-message\r\n"
                     "Connection: keep-alive\r\n\r\n"
-                    % (path, self._host)).encode()
+                    % (path, provider["host"])).encode()
                 writer.write(request)
                 await writer.drain()
                 body, reusable = await self._read_response(reader)
             except Exception as exc:
-                await self._release(reader, writer, False)
+                await self._release(provider, reader, writer, False)
                 last_exc = exc
                 if pooled and attempt == 0:
                     continue
                 raise
-            await self._release(reader, writer, reusable)
+            await self._release(provider, reader, writer, reusable)
             return _parse_answers(body, qtype, txid=txid, qname=host)
         raise OSError("DoH query failed: %s" % last_exc)
 

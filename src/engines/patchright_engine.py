@@ -476,10 +476,12 @@ def build_context_kwargs(persona: dict, headless: bool = False,
     if proxy_opts:
         kwargs["proxy"] = proxy_opts
         # DNS: Chromium Secure DNS must not resolve around the
-        # proxy (whoer DNS-country leak). With a SOCKS proxy
-        # Chromium already sends hostnames to the proxy; disabling
-        # DoH/async DNS explicitly keeps resolution in the relay
-        # (country-matched DoH, dns_doh) or at the upstream.
+        # proxy (whoer DNS-country leak) — its DoH bypasses the
+        # proxy entirely. Do NOT remove this flag as redundant:
+        # with a SOCKS proxy Chromium sends hostnames to the
+        # proxy, and disabling DoH/async DNS explicitly keeps
+        # resolution in the relay (country-matched DoH, dns_doh)
+        # or at the upstream (research Dec 16: flag is correct).
         kwargs["args"] = list(kwargs.get("args", [])) + [
             "--disable-features=DnsOverHttps,AsyncDns"]
 

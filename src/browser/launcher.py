@@ -211,6 +211,13 @@ def _fix_broken_search_engine(user_data_dir: str) -> None:
     # country-matched DoH through the proxy (dns_doh), or at the
     # upstream proxy in dns_mode=proxy.
     inner["DNSOverHTTPS"] = {"Enabled": False, "Locked": True}
+    # Force DNS through the proxy at policy level too (research
+    # Dec 16): prefs alone (socks5_remote_dns) can be overridden
+    # by profile state; UseProxyForDNS cannot. Merge, never
+    # clobber an existing Proxy policy block.
+    proxy_policy = dict(inner.get("Proxy") or {})
+    proxy_policy["UseProxyForDNS"] = True
+    inner["Proxy"] = proxy_policy
     policies["policies"] = inner
     if policies == existing:
         return  # already installed; don't churn search config
@@ -718,6 +725,11 @@ def build_launch_kwargs(persona: dict, headless: bool = False,
         # DoH/TRR off so no resolver bypasses the proxy either.
         kwargs["firefox_user_prefs"][
             "network.proxy.socks_remote_dns"] = True
+        # socks_remote_dns is the SOCKS4-era pref; SOCKS5 remote
+        # DNS has its own pref (research Dec 16) — set both so a
+        # profile setting cannot bypass relay DoH with local DNS.
+        kwargs["firefox_user_prefs"][
+            "network.proxy.socks5_remote_dns"] = True
     kwargs["firefox_user_prefs"]["network.trr.mode"] = 5
     # Desktop touch=0 at every layer: pin, pref, and explicit
     # Camoufox config override (whoer reported touch=5 on a Windows

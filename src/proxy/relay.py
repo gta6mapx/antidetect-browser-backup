@@ -325,7 +325,8 @@ class LocalProxyRelay:
         if self._dns_plan:
             from src.proxy.dns_doh import DohResolver
             self._doh_resolver = DohResolver(
-                self._proxy, self._dns_plan["doh_url"])
+                self._proxy, self._dns_plan["doh_url"],
+                chain=self._dns_plan.get("doh_chain"))
         self._alived_interval = alived_interval
         self._check_host = check_host
         self._check_port = check_port
@@ -372,6 +373,7 @@ class LocalProxyRelay:
         self._last_event_at = None
         self._last_error_kind = None
         self._last_doh_fail_at = None
+        self._ip_connect_refused_logged = False
         self._udp_error = None
         # H2 verdict decay evidence.
         self._fail_streak = 0
@@ -421,8 +423,9 @@ class LocalProxyRelay:
             if not host:
                 return await original(reader_remote, writer_remote,
                                       host, port)
-            if resolver is not None and host.lower() == str(
-                    resolver.doh_host or "").lower():
+            if resolver is not None and host.lower() in {
+                    str(h or "").lower()
+                    for h in resolver.doh_hosts}:
                 # The provider's own name: upstream resolver seeing
                 # it reveals nothing about visited sites, and
                 # resolving it via itself would recurse. (A loopback
@@ -472,6 +475,22 @@ class LocalProxyRelay:
                 except Exception as exc:
                     last_exc = exc
                     if index + 1 >= len(ips):
+                        # Bright Data SOCKS5 accepts only hostname
+                        # targets and blocks IP CONNECTs, which
+                        # makes relay-DoH impossible there (research
+                        # Dec 16). Name that possibility once
+                        # instead of dying silently; dns_mode=proxy
+                        # is the only working mode on such upstreams.
+                        if not self._ip_connect_refused_logged:
+                            self._ip_connect_refused_logged = True
+                            print("[DNS] upstream refused CONNECT "
+                                  "to a resolved IP (%s); some "
+                                  "providers (e.g. Bright Data "
+                                  "SOCKS5) accept hostname targets "
+                                  "only and cannot use relay DoH "
+                                  "— set this profile's DNS mode "
+                                  "to 'proxy' if pages keep "
+                                  "failing" % type(exc).__name__)
                         raise
                     # First answer refused/unreachable: fresh
                     # upstream connection, next answer. Still
@@ -1032,6 +1051,8 @@ class LocalProxyRelay:
                 "last_event": self._last_event,
                 "last_event_at": self._last_event_at,
                 "last_error_kind": self._last_error_kind,
+                "dns_providers": (self._doh_resolver.dns_providers
+                                  if self._doh_resolver else []),
                 "hosts": hosts,
                 # Phase 3 / B11 honesty labels: listener is
                 # unauthenticated loopback; connection counts include

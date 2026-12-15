@@ -156,9 +156,11 @@ def check_profile_geo(persona: dict, proxy_checker=None,
             from src.proxy.manager import ProxyManager
             from src.proxy.relay import proxy_auth_string
             auth = proxy_auth_string(p)
+            # Launch-path bound (Dec 16): exit-geo verification
+            # must not hold a launch hostage on a slow/dead proxy.
             return ProxyManager().check_endpoint(
                 p["host"], int(p["port"]),
-                (p.get("type") or "http").lower(), timeout=10, auth=auth)
+                (p.get("type") or "http").lower(), timeout=6, auth=auth)
     if geo_lookup is None:
         from src.proxy.geoip import lookup as geo_lookup
     try:

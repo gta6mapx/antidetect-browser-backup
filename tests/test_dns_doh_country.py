@@ -38,7 +38,7 @@ def test_dns_plan_country_providers():
     plan = dns_plan(_persona())
     assert plan["active"] is True
     assert plan["country"] == "DE"
-    assert "digitalcourage" in plan["doh_url"]
+    assert "dnsforge" in plan["doh_url"]  # Digitalcourage is DoT-only
 
     plan = dns_plan(_persona(timezone="America/New_York",
                              locale="en-US"))
