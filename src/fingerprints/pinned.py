@@ -115,6 +115,7 @@ def sanitize_identity(fingerprint: dict) -> dict:
         headers = dict(headers)
         headers.pop("accept-language", None)
         clean["headers"] = headers
+    _sanitize_plugins_fonts(clean)
     _clamp_window(clean)
     gpu = clean.get("gpu")
     if isinstance(gpu, dict) and isinstance(gpu.get("renderer"), str):
@@ -125,21 +126,64 @@ def sanitize_identity(fingerprint: dict) -> dict:
     return clean
 
 
+_APPLE_FONTS = {"Helvetica", "Geneva", "San Francisco", "SF Pro",
+                "SF Pro Text", "New York", "Menlo", "Lucida Grande",
+                "Apple Chancery"}
+_WINDOWS_FONTS = {"Calibri", "Segoe UI", "Agency FB", "Cambria",
+                  "Candara", "Consolas", "Constantia", "Corbel"}
+
+
+def _sanitize_plugins_fonts(pin):
+    """Strip Chrome-brand plugins + cross-OS fonts from a pin (F14).
+
+    A Firefox-UA identity presenting Chrome/Chromium/Edge PDF
+    Viewer plugins, or Helvetica on Windows, is incoherent.
+    """
+    os_name = {"Windows": "windows", "MacOS": "macos",
+               "Linux": "linux"}.get(pin.get("os"))
+    fonts = pin.get("allFonts")
+    if isinstance(fonts, list) and os_name:
+        drop = _APPLE_FONTS if os_name == "windows" else \
+            _WINDOWS_FONTS if os_name == "macos" else \
+            {"Segoe UI", "Calibri", "San Francisco", "SF Pro", "Geneva"}
+        pin["allFonts"] = [f for f in fonts
+                           if str(f).split(" ")[0] not in drop
+                           and f not in drop]
+
+    def _clean_plugins(node):
+        if isinstance(node, list):
+            out = []
+            for item in node:
+                text = str(item.get("name") or "") \
+                    if isinstance(item, dict) else str(item)
+                if any(t in text for t in ("Chrome PDF", "Chromium PDF",
+                                           "Microsoft Edge PDF",
+                                           "Edge PDF")):
+                    continue
+                out.append(_clean_plugins(item))
+            return out
+        if isinstance(node, dict):
+            return {k: _clean_plugins(v) for k, v in node.items()}
+        return node
+
+    if "plugins" in pin:
+        pin["plugins"] = _clean_plugins(pin["plugins"])
+    return pin
+
+
 _AVAIL_TRIM = {"windows": 48, "macos": 25, "linux": 0}
 _PLATFORM_FOR_OS = {"windows": "Win32", "macos": "MacIntel",
                     "linux": "Linux x86_64"}
 
 
 def _clamp_window(pin):
-    """Make pin screen/window geometry physically possible (H4).
+    """Deterministic, physically possible pin geometry (F4).
 
-    fpgen draws outerHeight > screen height with screenY pushing
-    the window off-screen (1751x1100 on 1920x1080, y=112), and
-    availHeight varies between draws of one screen. Clamp outer to
-    avail, inner to outer minus chrome, position on-screen, and
-    pin availHeight deterministically per OS. Deterministic
-    geometry also stabilizes the vendor identity seed (screen is
-    a seed input; varying geometry redraws fonts/canvas per launch).
+    availWidth = screen width, availHeight = height - OS trim
+    (Windows taskbar / macOS menu bar), outer <= avail,
+    inner = outer - browser chrome (~80px or the drawn toolbar),
+    position on-screen. Recomputed on every heal so a screen edit
+    never leaves stale availWidth/window behind.
     """
     screen = pin.get("screen")
     if not isinstance(screen, dict):
@@ -147,40 +191,43 @@ def _clamp_window(pin):
     width, height = screen.get("width"), screen.get("height")
     if not width or not height:
         return pin
+    width, height = int(width), int(height)
+    screen["width"], screen["height"] = width, height
     os_name = {"Windows": "windows", "MacOS": "macos",
                "Linux": "linux"}.get(pin.get("os"), "windows")
-    if not screen.get("availWidth") or screen["availWidth"] > width:
-        screen["availWidth"] = width
-    avail_h = screen.get("availHeight")
-    if not avail_h or avail_h > height or avail_h < height - 120:
-        screen["availHeight"] = height - _AVAIL_TRIM[os_name]
+    trim = _AVAIL_TRIM[os_name]
+    screen["availWidth"] = width
+    screen["availHeight"] = max(200, height - trim)
     screen["availLeft"] = 0
-    screen["availTop"] = _AVAIL_TRIM[os_name] \
-        if os_name == "macos" else 0
-    window = pin.get("window")
+    screen["availTop"] = trim if os_name == "macos" else 0
+    if screen.get("colorDepth") not in (24, 30):
+        screen["colorDepth"] = 24
+    screen["pixelDepth"] = screen["colorDepth"]
+    window = pin.setdefault("window", {})
     if isinstance(window, dict):
         avail_w, avail_h = screen["availWidth"], screen["availHeight"]
-        if window.get("outerWidth"):
-            window["outerWidth"] = min(int(window["outerWidth"]), avail_w)
-        if window.get("outerHeight"):
-            window["outerHeight"] = min(int(window["outerHeight"]),
-                                         avail_h)
-        if window.get("innerWidth") and window.get("outerWidth"):
-            window["innerWidth"] = min(int(window["innerWidth"]),
-                                        int(window["outerWidth"]))
-        if window.get("innerHeight") and window.get("outerHeight"):
-            chrome = max(40, int(window["outerHeight"])
-                         - int(window["innerHeight"]))
-            window["innerHeight"] = max(
-                200, int(window["outerHeight"]) - chrome)
-        if window.get("outerWidth"):
-            window["screenX"] = max(0, min(
-                int(window.get("screenX") or 0),
-                width - int(window["outerWidth"])))
-        if window.get("outerHeight"):
-            window["screenY"] = max(0, min(
-                int(window.get("screenY") or 0),
-                avail_h - int(window["outerHeight"])))
+        outer_w = int(window.get("outerWidth") or avail_w)
+        outer_h = int(window.get("outerHeight") or avail_h)
+        # A window drawn for a smaller screen grows with a screen
+        # edit instead of staying stale (F3/F4): if outer was the
+        # full old avail, _heal sets it explicitly; here just clamp.
+        window["outerWidth"] = max(320, min(outer_w, avail_w))
+        window["outerHeight"] = max(240, min(outer_h, avail_h))
+        # Presented Firefox chrome is 86px (outer720 -> inner634
+        # verified live x2); drawn toolbar values do not present.
+        chrome = 86
+        inner_w = int(window.get("innerWidth")
+                      or window["outerWidth"])
+        window["innerWidth"] = max(
+            200, min(inner_w, window["outerWidth"]))
+        window["innerHeight"] = max(
+            200, window["outerHeight"] - chrome)
+        window["screenX"] = max(0, min(
+            int(window.get("screenX") or 0),
+            width - window["outerWidth"]))
+        window["screenY"] = max(0, min(
+            int(window.get("screenY") or 0),
+            avail_h - window["outerHeight"]))
     match = pin.get("matchMedia")
     if isinstance(match, dict) and isinstance(
             match.get("screenQuery"), dict):
@@ -189,33 +236,82 @@ def _clamp_window(pin):
 
 
 def _heal_pin_to_persona(pin, persona):
-    """Align pin screen/cores/platform with the persona (M11).
+    """Align pin with persona edits (F3): screen, cores, colorDepth,
+    viewport, DPR, UA, DNT.
 
-    The validator gates the persona while the browser presents the
-    pin; after a persona edit the two must not contradict. Screen
-    and cores are healed in place (hardware identity otherwise
-    byte-identical); an OS/platform contradiction is NOT healed
-    here -- _is_valid_pin rejects it and the pin redraws.
+    GPU/fonts are NOT healed into the pin: fpgen.yml does not map
+    pin gpu/allFonts to the presented identity (vendor samples GPU
+    + font subset seeded by the pin salt), so writing them would
+    only churn the salt. Display/gate read the sampled presented
+    values (pinned_display_fields); launcher wiring passes
+    camoufox_webgl_config(persona) as webgl_config to apply a
+    persona GPU edit. OS/platform contradiction is not healed --
+    _is_valid_pin rejects it and the pin redraws.
     """
     if not persona:
-        return pin
+        return _clamp_window(pin)
     screen = persona.get("screen") or {}
+    pin_screen = pin.setdefault("screen", {})
+    old_w, old_h = pin_screen.get("width"), pin_screen.get("height")
     if screen.get("width") and screen.get("height"):
-        pin_screen = pin.setdefault("screen", {})
         pin_screen["width"] = int(screen["width"])
         pin_screen["height"] = int(screen["height"])
+        if (old_w, old_h) != (pin_screen["width"],
+                              pin_screen["height"]):
+            # Screen grew/shrank: window follows to full avail
+            # instead of keeping stale dims (F4).
+            window = pin.setdefault("window", {})
+            window.pop("outerWidth", None)
+            window.pop("outerHeight", None)
+            window.pop("innerWidth", None)
+            window.pop("innerHeight", None)
+    if persona.get("color_depth") in (24, 30):
+        pin_screen["colorDepth"] = int(persona["color_depth"])
     cores = persona.get("hardware_concurrency")
-    if cores:
-        pin.setdefault("navigator", {})["hardwareConcurrency"] = int(cores)
+    if isinstance(cores, int) and not isinstance(cores, bool) and cores:
+        pin.setdefault("navigator", {})["hardwareConcurrency"] = \
+            max(2, min(32, cores))
+    viewport = persona.get("viewport") or {}
+    if viewport.get("width") and viewport.get("height"):
+        window = pin.setdefault("window", {})
+        window["innerWidth"] = int(viewport["width"])
+        window["outerWidth"] = int(viewport["width"])
+        # outerHeight derived in clamp from inner+chrome: seed it
+        window["outerHeight"] = int(viewport["height"]) + 86
+    dpr = persona.get("device_pixel_ratio")
+    if isinstance(dpr, (int, float)) and not isinstance(dpr, bool) \
+            and 0.5 <= float(dpr) <= 3:
+        pin.setdefault("window", {})["devicePixelRatio"] = float(dpr)
+    ua = str(persona.get("user_agent") or "")
+    os_name = str(persona.get("os") or "").lower()
+    os_token = {"windows": "Windows", "macos": "Macintosh",
+                "linux": "Linux"}.get(os_name)
+    if "Firefox/" in ua and (not os_token or os_token in ua):
+        nav = pin.setdefault("navigator", {})
+        if nav.get("userAgent") != ua:
+            nav["userAgent"] = ua
+            headers = pin.get("headers")
+            if isinstance(headers, dict) \
+                    and isinstance(headers.get("user-agent"), list):
+                headers["user-agent"] = [ua]
+    try:
+        from src.fingerprint.client_hints import parse_bool
+        dnt = parse_bool(persona.get("do_not_track"))
+    except Exception:
+        dnt = bool(persona.get("do_not_track"))
+    pin.setdefault("navigator", {})["doNotTrack"] = \
+        "1" if dnt else "unspecified"
+    _sanitize_plugins_fonts(pin)
     return _clamp_window(pin)
 
 
 def _is_valid_pin(fingerprint, os_name: str, persona=None) -> bool:
-    """True when ``fingerprint`` is a usable pin for ``os_name``.
+    """True when ``fingerprint`` is a coherent pin for ``os_name``.
 
-    Persona-aware (M11): a pin whose platform contradicts the
-    persona OS is rejected (redraw), not presented verbatim while
-    the validator gates a different device.
+    Strict (F22): sparse/corrupt pins (9999x9999 screen, Apple GPU
+    on Windows, touch>0, headers-UA mismatch, impossible window)
+    are rejected and redrawn instead of presented while the
+    validator gates the persona.
     """
     if not isinstance(fingerprint, dict):
         return False
@@ -233,8 +329,59 @@ def _is_valid_pin(fingerprint, os_name: str, persona=None) -> bool:
                 "linux": "Linux"}[os_name]
     if os_token not in ua:
         return False
+    if nav.get("maxTouchPoints") not in (0, None):
+        return False
+    cores = nav.get("hardwareConcurrency")
+    if cores is not None and (isinstance(cores, bool)
+                              or not isinstance(cores, int)
+                              or not 2 <= cores <= 32):
+        return False
+    headers = fingerprint.get("headers") or {}
+    header_uas = headers.get("user-agent") if isinstance(
+        headers, dict) else None
+    if isinstance(header_uas, list) and header_uas \
+            and ua not in header_uas:
+        return False
     screen = fingerprint.get("screen") or {}
-    return bool(screen.get("width") and screen.get("height"))
+    width, height = screen.get("width"), screen.get("height")
+    if not isinstance(width, int) or not isinstance(height, int):
+        return False
+    if not (800 <= width <= 7680 and 600 <= height <= 4320):
+        return False
+    if not 1.2 <= width / height <= 3.6:
+        return False
+    if screen.get("colorDepth") not in (24, 30, None):
+        return False
+    window = fingerprint.get("window") or {}
+    if isinstance(window, dict):
+        outer_w, outer_h = window.get("outerWidth"), \
+            window.get("outerHeight")
+        inner_w, inner_h = window.get("innerWidth"), \
+            window.get("innerHeight")
+        if outer_w and outer_w > width:
+            return False
+        if outer_h and outer_h > height:
+            return False
+        if inner_w and outer_w and inner_w > outer_w:
+            return False
+        if inner_h and outer_h and inner_h > outer_h:
+            return False
+    gpu = fingerprint.get("gpu") or {}
+    renderer = str(gpu.get("renderer") or "") if isinstance(
+        gpu, dict) else ""
+    if renderer:
+        if os_name == "macos" and any(
+                t in renderer for t in ("NVIDIA", "Adreno",
+                                        "Direct3D")):
+            return False
+        if os_name in ("windows", "linux") and "Apple" in renderer:
+            return False
+        if os_name == "linux" and ("Direct3D" in renderer
+                                   or "Metal" in renderer):
+            return False
+        if os_name == "windows" and "Metal" in renderer:
+            return False
+    return True
 
 
 def draw_identity(os_name: str = "windows", persona: dict = None) -> dict:
@@ -488,26 +635,58 @@ def repin_identity(profile_dir: str, os_name: str = "windows",
     return _refresh_version_and_reload(profile_dir, normalized, fresh)
 
 
+def _presented_gpu_fonts(pin):
+    """(vendor, renderer, fonts) the vendor will actually present.
+
+    fpgen.yml does not map pin gpu/allFonts; launch_options samples
+    GPU + font subset seeded by identity_seed(config, salt(pin)).
+    Recompute that draw so dashboard/gate/health compare the
+    presented device, not pin fiction (F3/F14). (None,None,None)
+    on any failure; callers fall back to pin fields.
+    """
+    try:
+        from camoufox.fingerprints import (
+            _generate_random_font_subset, from_fpgen, identity_salt,
+            identity_seed)
+        from camoufox.webgl import sample_webgl_for_screen
+        config = from_fpgen(copy.deepcopy(pin))
+        salt = identity_salt(pin)
+        seed = identity_seed(config, salt)
+        plat = config.get("navigator.platform") or ""
+        os_key = "mac" if plat == "MacIntel" else \
+            "win" if plat == "Win32" else "lin"
+        os_name = {"mac": "macos", "win": "windows",
+                   "lin": "linux"}[os_key]
+        webgl_fp = sample_webgl_for_screen(
+            os_key, config.get("screen.width"),
+            config.get("screen.height"), seed=seed,
+            cores=config.get("navigator.hardwareConcurrency"))
+        fonts = _generate_random_font_subset(os_name, seed=seed)
+        return (webgl_fp.get("webGl:vendor"),
+                webgl_fp.get("webGl:renderer"), fonts)
+    except Exception as exc:
+        log.debug("[PIN] presented GPU/fonts recompute failed: %s", exc)
+        return None, None, None
+
+
 def pinned_display_fields(profile_dir: str):
     """Flat display fields for the pinned identity, or None if unpinned.
 
-    For the dashboard/persona view (``src/gui/server.py`` integration):
-    merge these over the persona's stored fingerprint fields so what
-    the dashboard shows is the identity the browser actually presents.
-    Geo fields (timezone/locale) are deliberately absent — they stay
-    dynamic and belong to the persona/geoip resolution.
+    Display = applied (F3/F14): cores are the pin value (launcher
+    sets pin_cpu_cores=True; the old host-snap estimate caused
+    permanent false drift), GPU/fonts are the vendor-sampled
+    presented values recomputed from the pin salt. Geo fields stay
+    dynamic and are absent.
     """
     pin = load_pinned_identity(profile_dir)
     if not pin:
         return None
+    pin = _clamp_window(_sanitize_plugins_fonts(copy.deepcopy(pin)))
     nav = pin.get("navigator") or {}
     screen = pin.get("screen") or {}
     fields = {}
     if nav.get("userAgent"):
         ua = nav["userAgent"]
-        # Camoufox rewrites the drawn UA's Firefox major to the
-        # installed binary's at launch (fpgen draws trail releases);
-        # display the UA the browser will actually present.
         try:
             from src.browser.launcher import installed_firefox_version
             installed = installed_firefox_version()
@@ -515,72 +694,147 @@ def pinned_display_fields(profile_dir: str):
             installed = None
         if installed:
             import re
+            full = str(installed[1]) if len(installed) > 1 \
+                and installed[1] else "%d.0" % installed[0]
             ua = re.sub(r"Firefox/\d+(?:\.\d+)*",
-                        "Firefox/%d.0" % installed[0], ua)
+                        "Firefox/%s" % full, ua)
             ua = re.sub(r"rv:\d+(?:\.\d+)*",
                         "rv:%d.0" % installed[0], ua)
         fields["user_agent"] = ua
     if nav.get("platform"):
         fields["platform"] = nav["platform"]
     if nav.get("hardwareConcurrency") is not None:
-        # Presented cores: Camoufox keeps the pin value only when
-        # the host can pin that many cores (pin_cpu_cores on);
-        # otherwise it reports the host count snapped down to a
-        # plausible desktop value (observed pin 8 -> presented 4 on
-        # a 4-core VM). Display the presented estimate so
-        # dashboard = browser; keep the pin value alongside.
         pin_cores = nav["hardwareConcurrency"]
         fields["pinned_hardware_concurrency"] = pin_cores
+        # Presented cores = vendor formula (F14): snap
+        # min(pin, host affinity count) down into plausible counts
+        # (pin_cpu_cores on). Old estimate used os.cpu_count and a
+        # different table -> permanent false drift (pin 6 shown 4,
+        # presented 6); pin alone overstates on small hosts
+        # (pin 16 presented 4 on a 4-core host, verified live).
         try:
-            from camoufox.fingerprints import PLAUSIBLE_CORE_COUNTS
-            plausible = tuple(PLAUSIBLE_CORE_COUNTS)
+            host = len(os.sched_getaffinity(0))
         except Exception:
-            plausible = (2, 4, 6, 8, 12, 16, 20)
-        host = os.cpu_count() or pin_cores
+            host = os.cpu_count() or pin_cores
+        plausible = (4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 28, 32)
         target = min(int(pin_cores), int(host))
         allowed = [c for c in plausible if c <= target]
-        fields["hardware_concurrency"] = (
-            allowed[-1] if allowed else plausible[0])
+        fields["hardware_concurrency"] = \
+            allowed[-1] if allowed else plausible[0]
     fields["touch_points"] = 0
+    fields["do_not_track"] = nav.get("doNotTrack") == "1"
     if screen.get("width") and screen.get("height"):
         fields["screen"] = {"width": screen["width"],
                             "height": screen["height"]}
+        fields["screen_avail"] = {
+            "width": screen.get("availWidth") or screen["width"],
+            "height": screen.get("availHeight") or screen["height"]}
     if screen.get("colorDepth") is not None:
         fields["color_depth"] = screen["colorDepth"]
-    # Phase 2 / A6: GPU + viewport from the pin too — these rows
-    # previously showed persona values the browser never presented.
+    vendor, renderer, fonts = _presented_gpu_fonts(pin)
     gpu = pin.get("gpu") or {}
-    if gpu.get("vendor"):
-        fields["webgl_vendor"] = gpu["vendor"]
-    if gpu.get("renderer"):
-        fields["webgl_renderer"] = str(gpu["renderer"]).removesuffix(
-            ", or similar").strip()
+    fields["webgl_vendor"] = vendor or gpu.get("vendor")
+    if renderer:
+        renderer = str(renderer).removesuffix(", or similar").strip()
+    fields["webgl_renderer"] = renderer or (
+        str(gpu["renderer"]).removesuffix(", or similar").strip()
+        if gpu.get("renderer") else None)
+    if fields["webgl_vendor"] is None:
+        del fields["webgl_vendor"]
+    if fields["webgl_renderer"] is None:
+        del fields["webgl_renderer"]
     window = pin.get("window") or {}
-    # Viewport is the INNER size (H4/M11: outer dims were labelled
-    # viewport and could exceed the screen). Outer stays available
-    # under its own name; both are clamped to possible geometry.
-    clamped = _clamp_window(copy.deepcopy(pin))
-    cwindow = clamped.get("window") or {}
-    if cwindow.get("innerWidth") and cwindow.get("innerHeight"):
-        fields["viewport"] = {"width": cwindow["innerWidth"],
-                              "height": cwindow["innerHeight"]}
-    elif cwindow.get("outerWidth") and cwindow.get("outerHeight"):
-        fields["viewport"] = {"width": cwindow["outerWidth"],
-                              "height": cwindow["outerHeight"]}
-    if cwindow.get("outerWidth") and cwindow.get("outerHeight"):
-        fields["window_outer"] = {"width": cwindow["outerWidth"],
-                                  "height": cwindow["outerHeight"]}
-    if screen.get("availWidth") and screen.get("availHeight"):
-        fields["screen_avail"] = {"width": screen["availWidth"],
-                                  "height": screen["availHeight"]}
-    # Fields the pin governs but does not enumerate: presented
-    # values are derived from the pin salt at launch (fonts,
-    # voices, canvas/audio seeds); Firefox has no deviceMemory.
-    # The dashboard labels these instead of showing persona fiction.
+    if window.get("innerWidth") and window.get("innerHeight"):
+        fields["viewport"] = {"width": window["innerWidth"],
+                              "height": window["innerHeight"]}
+    if window.get("outerWidth") and window.get("outerHeight"):
+        fields["window_outer"] = {"width": window["outerWidth"],
+                                  "height": window["outerHeight"]}
+    # fpgen.yml does not map DPR; presented DPR is 1 on Camoufox
+    # regardless of the drawn pin value (F14/F17).
+    fields["device_pixel_ratio"] = 1
+    plugins = pin.get("plugins")
+    if isinstance(plugins, dict) and isinstance(
+            plugins.get("plugins"), list):
+        fields["plugins"] = [
+            str(x.get("name") or x) if isinstance(x, dict) else str(x)
+            for x in plugins["plugins"]]
     fields["device_memory"] = None
-    fields["fonts"] = None
+    fields["fonts"] = fonts
     fields["canvas_seed"] = None
     return fields or None
+
+
+def pin_gate_persona(persona: dict, profile_dir: str = None,
+                     pin: dict = None) -> dict:
+    """Persona merged with presented pin fields, for the gate (F3).
+
+    Launcher wiring (one line, after ensure_pinned_identity):
+    ``enforce_launch_gate(pin_gate_persona(effective, user_data_dir))``
+    instead of gating the stored persona. Geo/mode fields come
+    from ``persona`` (pass the effective copy); hardware identity
+    comes from the pin display. None display fields never erase
+    persona values the validator needs (device_memory/canvas_seed).
+    """
+    merged = copy.deepcopy(persona or {})
+    if pin is not None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            save_pinned_identity(tmp, pin)
+            display = pinned_display_fields(tmp) or {}
+    elif profile_dir:
+        display = pinned_display_fields(profile_dir) or {}
+    else:
+        display = {}
+    for key in ("user_agent", "platform", "hardware_concurrency",
+                "touch_points", "screen", "color_depth",
+                "webgl_vendor", "webgl_renderer", "viewport",
+                "device_pixel_ratio", "fonts"):
+        if display.get(key) is not None:
+            merged[key] = display[key]
+    return merged
+
+
+def camoufox_webgl_config(persona: dict):
+    """Recorded (vendor, renderer) pair for the persona GPU, or None.
+
+    Launcher wiring: pass as ``webgl_config=`` to Camoufox launch
+    kwargs so a persona GPU edit is applied instead of the
+    salt-sampled GPU (F3). None when the persona model has no
+    recorded Firefox pair on this OS (sampled GPU then presents
+    and display shows it truthfully).
+    """
+    try:
+        from camoufox.webgl import firefox_gpus
+    except Exception:
+        return None
+    os_key = {"windows": "win", "macos": "mac",
+              "linux": "lin"}.get(
+                  str((persona or {}).get("os") or "").lower())
+    if not os_key:
+        return None
+    want_vendor = str(persona.get("webgl_vendor") or "")
+    want_renderer = str(persona.get("webgl_renderer") or "")
+    if not want_renderer:
+        return None
+    try:
+        pairs = firefox_gpus(os_key)
+    except Exception:
+        return None
+    if (want_vendor, want_renderer) in pairs:
+        return want_vendor, want_renderer
+    # Match by GPU model token inside recorded renderer strings.
+    import re
+    model = re.sub(r"^ANGLE \([^,]+,\s*(ANGLE Metal Renderer:\s*)?",
+                   "", want_renderer)
+    model = re.sub(r"( Direct3D11.*|, OpenGL.*|, Unspecified.*|"
+                   r"/PCIe/SSE2|\))$", "", model).strip()
+    if not model:
+        return None
+    for vendor, renderer in sorted(pairs):
+        if model in renderer:
+            return vendor, renderer
+    return None
 
 
 def regenerate_fingerprint_fields(persona: dict, profile_dir: str = None,
@@ -640,7 +894,53 @@ def regenerate_fingerprint_fields(persona: dict, profile_dir: str = None,
             if screen:
                 fields["viewport"] = {
                     "width": screen["width"],
-                    "height": max(400, screen["height"] - 80),
+                    "height": max(400, screen["height"] - 86),
                 }
     # Belt-and-braces: regeneration never persists None identity.
     return {k: v for k, v in fields.items() if v is not None}
+
+
+def pin_health_expected(persona: dict, profile_dir: str) -> dict:
+    """Expected presented identity for Camoufox health (F14).
+
+    Launcher wiring: _identity_health compares observed against
+    this (GPU/fonts/DPR/viewport/avail/colorDepth + effective
+    locale/timezone/languages) instead of UA/platform/screen/
+    cores only, and random_fingerprint passes its drawn pin via
+    pin_gate_persona(persona, pin=drawn) to gate the drawn
+    identity instead of comparing nothing.
+    """
+    display = pinned_display_fields(profile_dir) or {}
+    try:
+        from src.fingerprint.effective import (
+            is_effective_persona, resolve_effective_persona)
+        eff = persona if is_effective_persona(persona) else \
+            resolve_effective_persona(persona)
+    except Exception:
+        eff = persona or {}
+    screen = display.get("screen") or {}
+    avail = display.get("screen_avail") or {}
+    viewport = display.get("viewport") or {}
+    return {
+        "userAgent": display.get("user_agent"),
+        "platform": display.get("platform"),
+        "hardwareConcurrency": display.get("hardware_concurrency"),
+        "maxTouchPoints": 0,
+        "screenWidth": screen.get("width"),
+        "screenHeight": screen.get("height"),
+        "screenAvailWidth": avail.get("width"),
+        "screenAvailHeight": avail.get("height"),
+        "colorDepth": display.get("color_depth"),
+        "devicePixelRatio": display.get("device_pixel_ratio"),
+        "innerWidth": viewport.get("width"),
+        "innerHeight": viewport.get("height"),
+        "webglVendor": display.get("webgl_vendor"),
+        "webglRenderer": display.get("webgl_renderer"),
+        "fonts": display.get("fonts"),
+        "language": eff.get("locale"),
+        "languages": eff.get("languages"),
+        "timezone": None if eff.get("_timezone_real")
+                    else eff.get("timezone"),
+        "doNotTrack": "1" if display.get("do_not_track")
+                      else "unspecified",
+    }

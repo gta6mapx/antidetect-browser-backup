@@ -11,7 +11,8 @@
       if (t === "light") document.documentElement.setAttribute("data-theme", "light");
     } catch (e) {}
   </script>
-  <link rel="stylesheet" href="style.css?v=20261213e">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 100 100%27%3E%3Ctext y=%27.9em%27 font-size=%2790%27%3E%E2%97%86%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css?v=20261215a">
 </head>
 <body>
   <div class="ps-shell">
@@ -562,6 +563,15 @@
                 <p class="ps-hint">Agent click/type/scroll and the Camoufox cursor follow this switch.</p>
               </div>
               <div class="ps-field">
+                <label class="ps-flabel" for="np-dns-mode">DNS resolution</label>
+                <select class="ps-in" id="np-dns-mode">
+                  <option value="auto">Auto — country-matched DoH through proxy (recommended)</option>
+                  <option value="doh">DoH through proxy (always)</option>
+                  <option value="proxy">Proxy provider's resolver</option>
+                </select>
+                <p class="ps-hint">Auto/DoH: hostnames resolve via a DoH provider matching the proxy country, inside the local relay — the proxy provider's resolver never sees visited sites (fixes DNS country mismatch). No proxy = no interception.</p>
+              </div>
+              <div class="ps-field">
                 <label class="ps-flabel">Startup</label>
                 <label class="ps-toggle-row"><span>Restore tabs from last session</span><button type="button" class="ps-toggle on" id="np-restore-tabs" role="switch" aria-checked="true"><span class="ps-knob"></span></button></label>
                 <p class="ps-hint">Off = only the Platform tab URLs open on launch.</p>
@@ -660,8 +670,8 @@
               <button type="button" class="ps-os-pill" data-val="windows" title="Windows">🪟</button>
               <button type="button" class="ps-os-pill" data-val="macos" title="macOS">🍎</button>
               <button type="button" class="ps-os-pill" data-val="linux" title="Linux">🐧</button>
-              <button type="button" class="ps-os-pill" data-val="android" title="Android">🤖</button>
-              <button type="button" class="ps-os-pill" data-val="ios" title="iOS">📱</button>
+              <button type="button" class="ps-os-pill" data-val="android" title="Android (not supported yet)" disabled>🤖</button>
+              <button type="button" class="ps-os-pill" data-val="ios" title="iOS (not supported yet)" disabled>📱</button>
             </div>
           </div>
           <div class="ps-field">
@@ -1008,6 +1018,15 @@
             </div>
             <p class="ps-hint" data-scope-for="bsettings_mode">Stored for AdsPower parity — per-profile settings apply; no global browser-settings store exists yet.</p>
           </div>
+          <div class="ps-field">
+            <label class="ps-flabel" for="edit-dns-mode">DNS resolution</label>
+            <select class="ps-in" id="edit-dns-mode">
+              <option value="auto">Auto — country-matched DoH through proxy (recommended)</option>
+              <option value="doh">DoH through proxy (always)</option>
+              <option value="proxy">Proxy provider's resolver</option>
+            </select>
+            <p class="ps-hint">Auto/DoH: hostnames resolve via a DoH provider matching the proxy country, inside the local relay — the proxy provider's resolver never sees visited sites (fixes DNS country mismatch). No proxy = no interception.</p>
+              </div>
           <div class="ps-field">
             <label class="ps-flabel">Startup</label>
             <label class="ps-toggle-row"><span>Restore tabs from last session</span><button type="button" class="ps-toggle on" id="edit-restore-tabs" role="switch" aria-checked="true"><span class="ps-knob"></span></button></label>
@@ -1781,8 +1800,23 @@
           </select>
         </div>
         <div class="ps-field">
+          <label for="pref-dns-mode">Default DNS resolution (new profiles)</label>
+          <select class="ps-in" id="pref-dns-mode">
+            <option value="auto">Auto — country-matched DoH through proxy</option>
+            <option value="doh">DoH through proxy (always)</option>
+            <option value="proxy">Proxy provider's resolver</option>
+          </select>
+        </div>
+        <div class="ps-field">
           <label for="pref-startup-urls">Default startup URLs (one per line)</label>
           <textarea class="ps-in" id="pref-startup-urls" rows="3" placeholder="https://google.com"></textarea>
+        </div>
+        <div class="ps-field" id="pref-agent-fields">
+          <label for="pref-agent-upload-dirs">Agent upload folders (admin, one per line; blank = Pictures/Videos)</label>
+          <textarea class="ps-in" id="pref-agent-upload-dirs" rows="2" placeholder="C:\Users\you\Downloads"></textarea>
+          <label for="pref-agent-upload-exts">Agent upload extensions (admin, comma list; blank = media/pdf)</label>
+          <input class="ps-in" id="pref-agent-upload-exts" placeholder="png,jpg,pdf,txt">
+          <label><input type="checkbox" id="pref-agent-allow-private"> Allow agents to open private/loopback URLs (admin, warning: weakens agent guard)</label>
         </div>
         <div class="ps-modal-foot">
           <button type="submit" class="ps-btn primary">Save</button>
@@ -1929,6 +1963,6 @@
 
   <div id="toasts" class="ps-toasts" aria-live="polite"></div>
 
-  <script src="app.js?v=20261213e" defer></script>
+  <script src="app.js?v=20261215a" defer></script>
 </body>
 </html>

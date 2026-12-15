@@ -584,6 +584,13 @@ def _create_backup_locked(name, persona, kind, password, now):
         clean_persona.pop("cookie_json", None)
     if persona.get("proxy_secret_unreadable"):
         stripped.append("proxy_secret_unreadable")
+    if persona.get("fingerprint_unreadable"):
+        # L6-06: the identity blob could not be read; the archive
+        # carries the session dir but NOT a faithful identity.
+        # List it (like proxy_secret_unreadable) and flag the
+        # manifest so restore warns instead of silently
+        # fabricating a fresh windows identity.
+        stripped.append("fingerprint_unreadable")
     if not encrypted:
         # M5: strip arbitrary secret-shaped persona keys from a
         # plain archive (fixed denylist missed tokens stashed in
@@ -646,6 +653,8 @@ def _create_backup_locked(name, persona, kind, password, now):
         "excluded_truncated": max(0, len(excluded) - 2000),
         "excluded_count": len(excluded),
         "persona": clean_persona, "pin": pin,
+        "fingerprint_unreadable": bool(
+            persona.get("fingerprint_unreadable")),
     }
     import tempfile as _tempfile
     _fd_partial, partial = _tempfile.mkstemp(
@@ -699,6 +708,8 @@ def _create_backup_locked(name, persona, kind, password, now):
                 manifest["contains_pending_cookies"],
             "excluded_count": manifest["excluded_count"],
             "secrets_stripped": stripped,
+            "fingerprint_unreadable": bool(
+                persona.get("fingerprint_unreadable")),
             "totp_carried": False,
             "size_bytes": os.path.getsize(final_path)}
     _write_sidecar(final_path, info)
@@ -862,15 +873,19 @@ def run_due_backups(profile_manager, running_fn=None, password=None,
 # ----------------------------------------------------------------------
 
 def _fresh_name(profile_manager, base):
-    candidate = base + "-restored"
+    # L6-23: a 100-char profile name + "-restored" overflowed the
+    # name limit and auto-restore always failed. Truncate base.
+    max_len = getattr(_paths, "PROFILE_NAME_MAX_LEN", 100)
     counter = 1
     while True:
+        suffix = "-restored" if counter == 1 else \
+            "-restored-%d" % counter
+        candidate = base[:max_len - len(suffix)].rstrip(" .-") + suffix
         try:
             profile_manager.get(candidate)
         except KeyError:
             return candidate
         counter += 1
-        candidate = "%s-restored-%d" % (base, counter)
 
 
 def restore_backup(backup_path, profile_manager, proxy_manager=None,
@@ -1004,8 +1019,18 @@ def _restore_locked(zf, manifest, persona, original, name, target_dir,
             except Exception:
                 pass
         raise
+    _fp_unreadable = bool(
+        manifest.get("fingerprint_unreadable")
+        or "fingerprint_unreadable" in (
+            manifest.get("secrets_stripped") or []))
     return {"profile": name, "restored_from": original,
             "encrypted": encrypted,
+            "fingerprint_unreadable": _fp_unreadable,
+            "identity_warning": (
+                "the source profile's fingerprint data was "
+                "unreadable at backup time; the restored profile "
+                "has a regenerated identity, NOT the original"
+                if _fp_unreadable else None),
             "secrets_stripped": manifest.get("secrets_stripped") or [],
             "contains_pending_cookies": bool(
                 persona.get("cookie_json")),
@@ -1048,10 +1073,6 @@ def _extract_data(zf, target_dir):
             os.utime(dest, (_dt.timestamp(), _dt.timestamp()))
         except (OSError, ValueError, OverflowError):
             pass
-
-
-def _register_proxy(proxy, proxy_manager, profile_name):
-    return _register_proxy_ex(proxy, proxy_manager, profile_name)[0]
 
 
 def _register_proxy_ex(proxy, proxy_manager, profile_name):

@@ -69,11 +69,74 @@ def _norm_os(value: Optional[str], ua: str = "") -> str:
 
 
 def _parse_resolution(value) -> tuple:
+    # L6-18: dict/list screen shapes ({width,height}, [w,h]) used
+    # to fall through to the 1920x1080 default silently.
+    if isinstance(value, dict):
+        try:
+            w = int(value.get("width") or value.get("w"))
+            h = int(value.get("height") or value.get("h"))
+            if w > 0 and h > 0:
+                return w, h
+        except (TypeError, ValueError):
+            pass
+        return 1920, 1080
+    if isinstance(value, (list, tuple)) and len(value) >= 2:
+        try:
+            w, h = int(value[0]), int(value[1])
+            if w > 0 and h > 0:
+                return w, h
+        except (TypeError, ValueError):
+            pass
+        return 1920, 1080
     try:
         w, h = (int(x) for x in str(value).lower().replace(" ", "").split("x")[:2])
         return w, h
     except (ValueError, AttributeError):
         return 1920, 1080
+
+
+def _resolution_parseable(value) -> bool:
+    if isinstance(value, dict):
+        return bool(value.get("width") or value.get("w")) and \
+            bool(value.get("height") or value.get("h"))
+    if isinstance(value, (list, tuple)):
+        return len(value) >= 2
+    return bool(value) and "x" in str(value).lower()
+
+
+def _parse_proxy_url(text):
+    """Parse 'socks5://user:pass@host:port' style proxy strings."""
+    from urllib.parse import unquote, urlsplit
+    text = str(text or "").strip()
+    if not text or text.lower() in ("no_proxy", "none", "direct"):
+        return None
+    if "://" not in text:
+        from src.proxy.bulk_tools import parse_proxy_lines
+        parsed, _bad = parse_proxy_lines(text)
+        if not parsed:
+            return None
+        p = parsed[0]
+        return {"host": p["host"], "port": p["port"],
+                "type": p.get("type") or "http",
+                "server": "%s://%s:%s" % (
+                    p.get("type") or "http", p["host"], p["port"]),
+                "username": p.get("username"),
+                "password": p.get("password"), "country": None}
+    parts = urlsplit(text)
+    ptype = (parts.scheme or "http").lower()
+    if ptype not in ("http", "https", "socks5", "socks4"):
+        return None
+    if not parts.hostname:
+        return None
+    return {"host": parts.hostname, "port": parts.port or "",
+            "type": ptype,
+            "server": "%s://%s:%s" % (ptype, parts.hostname,
+                                      parts.port or ""),
+            "username": unquote(parts.username)
+            if parts.username else None,
+            "password": unquote(parts.password)
+            if parts.password else None,
+            "country": None}
 
 
 def _parse_proxy(d: dict) -> Optional[dict]:
@@ -85,13 +148,23 @@ def _parse_proxy(d: dict) -> Optional[dict]:
     present, and IPv6 hosts survive. Returns ``{host, port, type,
     username, password, country}`` or None for direct/no proxy.
     """
-    px = _first(d, "proxy", "proxyConfig", "user_proxy_config", default=None)
+    px = _first(d, "proxy", "proxyConfig", "user_proxy_config",
+                "proxy_url", "proxyUrl", default=None)
+    if isinstance(px, str):
+        # L6-18: "proxy": "socks5://host:port" used to become a
+        # DIRECT profile with no issue recorded (IP-leak class).
+        return _parse_proxy_url(px)
     if not isinstance(px, dict):
         # Flat AdsPower fields at top level.
         if _first(d, "proxy_host", "proxy_ip"):
             px = d
         else:
             return None
+    _nested_url = _first(px, "server", "url", "proxy_url")
+    if isinstance(_nested_url, str) and "://" in _nested_url \
+            and not _first(px, "host", "ip", "proxy_host", "addr",
+                           "proxy_ip"):
+        return _parse_proxy_url(_nested_url)
     soft = str(_first(px, "proxy_soft", default="") or "").lower()
     mode = str(_first(px, "mode", "type", "proxy_type",
                       default="") or "").lower()
@@ -246,9 +319,14 @@ def profile_from_export(d: dict, profile_manager: ProfileManager = None,
         issues.append("os 'android' is not supported; imported as 'linux'")
     os_name = _OS_MAP.get(os_raw, "windows")
 
-    sw, sh = _parse_resolution(_first(
+    _raw_resolution = _first(
         d, "navigator.resolution", "screen_resolution", "resolution",
-        "screen", "fingerprint_config.screen_resolution", default=""))
+        "screen", "fingerprint_config.screen_resolution", default="")
+    sw, sh = _parse_resolution(_raw_resolution)
+    if _raw_resolution and not _resolution_parseable(_raw_resolution):
+        issues.append(
+            "screen resolution not recognised; default "
+            "1920x1080 used")
     overrides = {
         "screen": {"width": sw, "height": sh},
         "viewport": {"width": sw, "height": max(400, sh - _CHROME_HEIGHT)},
@@ -379,6 +457,23 @@ def profile_from_export(d: dict, profile_manager: ProfileManager = None,
     if parsed_proxy and not proxy_dict:
         issues.append("proxy host found but port missing/invalid; "
                       "imported as direct")
+    elif not parsed_proxy:
+        _raw_proxy = _first(
+            d, "proxy", "proxyConfig", "user_proxy_config",
+            "proxy_url", "proxyUrl", "proxy_host", "proxy_ip",
+            default=None)
+        _direct = str(_raw_proxy).lower() in (
+            "no_proxy", "none", "direct") or (
+            isinstance(_raw_proxy, dict) and str(
+                _first(_raw_proxy, "proxy_soft", "mode", "type",
+                       "proxy_type", default="") or "").lower()
+            in ("no_proxy", "none", "direct"))
+        if _raw_proxy not in (None, "", {}, []) and not _direct:
+            # L6-18: an unmapped proxy shape must never silently
+            # become a direct profile.
+            issues.append(
+                "proxy present but in an unrecognised shape; "
+                "imported as direct - check the source export")
     _proxy_created_name = None
     if proxy_dict:
         from src.proxy.bulk_tools import identity_hash
@@ -421,9 +516,11 @@ def profile_from_export(d: dict, profile_manager: ProfileManager = None,
                 "with a different existing proxy; imported direct")
             proxy_dict = None
 
+    _group_created = None
     if group:
         try:
             pm.create_group(str(group))
+            _group_created = str(group)
         except ValueError:
             pass
     try:
@@ -434,6 +531,12 @@ def profile_from_export(d: dict, profile_manager: ProfileManager = None,
         if _proxy_created_name:
             try:
                 pxm.delete(_proxy_created_name)
+            except Exception:
+                pass
+        if _group_created:
+            try:
+                if not pm.list_by_group(_group_created):
+                    pm.delete_group(_group_created)
             except Exception:
                 pass
         raise

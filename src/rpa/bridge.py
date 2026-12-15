@@ -90,7 +90,8 @@ def activity_to_step(activity_name, params=None):
     # Self-healing / humanize authoring surface (F7/M2): these used to
     # be unreachable from the builder/import path.
     for key in ("fallbacks", "heal_hints", "promote_repairs", "humanize",
-                "step_id", "label", "on_error", "max_retries"):
+                "step_id", "label", "on_error", "max_retries",
+                "optional", "allow_empty"):
         if key in params:
             step[key] = params[key]
     _validate_activity_step(step, 1)
@@ -108,7 +109,7 @@ _STEP_KEYS = frozenset({
     "file", "attribute", "key", "action", "checked", "humanize",
     "fallbacks", "heal_hints", "promote_repairs", "step_id", "label",
     "on_error", "max_retries", "submit_fallbacks", "wait_fallbacks",
-    "submit_heal_hints", "wait_heal_hints",
+    "submit_heal_hints", "wait_heal_hints", "optional", "allow_empty",
 })
 
 
@@ -147,6 +148,33 @@ def _validate_activity_step(raw, index):
             "accept", "dismiss"):
         raise ValueError(
             "step %d (dialog) action must be accept|dismiss" % index)
+    if stype == "goto" and raw.get("url"):
+        from urllib.parse import urlparse
+        _scheme = urlparse(str(raw["url"])).scheme.lower()
+        if str(raw["url"]).strip().lower() != "about:blank" \
+                and _scheme and _scheme not in ("http", "https"):
+            raise ValueError(
+                "step %d: goto url scheme %r refused"
+                % (index, _scheme))
+    for _bk in ("checked", "humanize", "promote_repairs",
+                "optional", "allow_empty"):
+        if _bk in raw and raw[_bk] is not None:
+            _v = raw[_bk]
+            if isinstance(_v, str):
+                _lv = _v.strip().lower()
+                if _lv in ("true", "yes", "1", "on"):
+                    raw[_bk] = True
+                elif _lv in ("false", "no", "0", "off", ""):
+                    raw[_bk] = False
+                else:
+                    raise ValueError(
+                        "step %d: %s must be a boolean" % (index, _bk))
+            elif not isinstance(_v, bool):
+                raise ValueError(
+                    "step %d: %s must be a boolean" % (index, _bk))
+    if raw.get("fallbacks") is not None and not isinstance(
+            raw["fallbacks"], list):
+        raise ValueError("step %d: fallbacks must be a list" % index)
     if raw.get("on_error") not in (None, "fail", "retry", "ask"):
         raise ValueError("step %d: unknown on_error %r"
                          % (index, raw.get("on_error")))
@@ -169,6 +197,7 @@ def steps_to_recipe(name, steps, description="", base_url=None):
         raise ValueError("workflow needs at least one step")
     flow = []
     derived_base = base_url or ""
+    _seen_ids = set()
     for i, raw in enumerate(steps):
         if not isinstance(raw, dict):
             raise ValueError("step %d is not an object" % (i + 1))
@@ -185,6 +214,10 @@ def steps_to_recipe(name, steps, description="", base_url=None):
         step.setdefault("label", "%s %s" % (
             stype, raw.get("selector") or raw.get("url") or ""))
         step.setdefault("url", raw.get("url") or "")
+        if step["step_id"] in _seen_ids:
+            raise ValueError(
+                "duplicate step_id %r" % step["step_id"])
+        _seen_ids.add(step["step_id"])
         flow.append(step)
     return {
         "name": name,

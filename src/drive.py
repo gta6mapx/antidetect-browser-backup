@@ -196,6 +196,24 @@ def profile_seed(name) -> int:
     return int(digest[:8], 16)
 
 
+def _assess_persona(persona):
+    """Effective persona merged with pin display for assess_probe."""
+    try:
+        from src.fingerprint.effective import resolve_effective_persona
+        eff = resolve_effective_persona(persona)
+    except Exception:
+        eff = dict(persona or {})
+    try:
+        from src import paths as _paths
+        from src.fingerprints.pinned import pin_gate_persona
+        if eff.get("name"):
+            eff = pin_gate_persona(
+                eff, _paths.profile_dir(eff["name"]))
+    except Exception:
+        pass
+    return eff
+
+
 class DriveSession:
     """One agent-controlled browser, owned by its dedicated thread."""
 
@@ -209,7 +227,13 @@ class DriveSession:
         if humanize is None:
             humanize = persona.get("humanize", True)
         self.humanize = bool(humanize)
-        self._seed_base = profile_seed(self.name)
+        # Lane8 L1: per-session variation — deterministic per
+        # profile+session, not identical motor patterns every
+        # session (a cross-session fingerprint).
+        import secrets as _secrets
+        self._session_salt = _secrets.token_hex(8)
+        self._seed_base = profile_seed(
+            "%s:%s" % (self.name, self._session_salt))
         self._action_counter = 0
         self._queue: queue.Queue = queue.Queue(maxsize=16)
         self._ready = threading.Event()
@@ -251,6 +275,7 @@ class DriveSession:
         visible (blocking reopen) until the thread exits.
         """
         self._started = True
+        self._thread_started = True
         self._thread.start()
         if not self._ready.wait(timeout=timeout):
             self._abandoned = True
@@ -271,7 +296,9 @@ class DriveSession:
         # browser still closing must block reopen (double-launch
         # on the same profile dir), so _closed alone never flips
         # this while teardown is in flight.
-        return self._thread.is_alive()
+        return self._thread.is_alive() or (
+            self._started and not self._closed
+            and self._launch_error is None)
 
     def status(self) -> dict:
         """Honest session status for dashboard/status surfaces."""
@@ -482,7 +509,71 @@ class DriveSession:
                 return bool(getattr(page, "closed", False))
         return False
 
+    def _install_private_route_guard(self):
+        """Lane7 F2: request-level interception.
+
+        Landed-URL checks cannot stop async eval fetch/iframe/
+        timer/window.open reaching private hosts between commands.
+        A context route aborts every request to a private host
+        (unless ANTIDETECT_AGENT_ALLOW_PRIVATE / settings allow).
+        Eval itself stays full — only its network reach is bounded.
+        """
+        try:
+            from src.agent_guard import _allow_private, is_private_host
+            if _allow_private():
+                return
+            context = getattr(self._launched, "browser", None)
+            if context is None or not hasattr(context, "route"):
+                return
+            def _handler(route):
+                try:
+                    url = route.request.url
+                    host = urlsplit(url).hostname or ""
+                    scheme = urlsplit(url).scheme.lower()
+                    if scheme in ("http", "https", "ws", "wss") \
+                            and is_private_host(host):
+                        print("[DRIVE] '%s': blocked request to "
+                              "private host %s" % (self.name, host),
+                              flush=True)
+                        route.abort("blockedbyclient")
+                        return
+                except Exception:
+                    pass
+                try:
+                    route.continue_()
+                except Exception:
+                    pass
+            context.route("**/*", _handler)
+            self._route_guard_installed = True
+        except Exception as exc:
+            print("[DRIVE] '%s': private-route guard install "
+                  "failed: %s" % (self.name, exc), flush=True)
+
     def _run(self):
+        # F12: finally teardown — an owner-thread exception must
+        # never orphan the browser with _closed False.
+        try:
+            self._run_inner()
+        except Exception as exc:
+            print("[DRIVE] '%s': owner thread crashed: %s: %s; "
+                  "closing browser"
+                  % (self.name, type(exc).__name__, exc), flush=True)
+            self.close_reason = self.close_reason or \
+                "drive owner error: %s" % exc
+            if self._launch_error is None and self._launched is None:
+                self._launch_error = str(exc)[:500]
+            self._ready.set()
+        finally:
+            if self._launched is not None and not self._closed:
+                self._close_pending = True
+                try:
+                    self._launched.close()
+                except Exception:
+                    pass
+                self._closed = True
+                self._close_pending = False
+
+    def _run_inner(self):
         try:
             self._launched = self._launch_fn(self._persona)
         except Exception as exc:  # launch failed: report via start()
@@ -490,6 +581,7 @@ class DriveSession:
             self._closed = True
             self._ready.set()
             return
+        self._install_private_route_guard()
         if self._abandoned:
             # D10: start() timed out while launching — close the
             # browser immediately, never serve commands.
@@ -534,7 +626,12 @@ class DriveSession:
                 self._launched, "proxy_status", None)
             self.proxy_error = getattr(
                 self._launched, "proxy_error", None)
-            verdict = relay_watchdog.poll(relay)
+            try:
+                verdict = relay_watchdog.poll(relay)
+            except Exception as exc:
+                print("[DRIVE] '%s': relay watchdog poll failed: %s"
+                      % (self.name, exc), flush=True)
+                return False
             if verdict == "suspect" and not relay_suspect_logged:
                 relay_suspect_logged = True
                 print("[RELAY] drive '%s': relay not alive %s; "
@@ -574,7 +671,13 @@ class DriveSession:
                 continue
             if item is None:
                 break
-            if self._browser_dead() and item[0].get("action") != "close":
+            try:
+                _dead_now = self._browser_dead()
+            except Exception as exc:
+                print("[DRIVE] '%s': browser-dead probe failed: %s"
+                      % (self.name, exc), flush=True)
+                _dead_now = False
+            if _dead_now and item[0].get("action") != "close":
                 self._dead = True
                 if not self.close_reason:
                     self.close_reason = (
@@ -608,7 +711,11 @@ class DriveSession:
                 result = {"ok": False,
                           "error": "%s: %s" % (type(exc).__name__, exc)}
             if result.get("ok") and action != "close":
-                self._attach_challenge(result)
+                try:
+                    self._attach_challenge(result)
+                except Exception as exc:
+                    print("[DRIVE] '%s': challenge attach failed: "
+                          "%s" % (self.name, exc), flush=True)
             # Upstream-death surfacing on every result (B3).
             self.proxy_status = getattr(
                 self._launched, "proxy_status", None)
@@ -637,9 +744,14 @@ class DriveSession:
         # H3: closed only after teardown actually returns.
         self._close_pending = True
         try:
-            self._launched.close()
-        except Exception:
-            pass
+            if self._launched.close() is False:
+                self.close_reason = self.close_reason or \
+                    "browser exit unconfirmed"
+                print("[DRIVE] '%s': close unconfirmed"
+                      % self.name, flush=True)
+        except Exception as exc:
+            print("[DRIVE] '%s': close raised %s"
+                  % (self.name, exc), flush=True)
         self._closed = True
         self._close_pending = False
 
@@ -1240,11 +1352,23 @@ class DriveSession:
             if context is not None and hasattr(context, "new_page"):
                 probe_page = context.new_page()
                 try:
-                    probe_page.goto("about:blank",
-                                    wait_until="domcontentloaded",
-                                    timeout=timeout)
+                    # Lane3: probe on an https origin (about:blank
+                    # reads differ: DNT/languages/WebGL secure-
+                    # context surface). Fall back to about:blank
+                    # when the https origin is unreachable.
+                    try:
+                        probe_page.goto(
+                            "https://example.com/",
+                            wait_until="domcontentloaded",
+                            timeout=min(timeout, 15000))
+                        probe_tab = "background-https"
+                    except Exception:
+                        probe_page.goto(
+                            "about:blank",
+                            wait_until="domcontentloaded",
+                            timeout=timeout)
+                        probe_tab = "background"
                     probe = probe_page.evaluate(PROBE_JS)
-                    probe_tab = "background"
                 finally:
                     try:
                         probe_page.close()
@@ -1255,7 +1379,9 @@ class DriveSession:
             if not isinstance(probe, dict):
                 return {"ok": False,
                         "error": "fingerprint probe returned no data"}
-            verdict = assess_probe(probe, self._persona)
+            # Lane3: assess against effective persona + pin display.
+            verdict = assess_probe(
+                probe, _assess_persona(self._persona))
             return {"ok": True, "url": page.url, "probe_tab": probe_tab,
                     **verdict}
         if action == "request_human":
@@ -1316,7 +1442,8 @@ class DriveRegistry:
         with self._lock:
             # L10: prune sessions whose owner thread has exited.
             for key in [k for k, s in self._sessions.items()
-                        if s._started and not s._thread.is_alive()]:
+                        if getattr(s, "_thread_started", False)
+                        and not s._thread.is_alive()]:
                 self._sessions.pop(key, None)
             existing = self._sessions.get(name)
             if existing is not None and (
@@ -1324,6 +1451,10 @@ class DriveRegistry:
                 raise DriveError(
                     "profile '%s' already has an active drive session" % name)
             session = DriveSession(persona, launch_fn, humanize=humanize)
+            # F12: mark started under the registry lock so a
+            # concurrent open() sees it active (thread.is_alive()
+            # was False pre-start and both opens launched).
+            session._started = True
             self._sessions[name] = session
         try:
             session.start()
@@ -1333,7 +1464,10 @@ class DriveRegistry:
             # its thread exits and closes the browser.
             if not session.active:
                 with self._lock:
-                    self._sessions.pop(name, None)
+                    # F12: pop only if WE are the registered object
+                    # (loser used to pop the winner's entry).
+                    if self._sessions.get(name) is session:
+                        self._sessions.pop(name, None)
             raise
         return session
 
@@ -1372,6 +1506,7 @@ class DriveRegistry:
     def names(self) -> list:
         with self._lock:
             for key in [k for k, s in self._sessions.items()
-                        if s._started and not s._thread.is_alive()]:
+                        if getattr(s, "_thread_started", False)
+                        and not s._thread.is_alive()]:
                 self._sessions.pop(key, None)
             return [n for n, s in self._sessions.items() if s.active]

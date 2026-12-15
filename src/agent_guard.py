@@ -129,15 +129,85 @@ def check_url(url) -> str:
     return url
 
 
+def _setting(key):
+    """Dashboard-set guard setting (profiles.db settings table).
+
+    Env vars override; the dashboard Preferences modal (admin-only
+    keys) is the operator UI path (lane7 F7) so widening never
+    requires editing a service environment. Read directly via
+    sqlite to avoid importing the profile manager (cycle). Any
+    failure = unset (fail closed to defaults).
+    """
+    try:
+        import sqlite3
+        from src import paths as _paths
+        db = _paths.profiles_db()
+        if not os.path.exists(db):
+            return None
+        conn = sqlite3.connect("file:%s?mode=ro" % db, uri=True,
+                               timeout=2)
+        try:
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key = ?",
+                (key,)).fetchone()
+        finally:
+            conn.close()
+        return row[0] if row else None
+    except Exception:
+        return None
+
+
 def _allow_private() -> bool:
-    return os.environ.get(
-        "ANTIDETECT_AGENT_ALLOW_PRIVATE", "").strip() in ("1", "true")
+    env = os.environ.get("ANTIDETECT_AGENT_ALLOW_PRIVATE", "").strip()
+    if env:
+        return env.lower() in ("1", "true")
+    return str(_setting("agent_allow_private") or "").strip() in (
+        "1", "true")
+
+
+_UNICODE_DOTS = ("\u3002", "\uff0e", "\uff61")
+
+
+def normalize_host(host) -> str:
+    """Canonicalize a hostname the way browsers do before checks.
+
+    Percent-decode repeatedly (%31%32%37 -> 127, %2e -> .), map
+    ideographic/fullwidth dots (U+3002/U+FF0E/U+FF61) to '.',
+    strip trailing dot and IPv6 zone, IDNA-encode non-ASCII.
+    Returns '' when the host cannot be canonicalized (callers
+    fail closed).
+    """
+    h = (host or "").strip().lower()
+    for _ in range(4):
+        decoded = unquote(h)
+        if decoded == h:
+            break
+        h = decoded.lower()
+    for dot in _UNICODE_DOTS:
+        h = h.replace(dot, ".")
+    h = h.rstrip(".")
+    if "%" in h:  # IPv6 zone id (fe80::1%eth0) or leftover encoding
+        head, _, _zone = h.partition("%")
+        if ":" in head:
+            h = head
+        else:
+            return ""
+    if any(ord(c) < 33 or ord(c) == 127 for c in h):
+        return ""
+    if h and not h.isascii():
+        try:
+            h = h.encode("idna").decode("ascii").lower()
+        except (UnicodeError, ValueError):
+            return ""
+    return h
 
 
 def _is_private_host(host: str) -> bool:
     """Loopback/private/link-local/reserved IP or local hostname."""
     import ipaddress
-    h = (host or "").strip().lower().rstrip(".")
+    h = normalize_host(host)
+    if not h:
+        return True  # uncanonicalizable host: fail closed
     if h in ("localhost",) or h.endswith(".localhost") \
             or h.endswith(".local") or h.endswith(".internal"):
         return True
@@ -154,9 +224,22 @@ def _is_private_host(host: str) -> bool:
     except ValueError:
         return False  # a public hostname; DNS rebinding is the
         # browser/proxy layer's problem, documented in SECURITY.md
+    # IPv4-mapped / 6to4 / Teredo embeddings unwrap to the v4 host.
+    mapped = getattr(ip, "ipv4_mapped", None) or getattr(
+        ip, "sixtofour", None) or getattr(ip, "teredo", None)
+    if mapped is not None:
+        ip = mapped[1] if isinstance(mapped, tuple) else mapped
+    extra = (
+        ipaddress.ip_network("100.64.0.0/10"),   # CGNAT / Tailscale
+        ipaddress.ip_network("fec0::/10"),       # deprecated site-local
+        ipaddress.ip_network("192.0.0.0/24"),    # IETF special registry
+        ipaddress.ip_network("198.18.0.0/15"),   # benchmarking
+    )
+    if any(ip.version == net.version and ip in net for net in extra):
+        return True
     return bool(ip.is_loopback or ip.is_private or ip.is_link_local
                 or ip.is_reserved or ip.is_multicast
-                or ip.is_unspecified)
+                or ip.is_unspecified or not ip.is_global)
 
 
 def _aton_part(part):
@@ -225,6 +308,10 @@ def check_landed_url(url) -> None:
 def upload_dirs() -> list:
     """Resolved upload-allowlist directories (env or media defaults)."""
     raw = os.environ.get("ANTIDETECT_UPLOAD_DIRS", "")
+    if not raw.strip():
+        raw = str(_setting("agent_upload_dirs") or "")
+        # Dashboard stores one dir per line; env uses pathsep.
+        raw = raw.replace("\n", os.pathsep)
     parts = raw.split(os.pathsep) if raw.strip() else list(
         _DEFAULT_UPLOAD_DIRS)
     return [os.path.realpath(os.path.expanduser(p.strip()))
@@ -234,6 +321,7 @@ def upload_dirs() -> list:
 def upload_extensions() -> set:
     """Allowed upload extensions (with dot, lowercase)."""
     raw = os.environ.get("ANTIDETECT_UPLOAD_EXTENSIONS", "") \
+        or str(_setting("agent_upload_extensions") or "") \
         or _DEFAULT_UPLOAD_EXTENSIONS
     return {"." + e.strip().lower().lstrip(".")
             for e in raw.split(",") if e.strip()}

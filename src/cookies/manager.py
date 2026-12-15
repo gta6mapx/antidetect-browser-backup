@@ -101,6 +101,20 @@ def _as_bool(value):
     return bool(value)
 
 
+def _cookie_identity(cookie):
+    """Merge/dedupe identity (L6-14): partitioned/host-only/store
+    cookies sharing name+domain+path are DISTINCT cookies."""
+    partition = cookie.get("partitionKey")
+    if not isinstance(partition, (str, int, float, bool, type(None))):
+        partition = json.dumps(partition, sort_keys=True, default=str)
+    return (cookie.get("name"),
+            cookie.get("domain") or cookie.get("url"),
+            cookie.get("path") or "/",
+            partition,
+            cookie.get("hostOnly"),
+            cookie.get("storeId"))
+
+
 def _parse_expires(raw):
     expires = raw.get("expires", raw.get("expirationDate"))
     if isinstance(expires, str) and expires:
@@ -161,33 +175,48 @@ def normalize(raw: dict) -> Optional[dict]:
     return cookie
 
 
-def parse_netscape(text: str) -> list:
-    """Parse a Netscape ``cookies.txt`` file (the curl/wget/yt-dlp format)."""
-    out = []
+def _parse_netscape_report(text: str):
+    """(cookies, skipped_lines) — L6-15/16 accounting."""
+    out, skipped = [], 0
     for line in text.splitlines():
-        raw = line.strip()
-        # "#HttpOnly_" is a real prefix, not a comment.
-        http_only = raw.startswith("#HttpOnly_")
+        # Do NOT strip(): a trailing tab is an empty VALUE field
+        # (L6-15), and strip() silently dropped such cookies.
+        raw = line.rstrip("\r")
+        probe = raw.strip()
+        http_only = probe.startswith("#HttpOnly_")
         if http_only:
-            raw = raw[len("#HttpOnly_"):]
-        elif not raw or raw.startswith("#"):
+            raw = probe[len("#HttpOnly_"):]
+        elif not probe or probe.startswith("#"):
             continue
-        parts = raw.split("\t")
+        parts = raw.split("\t") if "\t" in raw else probe.split()
         if len(parts) < 7:
-            parts = raw.split()
-        if len(parts) < 7:
+            skipped += 1
             continue
-        domain, _flag, path, secure, expiry, name = parts[:6]
+        domain, flag, path, secure, expiry, name = (
+            part.strip() for part in parts[:6])
         value = "\t".join(parts[6:])
+        # L6-15: the include-subdomains flag is authoritative for
+        # host scope; the leading dot alone used to widen
+        # '.example.com FALSE' and narrow 'sub.example.com TRUE'.
+        include_sub = flag.upper() == "TRUE"
+        host = domain.lstrip(".")
+        domain = ("." + host) if include_sub else host
         c = normalize({
-            "name": name, "value": value, "domain": domain, "path": path,
+            "name": name, "value": value, "domain": domain,
+            "path": path, "hostOnly": not include_sub,
             "expires": float(expiry) if expiry.replace(".", "", 1).replace("-", "", 1).isdigit() else -1,
             "secure": secure.upper() == "TRUE", "httpOnly": http_only,
         })
         if c:
             out.append(c)
-    return out
+        else:
+            skipped += 1
+    return out, skipped
 
+
+def parse_netscape(text: str) -> list:
+    """Parse a Netscape ``cookies.txt`` file (the curl/wget/yt-dlp format)."""
+    return _parse_netscape_report(text)[0]
 
 def parse(text: str) -> list:
     """Parse cookies from any supported format and return Playwright cookies.
@@ -218,9 +247,15 @@ def to_netscape(cookies: list) -> str:
                 raise ValueError(
                     "cookie %s contains a tab/newline and cannot be "
                     "written in Netscape format; use JSON export" % field)
-        domain = c["domain"]
-        # A leading dot marks a domain cookie (valid for subdomains too).
-        include_sub = "TRUE" if domain.startswith(".") else "FALSE"
+        domain = str(c["domain"])
+        # L6-15: hostOnly is authoritative when present; the
+        # written domain/flag pair must round-trip host scope.
+        if c.get("hostOnly") is not None:
+            include_sub = "FALSE" if c["hostOnly"] else "TRUE"
+        else:
+            include_sub = "TRUE" if domain.startswith(".") else "FALSE"
+        host = domain.lstrip(".")
+        domain = ("." + host) if include_sub == "TRUE" else host
         prefix = "#HttpOnly_" if c.get("httpOnly") else ""
         lines.append("\t".join([
             prefix + domain,
@@ -386,37 +421,85 @@ def parse_storage_state(text: str) -> dict:
     Playwright storage-state JSON keeps its origins (localStorage +
     IndexedDB); extension JSON lists, single cookie objects and Netscape
     files yield ``origins: []``.
+
+    L6-16: also returns ``invalid`` (entries/lines that could not
+    be parsed) and ``parse_error`` (None for a valid file, incl. a
+    valid EMPTY one) so garbage is never a silent empty success.
     """
     text = (text or "").strip()
     if not text:
-        return {"cookies": [], "origins": []}
+        return {"cookies": [], "origins": [], "invalid": 0,
+                "parse_error": None}
     try:
         data = json.loads(text)
     except json.JSONDecodeError:
-        return {"cookies": parse_netscape(text), "origins": []}
+        cookies, skipped = _parse_netscape_report(text)
+        return {"cookies": cookies, "origins": [],
+                "invalid": skipped,
+                "parse_error": (None if cookies or not skipped else
+                                "not JSON and no valid Netscape "
+                                "cookie lines (%d line(s) skipped)"
+                                % skipped)}
+    invalid = 0
+    parse_error = None
     if isinstance(data, dict) and ("cookies" in data or "origins" in data):
-        raw_cookies = data.get("cookies") or []
-        origins = normalize_origins(data.get("origins") or [])
+        raw_cookies = data.get("cookies")
+        if raw_cookies is None:
+            raw_cookies = []
+        elif not isinstance(raw_cookies, list):
+            invalid += 1
+            parse_error = "'cookies' is not a list"
+            raw_cookies = []
+        raw_origins = data.get("origins")
+        if raw_origins is not None and not isinstance(raw_origins, list):
+            invalid += 1
+            parse_error = "'origins' is not a list"
+            raw_origins = []
+        origins = normalize_origins(raw_origins or [])
+        if isinstance(raw_origins, list):
+            for e in raw_origins:
+                if not isinstance(e, dict) or not str(
+                        e.get("origin") or "").startswith(
+                        ("http://", "https://")):
+                    invalid += 1
+                    continue
+                for item in e.get("localStorage") or []:
+                    if not isinstance(item, dict) or not isinstance(
+                            item.get("name"), str) or not isinstance(
+                            item.get("value"),
+                            (str, int, float, bool)):
+                        invalid += 1
+                for db in e.get("indexedDB") or []:
+                    if not isinstance(db, dict) or not db.get("name"):
+                        invalid += 1
     elif isinstance(data, dict):
+        # A dict with neither cookies/origins nor cookie fields is
+        # garbage, not a single cookie.
+        if not (data.get("name") and (data.get("domain")
+                                      or data.get("host")
+                                      or data.get("url"))):
+            return {"cookies": [], "origins": [], "invalid": 1,
+                    "parse_error": "JSON object is neither a storage "
+                                   "state nor a cookie"}
         raw_cookies, origins = [data], []
     elif isinstance(data, list):
         raw_cookies, origins = data, []
     else:
-        return {"cookies": [], "origins": []}
-    cookies = [c for c in (normalize(x) for x in raw_cookies
-                           if isinstance(x, dict)) if c]
-    # url-form cookies (no domain) survive normalize() only via domain;
-    # keep them explicitly so a storage state written by Playwright's
-    # url-form add_cookies round-trips.
-    seen = {(c["name"], c["domain"], c["path"]) for c in cookies}
+        return {"cookies": [], "origins": [], "invalid": 1,
+                "parse_error": "JSON %s is not a cookie file"
+                               % type(data).__name__}
+    cookies = []
     for x in raw_cookies:
-        if isinstance(x, dict) and x.get("name") and x.get("url") \
-                and not (x.get("domain") or x.get("host")):
-            c = _clean_cookie(x)
-            if c and (c["name"], c.get("url"), c["path"]) not in seen:
-                cookies.append(c)
-    return {"cookies": cookies, "origins": origins}
-
+        c = _clean_cookie(x) if isinstance(x, dict) else None
+        if c:
+            cookies.append(c)
+        else:
+            invalid += 1
+    if invalid and parse_error is None and not cookies and not origins:
+        parse_error = "no valid cookies/origins (%d invalid entr%s)" \
+            % (invalid, "y" if invalid == 1 else "ies")
+    return {"cookies": cookies, "origins": origins,
+            "invalid": invalid, "parse_error": parse_error}
 
 def read_storage_state_file(path) -> dict:
     """Parse a cookie/storage-state file from disk (see
@@ -606,14 +689,29 @@ def apply_pending_cookie_json(persona, context, engine_name,
     try:
         counts = apply_storage_state(
             context, state["cookies"], state["origins"],
-            engine_name=engine_name, clear=False, allow_navigation=True)
+            engine_name=engine_name, clear=False, allow_navigation=True,
+            profile_name=(persona or {}).get("name"))
     except Exception as exc:
         return {"error": "stored cookie_json apply failed: %s" % exc,
                 "cookies_applied": 0,
                 "pending_cookie_json_kept": True}
     landed = (counts.get("cookies_verified", 0) > 0
               or counts.get("origins_applied", 0) > 0)
-    complete = landed and not counts.get("origins_skipped")
+    # L6-03: a PARTIAL landing must not destroy the only copy.
+    # Clear only when every live cookie applied AND read back
+    # (expired ones are dropped+counted, not lost silently),
+    # every origin applied, and nothing in the payload was
+    # unparseable.
+    complete = (
+        landed
+        and not counts.get("origins_skipped")
+        and not state.get("invalid")
+        and counts.get("cookies_applied", 0)
+            == counts.get("cookies_expected", -1)
+        and counts.get("cookies_verified", 0)
+            == counts.get("cookies_applied", 0)
+        and counts.get("origins_applied", 0)
+            >= counts.get("origins_expected", 0))
     if not complete:
         counts["pending_cookie_json_kept"] = True
         counts.setdefault(
@@ -874,7 +972,23 @@ def _materialise_origins(context, origins, allow_navigation=True):
     routed = False
     handler = None
     if hasattr(context, "route"):
+        _targets = {str(o).rstrip("/") for o in origins}
+
         def handler(route, request=None):
+            # Only intercept the origins being materialised; other
+            # tabs/requests (live launch, L6-02 pending apply) must
+            # never be blank-fulfilled.
+            try:
+                req = request or route.request
+                url = str(getattr(req, "url", "") or "")
+                from urllib.parse import urlsplit
+                parts = urlsplit(url)
+                origin = "%s://%s" % (parts.scheme, parts.netloc)
+                if origin not in _targets:
+                    route.continue_()
+                    return
+            except Exception:
+                pass
             try:
                 route.fulfill(status=200, content_type="text/html",
                               body="<html><head><title></title>"
@@ -914,29 +1028,6 @@ def _materialise_origins(context, origins, allow_navigation=True):
             except Exception:
                 pass
     return attempted, failed
-
-
-def _materialise_firefox_origins(context, profile_name, known):
-    """Back-compat wrapper (see _materialise_origins)."""
-    known = set(known)
-    todo = [o for o in _firefox_profile_origins(profile_name)
-            if o not in known]
-    return _materialise_origins(context, todo)
-
-
-def _materialise_cookie_origins(context, cookies, known):
-    """Back-compat wrapper (see _materialise_origins)."""
-    known = set(known)
-    origins = []
-    for c in cookies or []:
-        host = str(c.get("domain") or "").lstrip(".")
-        if not host:
-            continue
-        origin = "%s://%s" % ("https" if c.get("secure") else "http",
-                              host)
-        if origin not in known and origin not in origins:
-            origins.append(origin)
-    return _materialise_origins(context, origins)
 
 
 def export_cookies(profile_name, fmt="cookie-editor", profile_manager=None,
@@ -981,7 +1072,8 @@ def export_cookies(profile_name, fmt="cookie-editor", profile_manager=None,
         return _busy_result(exc)
     export_report = None
     try:
-        launched, stripped, engine_name = _launch_headless_ex(persona)
+        launched, stripped, engine_name = _launch_headless_ex(
+            dict(persona, _profile_lock=_lock))
     except (RuntimeError, ValueError) as exc:
         _lock.release()
         return {"error": str(exc)}
@@ -1036,11 +1128,9 @@ def export_cookies(profile_name, fmt="cookie-editor", profile_manager=None,
                    if c]
             origins = []
     finally:
-        try:
-            launched.close()
-        except Exception:
-            pass
-        _lock.release()
+        from src.profiles.lifecycle import close_and_confirm
+        close_and_confirm(launched, lock=_lock,
+                          label="cookies '%s'" % profile_name)
 
     export_dir = _export_dir()
     # Format-suffixed + name-hash filename (C9): cookie-editor and
@@ -1247,14 +1337,12 @@ def _merge_state(current: dict, cookies: list, origins: list,
             entry, _ = _state_cookie(c, engine_name, now,
                                      make_persistent=False)
             if entry:
-                merged_cookies[(entry["name"], entry["domain"],
-                                entry["path"])] = entry
+                merged_cookies[_cookie_identity(entry)] = entry
     for c in cookies:
         entry, made = _state_cookie(c, engine_name, now)
         if entry:
             made_persistent += made
-            merged_cookies[(entry["name"], entry["domain"],
-                            entry["path"])] = entry
+            merged_cookies[_cookie_identity(entry)] = entry
 
     merged_origins = {}
     for entry in normalize_origins(current.get("origins") or []):
@@ -1317,7 +1405,8 @@ def _replay_local_storage(context, origins: list):
 
 
 def apply_storage_state(context, cookies, origins, engine_name="camoufox",
-                        clear=False, allow_navigation=True) -> dict:
+                        clear=False, allow_navigation=True,
+                        profile_name=None) -> dict:
     """Apply cookies + origins to an open persistent context.
 
     Shared by the cookie lane and the migration lane. Cookies go
@@ -1346,8 +1435,7 @@ def apply_storage_state(context, cookies, origins, engine_name="camoufox",
     # Dedupe (last wins) so counts never overstate (M4).
     _by_key = {}
     for c in _live:
-        _by_key[(c.get("name"), c.get("domain") or c.get("url"),
-                 c.get("path") or "/")] = c
+        _by_key[_cookie_identity(c)] = c
     clean_cookies = list(_by_key.values())
     clean_origins = normalize_origins(origins or [])
     counts = {"cookies_applied": 0,
@@ -1361,11 +1449,42 @@ def apply_storage_state(context, cookies, origins, engine_name="camoufox",
               "origins_skipped": 0}
     ls_origins = [o for o in clean_origins if o["localStorage"]]
     idb_origins = [o for o in clean_origins if o.get("indexedDB")]
+    counts["cookies_expected"] = len(clean_cookies)
+    counts["origins_expected"] = len(
+        [o for o in clean_origins
+         if o["localStorage"] or o.get("indexedDB")])
 
     if (clean_origins or clear) and hasattr(context, "set_storage_state"):
         try:
             current = {"cookies": [], "origins": []} if clear \
                 else _read_storage_state(context)
+            if clean_origins and not clear and profile_name:
+                # L6-02: Firefox (and Chromium for LS-only origins)
+                # reports only origins loaded this launch; merging
+                # over that partial view + set_storage_state REPLACES
+                # the whole state and wipes every unloaded origin.
+                # Materialise disk origins first (as export does);
+                # if any cannot be materialised, do NOT take the
+                # replacing path — fall through to add_cookies +
+                # replay, which never wipes other origins.
+                if engine_name == "camoufox":
+                    candidates = _firefox_profile_origins(profile_name)
+                else:
+                    candidates = _chromium_profile_origins(profile_name)
+                known = {o["origin"] for o in current["origins"]}
+                todo = [o for o in candidates if o not in known]
+                if len(todo) > 500:
+                    raise RuntimeError(
+                        "too many stored origins to enumerate safely")
+                _attempted, failed = _materialise_origins(
+                    context, todo,
+                    allow_navigation=allow_navigation)
+                if failed:
+                    raise RuntimeError(
+                        "stored origins could not be enumerated: %s"
+                        % ", ".join(failed[:5]))
+                if todo:
+                    current = _read_storage_state(context)
             state, made = _merge_state(current, clean_cookies,
                                        clean_origins, engine_name)
             context.set_storage_state(state)
@@ -1384,8 +1503,12 @@ def apply_storage_state(context, cookies, origins, engine_name="camoufox",
             counts["cookies_verified"] = _verified_count(
                 context, clean_cookies)
             return counts
-        except Exception:
-            pass  # fall through to add_cookies + replay
+        except Exception as exc:
+            # Fall through to add_cookies + replay (never wipes
+            # other origins); say why the replacing path was skipped.
+            counts["origins_merge_note"] = (
+                "set_storage_state merge skipped (%s); applied via "
+                "add_cookies/origin-replay instead" % exc)
 
     if clear:
         try:
@@ -1429,18 +1552,20 @@ def _verified_count(context, clean_cookies):
         jar = context.cookies()
     except Exception:
         return 0
-    present = {(c.get("name"),
+    present = [(c.get("name"),
                 str(c.get("domain") or "").lstrip("."),
                 str(c.get("path") or "/"), c.get("value"))
-               for c in jar if isinstance(c, dict)}
+               for c in jar if isinstance(c, dict)]
     verified = 0
     for c in clean_cookies:
         host = str(c.get("domain") or "").lstrip(".")
         if not host and c.get("url"):
             from urllib.parse import urlsplit
             host = urlsplit(str(c["url"])).hostname or ""
-        if (c.get("name"), host, str(c.get("path") or "/"),
-                c.get("value")) in present:
+        key = (c.get("name"), host, str(c.get("path") or "/"),
+               c.get("value"))
+        if key in present:
+            present.remove(key)  # one jar entry verifies one cookie
             verified += 1
     return verified
 
@@ -1478,8 +1603,16 @@ def import_cookies(profile_name, path, clear=False, profile_manager=None,
     except Exception as exc:
         return {"error": "cannot parse cookie file: %s" % exc}
     cookies, origins = state["cookies"], state["origins"]
+    # L6-16: garbage is an error, never a silent empty success —
+    # and never a reason to CLEAR a live jar.
+    if state.get("parse_error"):
+        return {"error": "cannot parse cookie file: %s"
+                         % state["parse_error"],
+                "imported": 0,
+                "cookies_invalid": state.get("invalid", 0)}
     if not cookies and not origins and not clear:
-        return {"imported": 0}  # nothing to write -> no browser launch
+        return {"imported": 0,
+                "cookies_invalid": state.get("invalid", 0)}
     # Empty file + clear=True still launches and clears (C9: it
     # used to no-op while reporting success).
 
@@ -1497,7 +1630,8 @@ def import_cookies(profile_name, path, clear=False, profile_manager=None,
         return _busy_result(exc)
     export_report = None
     try:
-        launched, stripped, engine_name = _launch_headless_ex(persona)
+        launched, stripped, engine_name = _launch_headless_ex(
+            dict(persona, _profile_lock=_lock))
     except (RuntimeError, ValueError) as exc:
         _lock.release()
         return {"error": str(exc)}
@@ -1507,20 +1641,20 @@ def import_cookies(profile_name, path, clear=False, profile_manager=None,
     try:
         counts = apply_storage_state(
             launched.browser, cookies, origins, engine_name=engine_name,
-            clear=clear, allow_navigation=not stripped)
+            clear=clear, allow_navigation=not stripped,
+            profile_name=profile_name)
     except Exception as exc:
         return {"error": "cookie write failed: %s" % exc}
     finally:
-        try:
-            launched.close()
-        except Exception:
-            pass
-        _lock.release()
-    result = {"imported": counts["cookies_applied"]}
+        from src.profiles.lifecycle import close_and_confirm
+        close_and_confirm(launched, lock=_lock,
+                          label="cookies '%s'" % profile_name)
+    result = {"imported": counts["cookies_applied"],
+              "cookies_invalid": state.get("invalid", 0)}
     for _k in ("cookies_verified", "cookies_dropped_expired",
                "cleared", "storage_cleared", "clear_note",
                "origins_applied", "localstorage_items_applied",
-               "indexeddb_origins_applied",
+               "indexeddb_origins_applied", "origins_merge_note",
                "session_cookies_made_persistent", "origins_skipped"):
         if counts.get(_k) is not None:
             result[_k] = counts[_k]

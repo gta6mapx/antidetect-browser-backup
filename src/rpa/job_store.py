@@ -18,6 +18,7 @@ restart); status/summary/pending-action are.
 
 import json
 import os
+import socket
 import sqlite3
 import threading
 from datetime import datetime
@@ -79,6 +80,26 @@ class JobStore:
                        updated_at TEXT,
                        ended_at TEXT
                    )""")
+            # Lane8 L7: owner identity + heartbeat so a second
+            # process does not mark the first process's live jobs
+            # interrupted. Additive migration for existing DBs.
+            cols = {r[1] for r in conn.execute(
+                "PRAGMA table_info(rpa_jobs)")}
+            for col, ddl in (
+                    ("owner_pid", "INTEGER"),
+                    ("owner_host", "TEXT"),
+                    ("heartbeat_at", "TEXT"),
+                    ("pending_answer", "TEXT")):
+                if col not in cols:
+                    conn.execute(
+                        "ALTER TABLE rpa_jobs ADD COLUMN %s %s"
+                        % (col, ddl))
+            # Lane8 L6: persisted log lines so CLI streaming works
+            # beyond the 100-line tail and across processes.
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS rpa_job_logs (
+                       seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                       job_id TEXT, line TEXT)""")
             conn.commit()
 
     # -- writes ----------------------------------------------------------
@@ -112,6 +133,10 @@ class JobStore:
                 (job_id, recipe_id, recipe_name, profile_name, data_path,
                  1 if headless else 0, int(start_row), int(start_row),
                  now, now))
+            conn.execute(
+                "UPDATE rpa_jobs SET owner_pid = ?, owner_host = ?,"
+                " heartbeat_at = ? WHERE job_id = ?",
+                (os.getpid(), socket.gethostname(), now, job_id))
             conn.commit()
         return self.get(job_id)
 
@@ -126,8 +151,13 @@ class JobStore:
                 (*fields.values(), job_id))
             conn.commit()
 
+    def heartbeat(self, job_id: str):
+        self._update(job_id, heartbeat_at=_now_iso(),
+                     owner_pid=os.getpid(),
+                     owner_host=socket.gethostname())
+
     def set_status(self, job_id: str, status: str):
-        fields = {"status": status}
+        fields = {"status": status, "heartbeat_at": _now_iso()}
         # Live again (resume) clears ended_at; terminal stamps it.
         fields["ended_at"] = None if status in LIVE_STATUSES else _now_iso()
         self._update(job_id, **fields)
@@ -168,7 +198,36 @@ class JobStore:
                       if k != "image_b64"}
         self._update(
             job_id,
-            pending_action_json=json.dumps(action) if action else None)
+            pending_action_json=json.dumps(action) if action else None,
+            pending_answer=None)
+
+    def set_pending_answer(self, job_id: str, answer):
+        self._update(job_id, pending_answer=answer)
+
+    def get_pending_answer(self, job_id: str):
+        rec = self.get(job_id)
+        return rec.get("pending_answer") if rec else None
+
+    def append_log(self, job_id: str, line: str):
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO rpa_job_logs (job_id, line) VALUES (?, ?)",
+                (job_id, str(line)[:2000]))
+            # Cap per job at 2000 lines.
+            conn.execute(
+                "DELETE FROM rpa_job_logs WHERE job_id = ? AND seq "
+                "NOT IN (SELECT seq FROM rpa_job_logs WHERE job_id = ? "
+                "ORDER BY seq DESC LIMIT 2000)", (job_id, job_id))
+            conn.commit()
+
+    def logs_since(self, job_id: str, offset: int = 0):
+        """(lines, total) from absolute offset (CLI streaming)."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT line FROM rpa_job_logs WHERE job_id = ? "
+                "ORDER BY seq", (job_id,)).fetchall()
+        lines = [r[0] for r in rows]
+        return lines[max(0, offset):], len(lines)
 
     def set_error(self, job_id: str, error: str):
         self._update(job_id, error=str(error)[:500])
@@ -207,22 +266,55 @@ class JobStore:
     def mark_stale_interrupted(self, exclude_ids=()) -> int:
         """Mark jobs left in a live status by a dead process interrupted.
 
-        Called once when the manager starts. ``exclude_ids`` are jobs
-        with a live worker in THIS process — they must never be marked
-        interrupted by a second manager construction (F7/H7). Returns
-        how many were marked. ``resume_row``/``pending_action`` survive.
+        Lane8 L7: exclude_ids is process-local, so a second process
+        used to mark the first process's LIVE jobs interrupted. Now a
+        job is only stale when its owner is provably gone: same host
+        + dead pid, or heartbeat older than 10 minutes (owner worker
+        heartbeats every 30s). Legacy rows without owner info keep
+        the old behaviour. Returns how many were marked.
         """
+        from datetime import datetime as _dt, timedelta as _td
+        exclude = {str(x) for x in (exclude_ids or ())}
         placeholders = ",".join("?" for _ in LIVE_STATUSES)
-        exclude = [str(x) for x in (exclude_ids or ())]
-        sql = ("UPDATE rpa_jobs SET status = 'interrupted',"
-               " ended_at = ?, updated_at = ?"
-               " WHERE status IN (%s)" % placeholders)
-        params = [_now_iso(), _now_iso(), *LIVE_STATUSES]
-        if exclude:
-            sql += " AND job_id NOT IN (%s)" % ",".join(
-                "?" for _ in exclude)
-            params.extend(exclude)
         with self._lock, self._connect() as conn:
-            cur = conn.execute(sql, params)
+            rows = conn.execute(
+                "SELECT job_id, owner_pid, owner_host, heartbeat_at"
+                " FROM rpa_jobs WHERE status IN (%s)" % placeholders,
+                LIVE_STATUSES).fetchall()
+            stale = []
+            now = _dt.now()
+            for row in rows:
+                jid = row[0]
+                if jid in exclude:
+                    continue
+                pid, host, heartbeat = row[1], row[2], row[3]
+                if pid and host == socket.gethostname():
+                    try:
+                        os.kill(int(pid), 0)
+                        alive = True
+                    except (OSError, ValueError):
+                        alive = False
+                    if alive:
+                        # Owner process alive; only stale if its
+                        # heartbeat also stopped long ago.
+                        try:
+                            hb = _dt.fromisoformat(heartbeat)
+                            if now - hb < _td(minutes=10):
+                                continue
+                        except (TypeError, ValueError):
+                            continue
+                elif heartbeat:
+                    try:
+                        hb = _dt.fromisoformat(heartbeat)
+                        if now - hb < _td(minutes=10):
+                            continue
+                    except (TypeError, ValueError):
+                        pass
+                stale.append(jid)
+            for jid in stale:
+                conn.execute(
+                    "UPDATE rpa_jobs SET status = 'interrupted',"
+                    " ended_at = ?, updated_at = ? WHERE job_id = ?",
+                    (_now_iso(), _now_iso(), jid))
             conn.commit()
-            return cur.rowcount
+            return len(stale)

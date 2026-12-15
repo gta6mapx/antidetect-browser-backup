@@ -150,7 +150,7 @@ def _minimal_persona(ua):
 def test_check23_registered():
     assert "ua_matches_installed_browser" in validator_mod.CHECK_NAMES
     # Phase 2 / A5: 23 original + 3 coherence checks.
-    assert len(validator_mod.CHECK_NAMES) == 26
+    assert len(validator_mod.CHECK_NAMES) == 27
 
 
 def _run_check23(monkeypatch, ua, installed):
@@ -219,7 +219,8 @@ def test_rotate_key_roundtrip(home):
 
     new_key = Fernet.generate_key()
     rotated = rotate_key(old_key, new_key)
-    assert rotated == 2
+    # Username + password per proxy (usernames encrypted at rest).
+    assert rotated == 4
 
     # New key decrypts the stored values; old key no longer does.
     pm = ProxyManager(db_path=db_path)

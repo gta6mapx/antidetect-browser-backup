@@ -502,8 +502,12 @@ def test_l9_unknown_key_and_zero_wheel_not_failures():
         assert _wait_for(
             lambda: mgr.status(sid)["followers"]["fol"]["state"]
             == "ready")
+        # Wait on the attribute, THEN capture: capturing first freezes
+        # the local at None if expose_binding has not run yet, and the
+        # wait can never succeed (lane10 F1 flake; cf. test_improve_c).
+        assert _wait_for(
+            lambda: launched["master"].browser.binding is not None)
         binding = launched["master"].browser.binding
-        assert _wait_for(lambda: binding is not None)
         for _ in range(6):
             binding(None, json.dumps(
                 {"t": "key", "key": "F5", "text": "", "mods": []}))

@@ -1949,3 +1949,12 @@ td .ps-empty::before, #analytics-body .ps-empty::before,
 #scraper-body .ps-empty::before {
   content: "◍"; display: flex;
 }
+
+/* Lane2 M6: unsupported OS pills in Edit (matches Preferences) */
+.ps-os-pill:disabled { opacity: .4; cursor: not-allowed; }
+.ps-os-pill:disabled:hover { transform: none; border-color: var(--line); }
+
+/* Lane2 L7: toast dismiss button */
+.ps-toast { position: relative; padding-right: 34px; }
+.ps-toast-close { position: absolute; top: 6px; right: 8px; background: none; border: none; color: inherit; opacity: .6; cursor: pointer; font-size: 12px; line-height: 1; padding: 2px; }
+.ps-toast-close:hover { opacity: 1; }

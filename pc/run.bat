@@ -18,7 +18,7 @@ REM aur naya wala port na milne par band ho jayega. Yahi woh
 REM "update hua lekin fix nahi howa" wali ghalatfehmi hai.
 REM Exact match ":8765 " - 18765/87650 wali ports dashboard nahi.
 netstat -ano | findstr /C:":8765 " | findstr /C:"LISTENING" >nul 2>&1
-if not errorlevel 1 goto PORT_BUSY
+if not errorlevel 1 goto PORT_BUSY_CHECK
 
 if exist ".venv\Scripts\activate.bat" goto VENV_OK
 echo  Pehle pc\setup.bat chalao - one-time setup.
@@ -28,14 +28,26 @@ pause
 exit /b 1
 
 :VENV_OK
+REM venv ka Python range se bahar ho to dashboard ajeeb import
+REM error dega - pehle saaf batao (lane9 F2).
+.venv\Scripts\python.exe -c "import sys; sys.exit(0 if (3,12) <= sys.version_info[:2] <= (3,14) else 1)" >nul 2>&1
+if %ERRORLEVEL%==0 goto VENV_VERSION_OK
+echo  ERROR: .venv ka Python 3.12-3.14 range mein nahi hai.
+echo  pc\setup.bat chalao - woh sahi venv bana dega.
+echo  Dashboard start NAHI hua.
+pause
+exit /b 1
+
+:VENV_VERSION_OK
 call .venv\Scripts\activate.bat
 REM --- Dependencies missing/mismatch hon to khud install kar lo ---
-REM Sirf 2 package probe karna kafi nahi tha: nayi dependency
-REM (openpyxl, mcp, geoip2...) missing ho to dashboard import par
-REM crash hota tha aur repair ka koi rasta nahi tha. Ab asal
-REM imports probe hote hain + pip check; pip fail ho to dashboard
-REM start NAHI hoga (adhoore packages par chalana jhoot hai).
-python -c "import psutil, cryptography, fastapi, uvicorn, geoip2, mcp, openpyxl, yaml, requests" >nul 2>&1
+REM Purana probe sirf 9 modules import karta tha: package bilkul
+REM missing ho ya purana version ho, phir bhi pass ho jata tha aur
+REM dashboard mismatched deps par start ho jata tha (lane9 F7).
+REM Ab pc\check_deps.py requirements.txt ke HAR pin ko installed
+REM version se milata hai; pip fail ho to dashboard start NAHI
+REM hoga (adhoore packages par chalana jhoot hai).
+python pc\check_deps.py >nul 2>&1
 if errorlevel 1 goto HEAL_DEPS
 python -m pip check >nul 2>&1
 if errorlevel 1 goto HEAL_DEPS
@@ -52,8 +64,12 @@ pause
 exit /b 1
 
 :HEAL_CHECK
-python -c "import psutil, cryptography, fastapi, uvicorn, geoip2, mcp, openpyxl, yaml, requests" >nul 2>&1
+python pc\check_deps.py
+if errorlevel 1 goto HEAL_FAILED
+python -m pip check >nul 2>&1
 if %ERRORLEVEL%==0 goto DEPS_OK
+
+:HEAL_FAILED
 echo.
 echo  ERROR: Dependencies ab bhi adhoori hain. pc\setup.bat chalao.
 echo  Dashboard start NAHI hua.

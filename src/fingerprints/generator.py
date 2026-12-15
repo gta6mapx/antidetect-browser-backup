@@ -528,15 +528,21 @@ def _sample_resolution(os_name: str, rng: random.Random) -> Tuple[int, int]:
 #: (M2: geolocation was always None, so browser geo contradicted the
 #: exit IP / prompted). Jittered per persona; coarse by design.
 _COUNTRY_GEO = {
-    "US": (39.8, -98.6), "GB": (54.0, -2.5), "DE": (51.1, 10.4),
-    "CA": (56.1, -106.3), "AU": (-25.3, 133.8), "FR": (46.6, 2.5),
-    "NL": (52.2, 5.3), "SG": (1.35, 103.8), "AE": (24.2, 54.4),
-    "IN": (21.1, 78.4), "BR": (-14.2, -51.9), "ES": (40.2, -3.6),
-    "IT": (42.8, 12.8), "SE": (62.0, 15.0), "CH": (46.8, 8.2),
-    "AT": (47.6, 14.1), "BE": (50.5, 4.5), "IE": (53.4, -8.2),
-    "NZ": (-41.8, 172.8), "MX": (23.9, -102.6), "JP": (36.2, 138.3),
-    "KR": (36.4, 127.9), "PL": (51.9, 19.1), "NO": (64.5, 11.5),
-    "DK": (56.3, 9.5),
+    # City matching the primary timezone (F24: country centre +
+    # capital timezone presented e.g. Kansas geo under New York tz).
+    "US": (40.7128, -74.0060), "GB": (51.5074, -0.1278),
+    "DE": (52.5200, 13.4050), "CA": (43.6532, -79.3832),
+    "AU": (-33.8688, 151.2093), "FR": (48.8566, 2.3522),
+    "NL": (52.3676, 4.9041), "SG": (1.3521, 103.8198),
+    "AE": (25.2048, 55.2708), "IN": (28.6139, 77.2090),
+    "BR": (-23.5505, -46.6333), "ES": (40.4168, -3.7038),
+    "IT": (41.9028, 12.4964), "SE": (59.3293, 18.0686),
+    "CH": (47.3769, 8.5417), "AT": (48.2082, 16.3738),
+    "BE": (50.8503, 4.3517), "IE": (53.3498, -6.2603),
+    "NZ": (-36.8485, 174.7633), "MX": (19.4326, -99.1332),
+    "JP": (35.6762, 139.6503), "KR": (37.5665, 126.9780),
+    "PL": (52.2297, 21.0122), "NO": (59.9139, 10.7522),
+    "DK": (55.6761, 12.5683),
 }
 
 
@@ -641,8 +647,8 @@ def generate_persona(
     country = rng.choice(_COUNTRY_CODES)
     lat, lon = _COUNTRY_GEO[country]
     geolocation = {
-        "latitude": round(lat + rng.uniform(-0.4, 0.4), 4),
-        "longitude": round(lon + rng.uniform(-0.4, 0.4), 4),
+        "latitude": round(lat + rng.uniform(-0.05, 0.05), 4),
+        "longitude": round(lon + rng.uniform(-0.05, 0.05), 4),
     }
 
     persona: Dict[str, Any] = {
@@ -689,3 +695,49 @@ def generate_persona(
         raise ValueError("override hardware_concurrency must be int")
     persona.update(overrides)
     return persona
+
+
+def fallback_persona(name: str, os: str = "windows",
+                     engine: str = "camoufox") -> Dict[str, Any]:
+    """Minimal coherent persona when generation fails (lane3 F10).
+
+    Manager wiring: use instead of its inline fallback dict, which
+    carried a Chrome-form WebGL pair for Camoufox and no engine
+    key (direct callers gated it as Firefox and hard-blocked).
+    Always includes ``engine`` and an engine-form WebGL pair.
+    """
+    os_name = os if os in _VALID_OS else "windows"
+    canonical = {"camoufox": "camoufox", "firefox": "camoufox",
+                 "patchright": "patchright",
+                 "chromium": "patchright",
+                 "chrome": "patchright"}.get(
+                     str(engine or "").strip().lower(), "camoufox")
+    try:
+        return generate_persona(
+            name, os=os_name,
+            engine="chromium" if canonical == "patchright"
+            else "firefox")
+    except Exception:
+        pools = _WEBGL_POOLS_CHROMIUM if canonical == "patchright" \
+            else _WEBGL_POOLS
+        vendor, renderer = pools[os_name][0]
+        screen = {"windows": (1920, 1080), "macos": (1512, 982),
+                  "linux": (1920, 1080)}[os_name]
+        return {
+            "name": name, "os": os_name,
+            "user_agent": (
+                chrome_user_agent(os_name, "153.0.0.0")
+                if canonical == "patchright" else
+                firefox_user_agent(os_name, "156.0")),
+            "platform": _PLATFORM_FOR_OS[os_name],
+            "viewport": _viewport_for(screen),
+            "screen": {"width": screen[0], "height": screen[1]},
+            "timezone": "Europe/Berlin", "locale": "de-DE",
+            "geolocation": {"latitude": 52.52, "longitude": 13.405},
+            "webgl_vendor": vendor, "webgl_renderer": renderer,
+            "fonts": _sample_fonts(os_name, random.Random(0)),
+            "hardware_concurrency": 8, "device_memory": 8,
+            "touch_points": 0, "color_depth": 24, "proxy": None,
+            "canvas_seed": secrets.token_hex(8),
+            "engine": canonical,
+        }

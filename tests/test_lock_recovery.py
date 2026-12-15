@@ -62,7 +62,8 @@ def gui(tmp_path, monkeypatch):
     return srv, endpoints
 
 
-def _write_lock(name, owner_pid, owner="gui", browser_pid=None):
+def _write_lock(name, owner_pid, owner="gui", browser_pid=None,
+                age_s=600):
     from src.profiles.locks import lock_path
     browser = []
     if browser_pid:
@@ -71,7 +72,7 @@ def _write_lock(name, owner_pid, owner="gui", browser_pid=None):
                     "create_time": psutil.Process(
                         browser_pid).create_time()}]
     info = {"profile": name, "pid": owner_pid, "owner": owner,
-            "engine": "patchright", "acquired_at": time.time() - 600,
+            "engine": "patchright", "acquired_at": time.time() - age_s,
             "process_create_time": None,
             "browser_processes": browser, "token": "deadbeef"}
     path = lock_path(name)
@@ -140,7 +141,8 @@ def test_own_cookies_lock_still_busy(gui):
     srv, endpoints = gui
     srv._profile_manager.create("cook-p", os="windows",
                                 engine="patchright")
-    _write_lock("cook-p", owner_pid=os.getpid(), owner="cookies")
+    _write_lock("cook-p", owner_pid=os.getpid(),
+                owner="cookies", age_s=5)
     busy = srv._profile_busy("cook-p")
     assert busy and "cookies" in busy
 

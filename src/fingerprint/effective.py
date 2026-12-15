@@ -105,9 +105,35 @@ def resolve_effective_persona(persona, exit_geo=None):
     from src.proxy.geosync import (country_from_timezone, suggest_locale,
                                    suggest_timezone)
 
+    # Idempotence (lane3 F1): an already-effective persona re-resolved
+    # WITHOUT new exit geo must come back byte-identical. The old code
+    # overwrote _stored_* with presented values and nulled the
+    # resolved geolocation, so the validator gated a fictional pair
+    # the browser never presents. With explicit exit geo, re-resolve
+    # from the STORED values recorded on the first pass.
+    if isinstance(persona, dict) and "_effective_country" in persona \
+            and "_stored_locale" in persona:
+        if not exit_geo:
+            return copy.deepcopy(persona)
+        persona = copy.deepcopy(persona)
+        persona["locale"] = persona.get("_stored_locale")
+        persona["timezone"] = persona.get("_stored_timezone")
+        if "_stored_geolocation" in persona:
+            persona["geolocation"] = persona.get("_stored_geolocation")
+        if "_stored_languages" in persona:
+            if persona.get("_stored_languages") is None:
+                persona.pop("languages", None)
+            else:
+                persona["languages"] = persona["_stored_languages"]
+        for key in list(persona):
+            if key.startswith("_"):
+                del persona[key]
+
     eff = copy.deepcopy(persona or {})
     eff["_stored_locale"] = eff.get("locale")
     eff["_stored_timezone"] = eff.get("timezone")
+    eff["_stored_geolocation"] = copy.deepcopy(eff.get("geolocation"))
+    eff["_stored_languages"] = copy.deepcopy(eff.get("languages"))
     eff["_geo_source"] = None
     eff["_timezone_real"] = False
     eff["_location_blocked"] = False
@@ -122,8 +148,14 @@ def resolve_effective_persona(persona, exit_geo=None):
             and country_from_timezone(exit_tz) not in (None, exit_country):
         # Geo provider handed back a timezone from another country
         # (exit DE + Europe/Zurich): presenting both splits locale
-        # from timezone. Country wins; timezone follows it.
-        exit_tz = suggest_timezone(exit_country) or exit_tz
+        # from timezone. Country wins; timezone follows it. A junk
+        # country with no known zone loses to the timezone's
+        # country instead (en-XX would be an invalid locale).
+        suggested = suggest_timezone(exit_country)
+        if suggested:
+            exit_tz = suggested
+        else:
+            exit_country = country_from_timezone(exit_tz)
 
     # --- timezone ---------------------------------------------------
     tz_mode = timezone_mode(eff)
@@ -154,11 +186,19 @@ def resolve_effective_persona(persona, exit_geo=None):
         else:
             country = country_from_timezone(eff.get("timezone"))
         derived = suggest_locale(country) if country else None
+        if not derived and country and len(str(country)) == 2 \
+                and str(country).isalpha():
+            # Unlisted exit country (lane3 F2): present en-<CC> so
+            # the locale region matches the exit instead of leaving
+            # a stale foreign locale that hard-blocks the launch.
+            derived = "en-%s" % str(country).upper()
         if derived:
             eff["locale"] = derived
-        # No derivation possible (unknown zone/country): stored
-        # locale stands; the validator's region check skips zones
-        # it cannot map, so this cannot hard-block spuriously.
+        else:
+            # Derivation impossible (unknown zone): stored locale
+            # stands and the gate must warn, never hard-block a
+            # profile our own ip mode could not derive for.
+            eff["_locale_derivation_failed"] = True
     eff["_effective_country"] = (
         country or country_from_timezone(eff.get("timezone")))
 
@@ -296,6 +336,13 @@ def resolve_exit_geo(persona, checker=None):
     with _cache_lock:
         _cache[key] = (now, geo)
     return geo
+
+
+def is_effective_persona(persona):
+    """True when ``persona`` already went through resolution."""
+    return isinstance(persona, dict) \
+        and "_effective_country" in persona \
+        and "_stored_locale" in persona
 
 
 def needs_exit_geo(persona):

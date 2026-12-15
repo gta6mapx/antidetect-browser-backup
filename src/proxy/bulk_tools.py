@@ -40,6 +40,7 @@ proxy store; every public view here is password-free.
 """
 
 import hashlib
+import hmac as _hmac
 import os
 import random
 import secrets as _secrets
@@ -139,8 +140,34 @@ def proxy_identity(proxy):
             proxy.get("password") or "")
 
 
-def identity_hash(proxy):
-    """SHA-256 of the proxy identity (password never stored in clear)."""
+_HMAC_KEY_CACHE = {}
+
+
+def _identity_hmac_key():
+    """Master-key material for identity HMACs (lane5 LOW-16).
+
+    The old unsalted SHA256 over host+user+password was offline
+    brute-forceable if proxies.db leaked. HMAC keyed by the master
+    key keeps identity stable on this machine and useless off it.
+    Cached by key-file path+mtime. None when the key is unreadable
+    (broken-key state: passwords are unreadable then anyway).
+    """
+    try:
+        from src import paths as _p
+        from src.security.crypto import get_or_create_key
+        path = _p.master_key_path()
+        stamp = (path, os.path.getmtime(path)
+                 if os.path.exists(path) else None)
+        if stamp not in _HMAC_KEY_CACHE:
+            _HMAC_KEY_CACHE.clear()
+            _HMAC_KEY_CACHE[stamp] = get_or_create_key()
+        return _HMAC_KEY_CACHE[stamp]
+    except Exception:
+        return None
+
+
+def legacy_identity_hash(proxy):
+    """Pre-lane5 unsalted hash, for migrating stored rows only."""
     ident = proxy_identity(proxy)
     if ident is None:
         return None
@@ -148,20 +175,47 @@ def identity_hash(proxy):
         "\x1f".join(str(p) for p in ident).encode("utf-8")).hexdigest()
 
 
+def identity_hash(proxy):
+    """HMAC-SHA256 of the proxy identity (LOW-16).
+
+    Falls back to the legacy hash only when the master key is
+    unavailable, so a broken-key install degrades to the old
+    behaviour instead of losing every verdict/spare.
+    """
+    ident = proxy_identity(proxy)
+    if ident is None:
+        return None
+    key = _identity_hmac_key()
+    if not key:
+        return legacy_identity_hash(proxy)
+    return _hmac.new(
+        key, ("antidetect-proxy-identity\x1f"
+              + "\x1f".join(str(p) for p in ident)).encode("utf-8"),
+        hashlib.sha256).hexdigest()
+
+
 def public_proxy(proxy):
-    """Password-free view of a proxy dict (name/type/host/port/user)."""
+    """Credential-free view of a proxy dict (LOW-16: username is
+    credential material and no longer rides public views)."""
     if not isinstance(proxy, dict):
         return None
-    out = {k: proxy.get(k) for k in ("name", "type", "host", "port",
-                                     "username")
+    out = {k: proxy.get(k) for k in ("name", "type", "host", "port")
            if proxy.get(k) is not None}
+    if out:
+        out["has_auth"] = bool(proxy.get("username")
+                               or proxy.get("password"))
     return out or None
 
 
 def _classify_reason(error):
     text = str(error or "").lower()
-    if "407" in text or "auth" in text or "403" in text:
+    # MED-7: only 407 is proxy-auth. A target-side 403/429 (check
+    # service blocking the exit) must not bench a working proxy
+    # as unavailable/auth.
+    if "407" in text or "proxy authentication" in text:
         return "auth"
+    if "403" in text or "429" in text:
+        return "target_blocked"
     if "timed out" in text or "timeout" in text:
         return "timeout"
     if "getaddrinfo" in text or "name or service" in text \
@@ -255,7 +309,8 @@ class BulkProxyTools:
         with self._lock, self._connect() as conn:
             row = conn.execute(
                 "SELECT * FROM proxy_check_verdicts"
-                " WHERE identity_hash = ?", (h,)).fetchone()
+                " WHERE identity_hash IN (?, ?)",
+                (h, legacy_identity_hash(proxy))).fetchone()
         if not row:
             return None
         verdict = dict(row)
@@ -269,6 +324,11 @@ class BulkProxyTools:
     def _store_verdict(self, proxy, verdict):
         h = identity_hash(proxy)
         with self._lock, self._connect() as conn:
+            # Migrate: drop any legacy-hash row for this identity.
+            conn.execute(
+                "DELETE FROM proxy_check_verdicts"
+                " WHERE identity_hash = ?",
+                (legacy_identity_hash(proxy),))
             conn.execute(
                 "INSERT OR REPLACE INTO proxy_check_verdicts"
                 " (identity_hash, proxy_name, host, port, ptype, verdict,"
@@ -285,10 +345,8 @@ class BulkProxyTools:
     def _one_attempt(self, proxy):
         if self._checker is not None:
             return self._checker(proxy)
-        auth = ""
-        if proxy.get("username"):
-            auth = "%s:%s" % (proxy["username"],
-                              proxy.get("password") or "")
+        from src.proxy.relay import proxy_auth_string
+        auth = proxy_auth_string(proxy)
         return self._proxies.check_endpoint(
             proxy["host"], int(proxy["port"]),
             proxy.get("type") or "http", auth=auth)
@@ -311,6 +369,7 @@ class BulkProxyTools:
             except Exception:
                 direct = None
         successes, latencies, exits, last_error = 0, [], [], None
+        transparent = False
         attempts_run = 0
         for _ in range(attempts):
             attempts_run += 1
@@ -318,6 +377,8 @@ class BulkProxyTools:
                 result = self._one_attempt(proxy) or {}
             except Exception as exc:  # probe blew up: count as failure
                 result = {"ok": False, "error": str(exc)[:200]}
+            if result.get("transparent_xff"):
+                transparent = True
             if result.get("ok") and result.get("exit_ip"):
                 successes += 1
                 exits.append(str(result["exit_ip"]).split(",")[0].strip())
@@ -332,7 +393,11 @@ class BulkProxyTools:
                 break
         attempts = attempts_run
         reason = None
-        if successes and direct and all(e == direct for e in exits):
+        if transparent:
+            # XFF chain seen at the check target: the real IP is
+            # being forwarded (LOW-16 transparency check).
+            verdict, reason = "failed", "proxy_bypassed"
+        elif successes and direct and all(e == direct for e in exits):
             verdict, reason = "failed", "proxy_bypassed"
         elif successes == attempts and len(set(exits)) == 1:
             verdict = "working"
@@ -403,8 +468,16 @@ class BulkProxyTools:
                 except Exception:
                     # H7: one bad spare must not brick the pool.
                     password, unreadable = None, True
+        username = row["username"]
+        if username is not None:
+            from src.security.crypto import decrypt_str, is_encrypted
+            if is_encrypted(username):
+                try:
+                    username = decrypt_str(username[len("enc:"):])
+                except Exception:
+                    username, unreadable = None, True
         out = {"name": row["name"], "host": row["host"],
-               "port": row["port"], "username": row["username"],
+               "port": row["port"], "username": username,
                "password": password, "type": row["ptype"]}
         if unreadable:
             out["_password_unreadable"] = True
@@ -430,14 +503,23 @@ class BulkProxyTools:
                 # "enc:"-prefixed real password.
                 from src.security.crypto import encrypt_str
                 password = "enc:" + encrypt_str(password)
+            username = proxy.get("username")
+            if username is not None:
+                from src.security.crypto import encrypt_str
+                username = "enc:" + encrypt_str(username)
             with self._lock, self._connect() as conn:
+                # Legacy-hash row = same spare: migrate its PK.
+                conn.execute(
+                    "UPDATE OR IGNORE spare_proxies"
+                    " SET identity_hash = ? WHERE identity_hash = ?",
+                    (h, legacy_identity_hash(proxy)))
                 cur = conn.execute(
                     "INSERT OR IGNORE INTO spare_proxies"
                     " (identity_hash, name, host, port, username,"
                     "  password, ptype, added_at)"
                     " VALUES (?,?,?,?,?,?,?,?)",
                     (h, proxy.get("name"), proxy["host"],
-                     int(proxy["port"]), proxy.get("username"), password,
+                     int(proxy["port"]), username, password,
                      proxy.get("type") or "http", self._now()))
                 conn.commit()
             (added if cur.rowcount else skipped).append(
@@ -449,7 +531,17 @@ class BulkProxyTools:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM spare_proxies ORDER BY added_at").fetchall()
-        return [self._spare_row_to_proxy(r) for r in rows]
+            proxies = [self._spare_row_to_proxy(r) for r in rows]
+            for row, proxy in zip(rows, proxies):
+                new_h = identity_hash(proxy)
+                if new_h and row["identity_hash"] != new_h:
+                    conn.execute(
+                        "UPDATE OR IGNORE spare_proxies"
+                        " SET identity_hash = ?"
+                        " WHERE identity_hash = ?",
+                        (new_h, row["identity_hash"]))
+            conn.commit()
+        return proxies
 
     def _in_use_hashes(self, exclude_profiles=()):
         """{identity_hash: use_count} for assigned proxies.
@@ -538,7 +630,8 @@ class BulkProxyTools:
             return False
         with self._lock, self._connect() as conn:
             cur = conn.execute(
-                "DELETE FROM spare_proxies WHERE identity_hash = ?", (h,))
+                "DELETE FROM spare_proxies WHERE identity_hash IN (?, ?)",
+                (h, legacy_identity_hash(proxy)))
             conn.commit()
         return cur.rowcount > 0
 

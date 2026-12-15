@@ -150,6 +150,18 @@ class WarmupRunner:
                 if isinstance(params.get(key), (int, float)):
                     params[key] = round(
                         params[key] * rng.uniform(0.8, 1.3), 2)
+        # Lane8 L4: step order/timing were identical across profiles.
+        # Swap adjacent dwell/scroll pairs at random (both are passive
+        # browsing; navigation/watch/cookie order is preserved).
+        steps = varied.steps
+        i = 0
+        while i + 1 < len(steps):
+            if {steps[i].action, steps[i + 1].action} == \
+                    {"dwell", "human_scroll"} and rng.random() < 0.5:
+                steps[i], steps[i + 1] = steps[i + 1], steps[i]
+                i += 2
+            else:
+                i += 1
         return varied
 
     @staticmethod
@@ -224,6 +236,9 @@ class WarmupRunner:
         steps_executed = 0
         steps_ok = 0
         acquired_lock = None
+        added_running = False  # only the run that added the marker
+        # may remove it (lane8 M2: a refused second run used to delete
+        # the first run's marker, admitting a concurrent third run)
         scenario_name = ""
         scenario_id = ""
 
@@ -252,14 +267,22 @@ class WarmupRunner:
                     already = profile_name in _RUNNING_PROFILES
                     if not already:
                         _RUNNING_PROFILES.add(profile_name)
+                        added_running = True
                 if already:
                     errors.append(
                         "warmup already running for profile '%s'"
                         % profile_name)
                     persona = None
                 elif profile_lock is None:
-                    acquired_lock, lock_error = self._acquire_lock(
-                        profile_name, engine_name)
+                    try:
+                        acquired_lock, lock_error = self._acquire_lock(
+                            profile_name, engine_name)
+                    except Exception as exc:
+                        # Non-ProfileLockedError must not leak the
+                        # running marker (profile stuck "already
+                        # running" for the process lifetime).
+                        acquired_lock, lock_error = None, (
+                            "profile lock failed: %s" % exc)
                     if lock_error:
                         errors.append(lock_error)
                         persona = None
@@ -274,6 +297,10 @@ class WarmupRunner:
                             warnings.append(warning)
                     if not errors:
                         try:
+                            _lock = profile_lock or acquired_lock
+                            if _lock is not None:
+                                persona = dict(
+                                    persona, _profile_lock=_lock)
                             launched = self._launch_persona(
                                 persona, headless)
                         except Exception as exc:
@@ -313,11 +340,28 @@ class WarmupRunner:
                                              "relay_dead_reason", None)
                         if relay_dead:
                             errors.append(relay_dead)
+                        # F11: close-and-confirm; lock released
+                        # only on proven exit.
                         try:
-                            launched.close()
+                            from src.profiles.lifecycle import (
+                                close_and_confirm)
+                            if not close_and_confirm(
+                                    launched,
+                                    lock=acquired_lock,
+                                    label="warmup '%s'"
+                                    % profile_name):
+                                warnings.append(
+                                    "browser exit unconfirmed; "
+                                    "profile lock retained")
+                                errors.append(
+                                    "browser exit unconfirmed")
+                                acquired_lock = None
+                                # caller-held lock: signal via result
+                                warnings.append(
+                                    "exit_unconfirmed")
+                            else:
+                                acquired_lock = None
                         except Exception as exc:
-                            # A close failure does not undo completed steps;
-                            # surface it as a warning, not a failed run.
                             warnings.append("close failed: %s" % exc)
             finally:
                 if acquired_lock is not None:
@@ -325,8 +369,9 @@ class WarmupRunner:
                         acquired_lock.release()
                     except Exception:
                         pass
-                with _RUNNING_LOCK:
-                    _RUNNING_PROFILES.discard(profile_name)
+                if added_running:
+                    with _RUNNING_LOCK:
+                        _RUNNING_PROFILES.discard(profile_name)
         except Exception as exc:  # belt-and-suspenders: run() never raises
             logger.exception("warmup run crashed for %s", profile_name)
             errors.append("internal error: %s" % exc)
@@ -351,4 +396,5 @@ class WarmupRunner:
             "headless": headless,
             "engine": engine_name,
             "proxy_status": proxy_status,
+            "exit_unconfirmed": "exit_unconfirmed" in warnings,
         }

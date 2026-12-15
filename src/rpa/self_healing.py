@@ -161,9 +161,33 @@ class RecipeValidationError(ValueError):
 #  Recipe loading / validation
 # ──────────────────────────────────────────────────────────────
 
+def _as_bool(value, default=False, name="value"):
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in ("true", "yes", "1", "on"):
+            return True
+        if v in ("false", "no", "0", "off", ""):
+            return False
+    raise RecipeValidationError("%s must be a boolean, got %r"
+                                % (name, value))
+
+
 def _normalize_selector(entry: Any, source: str) -> SelectorSpec:
     """Normalize one ``primary`` / ``fallbacks`` entry into a SelectorSpec."""
     if isinstance(entry, dict):
+        unknown = set(entry) - {"role", "name", "text", "testid"}
+        if unknown:
+            raise RecipeValidationError(
+                "selector mapping has unknown keys %s" % sorted(unknown))
+        for k, v in entry.items():
+            if not isinstance(v, str) or not v.strip():
+                raise RecipeValidationError(
+                    "selector %s must be a non-empty string, got %r"
+                    % (k, v))
         if "role" in entry:
             return SelectorSpec("role", {"role": entry["role"],
                                          "name": entry.get("name", "")}, source)
@@ -200,22 +224,49 @@ class SelfHealingRecipe:
     def from_dict(cls, data: Dict[str, Any]) -> "SelfHealingRecipe":
         if not isinstance(data, dict):
             raise RecipeValidationError("recipe must be a mapping")
+        unknown_top = set(data) - {"meta", "steps"}
+        if unknown_top:
+            raise RecipeValidationError(
+                "recipe has unknown keys %s" % sorted(unknown_top))
         meta = data.get("meta") or {}
         steps = data.get("steps") or []
         if not isinstance(meta, dict) or not isinstance(steps, list):
             raise RecipeValidationError("recipe needs 'meta' mapping and 'steps' list")
+        unknown_meta = set(meta) - {"name", "version", "description"}
+        if unknown_meta:
+            raise RecipeValidationError(
+                "meta has unknown keys %s" % sorted(unknown_meta))
+        try:
+            version = int(meta.get("version", 1))
+        except (TypeError, ValueError):
+            raise RecipeValidationError(
+                "meta.version must be an integer, got %r"
+                % meta.get("version"))
+        if version < 1:
+            raise RecipeValidationError("meta.version must be >= 1")
         meta = {
             "name": str(meta.get("name", "unnamed")),
-            "version": int(meta.get("version", 1)),
+            "version": version,
             "description": str(meta.get("description", "")),
         }
         if not steps:
             raise RecipeValidationError("recipe needs at least one step")
+        _STEP_KEYS = {
+            "id", "action", "url", "value", "key", "script", "path",
+            "attribute", "timeout_ms", "timeout", "checked", "file",
+            "label", "primary", "fallbacks", "repair", "humanize",
+            "optional", "allow_empty",
+        }
         seen = set()
         norm_steps = []
         for i, raw in enumerate(steps):
             if not isinstance(raw, dict):
                 raise RecipeValidationError(f"step #{i} must be a mapping")
+            unknown = set(raw) - _STEP_KEYS
+            if unknown:
+                raise RecipeValidationError(
+                    "step #%d has unknown keys %s (typo'd keys used "
+                    "to be silently dropped)" % (i, sorted(unknown)))
             step_id = str(raw.get("id") or f"step_{i + 1}")
             if step_id in seen:
                 raise RecipeValidationError(f"duplicate step id: {step_id!r}")
@@ -227,20 +278,65 @@ class SelfHealingRecipe:
                     f"(known: {sorted(_KNOWN_ACTIONS)})")
             step = {"id": step_id, "action": action}
             for key in ("url", "value", "key", "script", "path", "attribute",
-                        "timeout_ms", "timeout", "checked", "file", "label"):
+                        "timeout_ms", "timeout", "file", "label"):
                 if key in raw and raw[key] is not None:
                     step[key] = raw[key]
+            if "checked" in raw and raw["checked"] is not None:
+                step["checked"] = _as_bool(raw["checked"], True,
+                                           "checked")
+            for _bk in ("humanize", "optional", "allow_empty"):
+                if _bk in raw and raw[_bk] is not None:
+                    step[_bk] = _as_bool(raw[_bk], False, _bk)
+            # Required fields per action (lane8 M9: goto with only a
+            # selector validated, then always failed at runtime).
+            _required = {"goto": "url", "fill": "value",
+                         "evaluate": "script", "press": "key",
+                         "screenshot": "path", "upload": "file",
+                         "get_attribute": "attribute",
+                         "select": "value"}
+            if action in _required and (
+                    _required[action] not in step
+                    or step[_required[action]] is None
+                    or (isinstance(step[_required[action]], str)
+                        and not step[_required[action]].strip()
+                        and _required[action] != "value")):
+                raise RecipeValidationError(
+                    "step %r: action %r needs %r"
+                    % (step_id, action, _required[action]))
             if action not in _NO_SELECTOR_ACTIONS:
                 if not raw.get("primary"):
                     raise RecipeValidationError(
                         f"step {step_id!r}: action {action!r} needs 'primary' selector")
                 step["primary"] = _normalize_selector(raw["primary"], "primary")
-                fallbacks = []
-                for n, fb in enumerate(raw.get("fallbacks") or []):
-                    fallbacks.append(
-                        _normalize_selector(fb, f"fallback[{n}]"))
-                step["fallbacks"] = fallbacks
-            if isinstance(raw.get("repair"), dict):
+                raw_fallbacks = raw.get("fallbacks") or []
+                if not isinstance(raw_fallbacks, list):
+                    raise RecipeValidationError(
+                        "step %r: fallbacks must be a list, got %r "
+                        "(a string used to split into characters)"
+                        % (step_id, raw_fallbacks))
+                step["fallbacks"] = [
+                    _normalize_selector(fb, f"fallback[{n}]")
+                    for n, fb in enumerate(raw_fallbacks)]
+            elif raw.get("primary") or raw.get("fallbacks"):
+                raise RecipeValidationError(
+                    "step %r: action %r takes no selector"
+                    % (step_id, action))
+            if "repair" in raw and raw["repair"] is not None:
+                if not isinstance(raw["repair"], dict):
+                    raise RecipeValidationError(
+                        "step %r: repair must be a mapping, got %r"
+                        % (step_id, raw["repair"]))
+                unknown_repair = set(raw["repair"]) - {
+                    "text_hint", "text", "role", "name"}
+                if unknown_repair:
+                    raise RecipeValidationError(
+                        "step %r: repair has unknown keys %s"
+                        % (step_id, sorted(unknown_repair)))
+                for k, v in raw["repair"].items():
+                    if not isinstance(v, str):
+                        raise RecipeValidationError(
+                            "step %r: repair.%s must be a string"
+                            % (step_id, k))
                 step["repair"] = dict(raw["repair"])
             norm_steps.append(step)
         return cls(meta, norm_steps)
@@ -272,7 +368,7 @@ class SelfHealingRecipe:
             raw = {"id": step["id"], "action": step["action"]}
             for key in ("url", "value", "key", "script", "path", "attribute",
                         "timeout_ms", "timeout", "checked", "file", "label",
-                        "repair"):
+                        "repair", "humanize", "optional", "allow_empty"):
                 if key in step:
                     raw[key] = step[key]
             if "primary" in step:
@@ -311,10 +407,19 @@ def _probe_locator(page, spec: SelectorSpec, timeout_ms: int = 1500) -> Tuple[bo
         elif spec.kind == "xpath":
             loc = page.locator(f"xpath={spec.value}")
         elif spec.kind == "role":
-            loc = page.get_by_role(spec.value["role"],
-                                   name=spec.value.get("name") or None)
+            # Exact accessible name (lane8 M4: substring matching
+            # probed .first, which may be an ancestor container).
+            _name = spec.value.get("name") or None
+            try:
+                loc = page.get_by_role(spec.value["role"], name=_name,
+                                       exact=True)
+            except TypeError:
+                loc = page.get_by_role(spec.value["role"], name=_name)
         elif spec.kind == "text":
-            loc = page.get_by_text(spec.value["text"])
+            try:
+                loc = page.get_by_text(spec.value["text"], exact=True)
+            except TypeError:
+                loc = page.get_by_text(spec.value["text"])
         elif spec.kind == "testid":
             loc = page.get_by_test_id(spec.value["testid"])
         else:
@@ -379,59 +484,89 @@ def _repair_candidates(step: Dict[str, Any]) -> List[Tuple[str, SelectorSpec, st
             f"re-query by ARIA role={role!r}",
         ))
 
-    # 3. Attribute variations of a CSS primary.
+    # 3. Attribute variations of a CSS primary. Lane8 M4: identity
+    # transforms (#id -> [id="id"], CSS -> XPath, .cls -> [class~=])
+    # match the identical element set and only "heal" transient probe
+    # misses, minting pointless patches; partial matches
+    # ([class*="btn"]) heal onto the WRONG element (.btnfoo). Only
+    # genuinely different, exact-token variations remain:
+    # case-insensitive attribute value and hyphen/underscore swaps.
     if primary is not None and primary.kind == "css":
         css = primary.value
-        # #id  ->  [id="id"] ;  .cls  ->  [class*="cls"]
-        m = re.fullmatch(r"#([\w\-:]+)", css)
-        if m:
+        for attr, pat in (("id", r"#([\w\-:]+)"),
+                          ("class", r"\.([\w\-:]+)"),
+                          ("name", r'\[name=["\']?([\w\-]+)["\']?\]')):
+            m = re.fullmatch(pat, css)
+            if not m:
+                continue
+            token = m.group(1)
+            op = "~=" if attr == "class" else "="
             cands.append((
                 "attribute_variation",
-                SelectorSpec("css", f'[id="{m.group(1)}"]',
+                SelectorSpec("css", f'[{attr}{op}"{token}" i]',
                              "repair:attribute_variation"),
-                f"attribute variation of {css!r}",
+                f"case-insensitive {attr} variation of {css!r}",
             ))
-        m = re.fullmatch(r"\.([\w\-:]+)", css)
-        if m:
-            cands.append((
-                "attribute_variation",
-                SelectorSpec("css", f'[class*="{m.group(1)}"]',
-                             "repair:attribute_variation"),
-                f"attribute variation of {css!r}",
-            ))
-        # [name="x"] with different quoting / partial match
-        m = re.fullmatch(r'\[name=["\']?([\w\-]+)["\']?\]', css)
-        if m:
-            cands.append((
-                "attribute_variation",
-                SelectorSpec("css", f'[name*="{m.group(1)}"]',
-                             "repair:attribute_variation"),
-                f"partial-match variation of {css!r}",
-            ))
-
-    # 4. XPath translation of a simple CSS primary.
-    if primary is not None and primary.kind == "css":
-        css = primary.value
-        m = re.fullmatch(r"#([\w\-:]+)", css)
-        if m:
-            cands.append((
-                "xpath_translation",
-                SelectorSpec("xpath", f"//*[@id='{m.group(1)}']",
-                             "repair:xpath_translation"),
-                f"XPath translation of {css!r}",
-            ))
-        m = re.fullmatch(r"\.([\w\-:]+)", css)
-        if m:
-            cands.append((
-                "xpath_translation",
-                SelectorSpec("xpath",
-                             f"//*[contains(@class,'{m.group(1)}')]",
-                             "repair:xpath_translation"),
-                f"XPath translation of {css!r}",
-            ))
+            for swapped in {token.replace("-", "_"),
+                            token.replace("_", "-")} - {token}:
+                if attr == "id":
+                    sel = "#" + swapped
+                elif attr == "class":
+                    sel = "." + swapped
+                else:
+                    sel = f'[name="{swapped}"]'
+                cands.append((
+                    "attribute_variation",
+                    SelectorSpec("css", sel,
+                                 "repair:attribute_variation"),
+                    f"hyphen/underscore variation of {css!r}",
+                ))
+            break
 
     return cands
 
+
+
+def _primary_tag(step) -> str:
+    """Tag implied by a CSS primary like ``button[type=submit]``."""
+    primary = step.get("primary") if isinstance(step, dict) else None
+    if primary is not None and getattr(primary, "kind", None) == "css":
+        m = re.match(r"^([a-zA-Z][\w-]*)", primary.value or "")
+        if m:
+            return m.group(1).lower()
+    return ""
+
+
+def _candidate_tag(page, spec) -> str:
+    """Tag of the candidate's first match, "" when unknown."""
+    try:
+        if spec.kind == "css":
+            loc = page.locator(spec.value)
+        elif spec.kind == "xpath":
+            loc = page.locator(f"xpath={spec.value}")
+        elif spec.kind == "role":
+            loc = page.get_by_role(spec.value["role"],
+                                   name=spec.value.get("name") or None)
+        elif spec.kind == "text":
+            loc = page.get_by_text(spec.value["text"])
+        elif spec.kind == "testid":
+            loc = page.get_by_test_id(spec.value["testid"])
+        else:
+            return ""
+        tag = loc.first.evaluate(
+            "el => (el.tagName || '').toLowerCase()")
+        return tag if isinstance(tag, str) else ""
+    except Exception:
+        return ""
+
+
+def _plausible_candidate(page, step, spec) -> bool:
+    """Reject repairs landing on a different element kind (M4)."""
+    want = _primary_tag(step)
+    if not want:
+        return True
+    got = _candidate_tag(page, spec)
+    return not got or got == want
 
 # ──────────────────────────────────────────────────────────────
 #  Version store (snapshots + rollback)
@@ -456,6 +591,10 @@ class RecipeVersionStore:
 
     def _recipe_dir(self, name: str) -> str:
         d = os.path.join(self._versions_dir, _safe_name(name))
+        if os.path.dirname(os.path.abspath(d)) != \
+                os.path.abspath(self._versions_dir):
+            raise ValueError("recipe name escapes versions dir: %r"
+                             % name)
         os.makedirs(d, exist_ok=True)
         return d
 
@@ -467,8 +606,12 @@ class RecipeVersionStore:
             return default
 
     def _write_json(self, path: str, data: Any) -> None:
-        with open(path, "w", encoding="utf-8") as fh:
+        # Atomic (lane8 L8): a crash mid-write must not reset the
+        # current pointer / failure counter.
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=2)
+        os.replace(tmp, path)
 
     # ── public API ────────────────────────────────────────────
 
@@ -483,9 +626,22 @@ class RecipeVersionStore:
         d = self._recipe_dir(recipe.name)
         v = recipe.version
         path = os.path.join(d, f"v{v}.yaml")
-        if not os.path.exists(path):
-            with open(path, "w", encoding="utf-8") as fh:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as fh:
+                existing = fh.read()
+            if existing != recipe.to_yaml():
+                # Same version, different content: keeping the stale
+                # snapshot would promote/roll back to the wrong
+                # recipe later (lane8 L8). Refuse loudly.
+                raise ValueError(
+                    "recipe %r version %d already snapshotted with "
+                    "different content; bump meta.version"
+                    % (recipe.name, v))
+        else:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
                 fh.write(recipe.to_yaml())
+            os.replace(tmp, path)
         current = self.current_version(recipe.name)
         if current is None or v > current:
             self._write_json(os.path.join(d, "current.json"),
@@ -584,7 +740,9 @@ class RecipeVersionStore:
 
 
 def _safe_name(name: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip("_") or "unnamed"
+    # ".." must not escape versions/ (lane8 L8).
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(name)).strip("._")
+    return cleaned or "unnamed"
 
 
 # ──────────────────────────────────────────────────────────────
@@ -607,7 +765,8 @@ def _step_to_activity(step: Dict[str, Any], selector: Optional[str]) -> Dict[str
     if selector:
         act["selector"] = selector
     for key in ("url", "value", "key", "script", "path", "attribute",
-                "timeout", "timeout_ms", "checked", "file"):
+                "timeout", "timeout_ms", "checked", "file", "humanize",
+                "optional", "allow_empty"):
         if key in step:
             act[key] = step[key]
     # Engine reads ``timeout`` for wait_for; accept ``timeout_ms`` too.
@@ -619,6 +778,18 @@ def _step_to_activity(step: Dict[str, Any], selector: Optional[str]) -> Dict[str
 # ──────────────────────────────────────────────────────────────
 #  The runner
 # ──────────────────────────────────────────────────────────────
+
+def _redact_html(html: str) -> str:
+    """Strip field values / token-ish attributes from snapshot HTML."""
+    html = re.sub(r'(?i)(value\s*=\s*")[^"]*(")', r"\1<redacted>\2",
+                  html)
+    html = re.sub(r"(?i)(value\s*=\s*')[^']*(')", r"\1<redacted>\2",
+                  html)
+    html = re.sub(
+        r'(?i)((?:token|secret|password|api[_-]?key)[\w-]*\s*=\s*")'
+        r'[^"]*(")', r"\1<redacted>\2", html)
+    return html
+
 
 class SelfHealingRunner:
     """Runs a self-healing recipe against an injected Playwright page.
@@ -659,7 +830,8 @@ class SelfHealingRunner:
         self.work_dir = work_dir or _DEFAULT_WORK_DIR
         self.delay = delay or {}
         self.step_executor = step_executor or _default_step_executor
-        self.promote_repairs = promote_repairs
+        self.promote_repairs = _as_bool(promote_repairs, False,
+                                        "promote_repairs")
         self.failures_before_rollback = failures_before_rollback
         self.versions = RecipeVersionStore(self.work_dir)
         self.snapshots_dir = os.path.join(self.work_dir, "snapshots")
@@ -724,7 +896,8 @@ class SelfHealingRunner:
         except Exception:
             pass
         try:
-            html = (self.page.content() or "")[:_SNAPSHOT_HTML_CHARS]
+            html = _redact_html(
+                (self.page.content() or "")[:_SNAPSHOT_HTML_CHARS])
         except Exception:
             pass
         shot_name = f"{self.run_id}_{step['id']}.png"
@@ -747,14 +920,42 @@ class SelfHealingRunner:
             captured_at=datetime.now().isoformat(timespec="seconds"),
         )
         out = os.path.join(self.snapshots_dir, f"{self.run_id}_{step['id']}.json")
+        written = False
         try:
-            with open(out, "w", encoding="utf-8") as fh:
+            tmp = out + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(snap.to_dict(), fh, indent=2)
+            os.replace(tmp, out)
+            written = True
+            # Snapshots can contain page content: owner-only, and
+            # bounded retention (lane8 L8).
+            for _f in (out, shot_path):
+                if _f and os.path.exists(_f):
+                    try:
+                        os.chmod(_f, 0o600)
+                    except OSError:
+                        pass
+            self._prune_snapshots()
+        except OSError as exc:
+            self._log(f"    📸 snapshot write FAILED: {exc}")
+        self.snapshots.append(snap)
+        if written:
+            self._log(f"    📸 snapshot → {out}")
+        return snap
+
+    def _prune_snapshots(self, keep=50):
+        try:
+            files = [os.path.join(self.snapshots_dir, f)
+                     for f in os.listdir(self.snapshots_dir)]
+            files = [f for f in files if os.path.isfile(f)]
+            files.sort(key=lambda f: os.path.getmtime(f))
+            for f in files[:max(0, len(files) - keep)]:
+                try:
+                    os.unlink(f)
+                except OSError:
+                    pass
         except OSError:
             pass
-        self.snapshots.append(snap)
-        self._log(f"    📸 snapshot → {out}")
-        return snap
 
     # ── sandbox repair (read-only probes only) ─────────────────
 
@@ -767,6 +968,10 @@ class SelfHealingRunner:
                       f"{_selector_label(spec)} → "
                       f"{'HIT' if found else 'miss (' + err + ')'}")
             if not found:
+                continue
+            if not _plausible_candidate(self.page, step, spec):
+                self._log(f"    🔧 repair candidate rejected "
+                          f"(tag mismatch): {_selector_label(spec)}")
                 continue
             patch = RepairPatch(
                 patch_id=f"{self.run_id}-{step['id']}-{strategy}",
@@ -787,8 +992,22 @@ class SelfHealingRunner:
 
     # ── step execution ────────────────────────────────────────
 
-    def run_step(self, step: Dict[str, Any]) -> bool:
-        """Execute one step with self-healing. Returns True on success."""
+    # Actions whose dispatch can change page/server state: after one
+    # fails, trying another selector can double-submit (lane8 M10).
+    _MUTATING_ACTIONS = frozenset({
+        "click", "fill", "select", "check", "upload", "press",
+        "evaluate", "goto", "dialog",
+    })
+
+    def run_step(self, step: Dict[str, Any], _depth: int = 0) -> bool:
+        """Execute one step with self-healing. Returns True on success.
+
+        Repair promotion is bounded to ONE attempt per step (lane8
+        H4: promote -> re-derive same candidate -> promote looped
+        forever minting versions), an identical selector is never
+        re-promoted, and a mutating action that was dispatched and
+        failed is never re-dispatched via fallback/repair (M10).
+        """
         label = step.get("label", step["id"])
         action = step["action"]
         self._log(f"  → [{step['id']}] {action} {label}")
@@ -799,12 +1018,9 @@ class SelfHealingRunner:
             self._log(f"    {'✓' if ok else '✗'} [{step['id']}] {action}")
             return ok
 
-        # Try each declared selector in order: a probe hit whose action
-        # then fails (intercepted click, covered element) falls through
-        # to the next fallback and finally to repair (F7/M4 — the
-        # standalone runner used to snapshot and give up).
         tried: List[AttemptRecord] = []
         last_error = ""
+        dispatched = False
         for spec in self.recipe.selectors_for(step):
             label_sel = _selector_label(spec)
             found, err = _probe_locator(self.page, spec)
@@ -819,6 +1035,7 @@ class SelfHealingRunner:
             engine_selector = (spec.value if spec.kind in ("css", "xpath")
                                else _playwright_selector_string(spec))
             activity = _step_to_activity(step, engine_selector)
+            dispatched = True
             ok, _ = self.step_executor(self.page, activity, self.delay,
                                        self.job_id)
             if ok:
@@ -827,23 +1044,37 @@ class SelfHealingRunner:
                 return True
             last_error = "action failed via %s (%s)" % (spec.source,
                                                         label_sel)
-            self._log(f"    ✗ [{step['id']}] {last_error}; trying next")
+            self._log(f"    ✗ [{step['id']}] {last_error}")
+            if action in self._MUTATING_ACTIONS:
+                # Outcome unknown: do not try the next selector.
+                break
         err = last_error or ("all selectors failed: " + "; ".join(
             f"{a.source} ({a.error})" for a in tried))
         self._capture_snapshot(step, tried, err)
         patch = self._attempt_repair(step)
-        if patch is not None and self.promote_repairs:
+        if patch is not None:
+            proposed_label = _selector_label(SelectorSpec(
+                patch.proposed["kind"], patch.proposed["value"]))
+            if proposed_label in {a.selector for a in tried}:
+                self._log(f"    ✗ [{step['id']}] repair proposes an "
+                          f"already-tried selector; not promoting")
+                return False
+        if patch is not None and self.promote_repairs \
+                and _depth == 0 and not dispatched:
             self.recipe = self.versions.promote_patch(patch)
             self._log(f"    ⬆ promoted repair → recipe v{self.recipe.version}")
             fresh = next(s for s in self.recipe.steps
                          if s["id"] == step["id"])
-            return self.run_step(fresh)
+            # Exactly one re-execution, no further repair/promotion.
+            return self.run_step(fresh, _depth=1)
         if patch is not None:
-            # Approved-by-config is off, but the validated repair can
-            # still be used for THIS run only when the caller opted in
-            # via promote_repairs; otherwise report honestly.
-            self._log(f"    ✗ [{step['id']}] FAILED "
-                      f"(repair proposed, not promoted)")
+            if dispatched:
+                self._log(f"    ✗ [{step['id']}] FAILED (repair "
+                          f"proposed; not executed — action already "
+                          f"dispatched once)")
+            else:
+                self._log(f"    ✗ [{step['id']}] FAILED "
+                          f"(repair proposed, not promoted)")
             return False
         self._log(f"    ✗ [{step['id']}] FAILED (no repair found)")
         return False
@@ -984,6 +1215,8 @@ def resolve_selector(page, primary, fallbacks=None, heal_hints=None):
             ok=found, error=err))
         if not found:
             continue
+        if not _plausible_candidate(page, step, spec):
+            continue
         patch = RepairPatch(
             patch_id=f"heal-{int(time.time() * 1000)}-{strategy}",
             recipe_name="", base_version=0, step_id="",
@@ -1084,7 +1317,8 @@ class DbRecipeVersionStore:
         from src.rpa import recipes as _recipes
         if not patch.get("new_selector"):
             raise ValueError("patch needs new_selector")
-        self.snapshot(recipe_id)
+        if patch.get("new_selector") == patch.get("old_selector"):
+            raise ValueError("patch selector is identical to current")
         recipe = _recipes.get_recipe(recipe_id, self.db_path)
         step_id = patch.get("step_id")
         old = patch.get("old_selector") or ""
@@ -1131,8 +1365,11 @@ class DbRecipeVersionStore:
             if updated:
                 break
         if not updated:
+            # No snapshot minted for a patch that does not apply
+            # (lane8 L8 version spam on failure).
             raise KeyError(
                 f"patch target {target}:{old!r} not in recipe {recipe_id!r}")
+        self.snapshot(recipe_id)
         return _recipes.update_recipe(recipe_id, recipe, self.db_path)
 
     def rollback(self, recipe_id: str,
@@ -1144,4 +1381,7 @@ class DbRecipeVersionStore:
             raise KeyError(f"no snapshots for recipe {recipe_id!r}")
         version = to_version if to_version is not None else max(versions)
         recipe = self.load_version(recipe_id, version)
+        # Snapshot current (possibly promoted) state first so the
+        # rollback itself is reversible (lane8 L8).
+        self.snapshot(recipe_id)
         return _recipes.update_recipe(recipe_id, recipe, self.db_path)

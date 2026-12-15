@@ -23,7 +23,8 @@ spec = app.openapi()
 spec["paths"] = {
     p: ops for p, ops in spec["paths"].items()
     if p.startswith("/api/v1/profiles")
-    or p.startswith("/api/v1/proxies")}
+    or p.startswith("/api/v1/proxies")
+    or p.startswith("/api/v1/migrate/adspower")}
 spec["info"] = {
     "title": "Antidetect Browser — Agent API",
     "version": "1.0.0",

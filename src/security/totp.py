@@ -115,13 +115,15 @@ class TotpStore:
         self._db_path = db_path or _paths.profiles_db()
         self._now = now_fn or time.time
         self._lock = threading.Lock()
-        os.makedirs(os.path.dirname(os.path.abspath(self._db_path)),
-                    exist_ok=True)
-        try:
-            os.chmod(os.path.dirname(os.path.abspath(self._db_path)),
-                     0o700)
-        except OSError:
-            pass
+        parent = os.path.dirname(os.path.abspath(self._db_path))
+        os.makedirs(parent, exist_ok=True)
+        # L6-21: only tighten OUR data home; a foreign db_path in
+        # a shared dir must not chmod that dir 0700.
+        if parent == os.path.abspath(_paths.data_dir()):
+            try:
+                os.chmod(parent, 0o700)
+            except OSError:
+                pass
         with self._connect() as conn:
             conn.execute(_SCHEMA)
             conn.commit()
@@ -145,9 +147,13 @@ class TotpStore:
         """
         from src.security.crypto import encrypt_str
         canonical, options = normalize_secret(secret)
+        if isinstance(digits, bool) or isinstance(period, bool):
+            raise ValueError("digits/period must be numbers")
         try:
-            digits = int(digits or options.get("digits") or 6)
-            period = int(period or options.get("period") or 30)
+            digits = int(digits if digits is not None
+                         else options.get("digits") or 6)
+            period = int(period if period is not None
+                         else options.get("period") or 30)
         except (TypeError, ValueError):
             raise ValueError("digits/period must be numbers")
         algorithm = str(algorithm or options.get("algorithm")
@@ -240,7 +246,11 @@ class TotpStore:
                     (profile_name,)).fetchone()
             except sqlite3.OperationalError:
                 prow = None
-        if prow is not None and prow["deleted_at"] is not None:
+        if prow is None:
+            # L6-21: ghost profile (row gone, secret remains)
+            # must not yield codes; mirror set_secret's guard.
+            raise KeyError(profile_name)
+        if prow["deleted_at"] is not None:
             raise ValueError(
                 "profile '%s' is in trash" % profile_name)
         row = self._row(profile_name)

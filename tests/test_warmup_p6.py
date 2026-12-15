@@ -59,11 +59,13 @@ class _FakePage:
         self.evals.append((expr, args))
         if self.video and "querySelector('video')" in expr:
             # A real playing <video>: currentTime advances per probe.
-            self._video_t += 2.0
+            self._video_t += 30.0
             # Ends after a few probes so the (sleep-stubbed) watch
             # loop terminates instead of busy-waiting watch_seconds.
+            # Lane8 L4: ended-early no longer satisfies the step, so
+            # the fake must actually advance past the requested watch.
             return {"ok": True, "paused": False,
-                    "ended": self._video_t >= 6.0,
+                    "ended": self._video_t >= 180.0,
                     "readyState": 4, "currentTime": self._video_t,
                     "duration": 600.0}
         return ""
@@ -108,7 +110,10 @@ def test_google_search_uses_template_and_repoints(page, executor):
 def test_google_search_defaults_to_google_template(page, executor):
     step = ScenarioStep("google_search", {"query": "hello world"}, "x")
     assert executor.execute_step(page, step) is True
-    assert page.gotos == ["https://www.google.com/search?q=hello+world&hl=en"]
+    # Lane8 L4: typed search is attempted first (homepage goto);
+    # the fake has no search box, so it falls back to the direct URL.
+    assert page.gotos == ["https://www.google.com/",
+                          "https://www.google.com/search?q=hello+world&hl=en"]
 
 
 def test_human_scroll_emits_wheel_events(page, executor):

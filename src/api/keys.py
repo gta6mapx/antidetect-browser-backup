@@ -200,8 +200,11 @@ class ApiKeyStore:
         scopes = list(dict.fromkeys(scopes or []))
         if not scopes:
             raise ValueError("at least one scope is required")
-        if expires_days is not None and not (0 < float(expires_days) <= 3650):
-            raise ValueError("expires_days must be in (0, 3650]")
+        if expires_days is not None and (
+                isinstance(expires_days, bool)
+                or not isinstance(expires_days, (int, float))
+                or not (0 < float(expires_days) <= 3650)):
+            raise ValueError("expires_days must be a number in (0, 3650]")
         for scope in scopes:
             if scope not in GRANTABLE_SCOPES:
                 raise ValueError(
@@ -281,7 +284,8 @@ class ApiKeyStore:
     @_locked
     def revoke(self, name_or_id) -> bool:
         """Revoke a key by name or id. Returns True when a key was revoked."""
-        if isinstance(name_or_id, int):
+        if isinstance(name_or_id, int) and not isinstance(
+                name_or_id, bool):
             cur = self._conn.execute(
                 "UPDATE api_keys SET revoked = 1 WHERE id = ? AND revoked = 0",
                 (name_or_id,),
@@ -298,7 +302,8 @@ class ApiKeyStore:
     @_locked
     def get(self, name_or_id) -> dict | None:
         """Public record for one key, or None."""
-        if isinstance(name_or_id, int):
+        if isinstance(name_or_id, int) and not isinstance(
+                name_or_id, bool):
             row = self._conn.execute(
                 "SELECT * FROM api_keys WHERE id = ?",
                 (name_or_id,)).fetchone()

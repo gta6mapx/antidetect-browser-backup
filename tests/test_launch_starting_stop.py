@@ -134,22 +134,22 @@ def test_stop_during_starting_ends_stopped_and_closes_late_browser(gui, monkeypa
     assert _wait_for(lambda: engine.launch_calls == 1)
     assert srv._v1_status("p-stop") == "starting"
 
-    # Stop during starting must WORK (Dec 14 2026: owner wedged in
-    # the GeoIP download, no browser tree existed, exit_unconfirmed
-    # stranded the lock for ~10 minutes). With no launched handle
-    # and no pinned tree, the confirmer finalizes stopped after the
-    # grace period instead of wedging; cancel stays set so a
-    # late-arriving browser is closed, never leaked.
+    # F1 (master-scan lane4): while the worker is inside
+    # engine.launch_profile a browser may already be opening, so
+    # stop must NOT finalize "stopped" / release the lock until
+    # the worker returns and closes the late browser. (The Dec 14
+    # finalize-early behaviour let a second launch open the same
+    # profile dir while the first browser was still coming up.)
     result = endpoints["stop"](srv._v1_request(), "p-stop")
-    assert result["status"] in ("stopping", "exit_unconfirmed",
-                                "stopped")
-    assert _wait_for(lambda: srv._v1_status("p-stop") == "stopped")
+    assert result["status"] in ("stopping", "exit_unconfirmed")
+    assert srv._v1_status("p-stop") in ("stopping",
+                                        "exit_unconfirmed")
 
     # The browser finally comes up: the worker must close it (shared
     # cleanup path), not leak it or flip the profile back to running.
     gate.set()
     assert _wait_for(lambda: engine.launched.closed)
-    assert srv._v1_status("p-stop") == "stopped"
+    assert _wait_for(lambda: srv._v1_status("p-stop") == "stopped")
 
 
 # ---------------------------------------------------------------------------
@@ -218,9 +218,13 @@ def test_stop_during_downloading_cancels_launch(gui, monkeypatch):
     assert _launch(gui, "p-dl") == {"status": "starting"}
     assert srv._v1_status("p-dl") == "downloading"
 
-    # Not "stopped" until the worker aborts and exit is proven.
+    # 1445224 semantics: stop before any browser exists finalizes
+    # stopped + releases the lock instead of wedging exit-unconfirmed
+    # for the whole download; the cancelled worker still aborts at
+    # the stage boundary below and never launches.
     result = endpoints["stop"](srv._v1_request(), "p-dl")
-    assert result["status"] in ("stopping", "exit_unconfirmed")
+    assert result["status"] in ("stopped", "stopping",
+                                "exit_unconfirmed")
 
     # The download finishes, but the cancelled worker must abort at the
     # stage boundary instead of launching the browser.

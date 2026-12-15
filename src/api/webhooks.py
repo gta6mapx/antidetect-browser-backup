@@ -69,6 +69,49 @@ def _locked(fn):
     return wrapper
 
 
+def _validate_webhook_url(url):
+    """Metadata/link-local blocked in every spelling browsers and
+    inet_aton accept (lane1/lane7 F3); loopback/LAN receivers are
+    explicitly allowed (admin-registered local n8n etc. is the
+    legitimate use). URL userinfo is refused (stored plaintext)."""
+    from urllib.parse import urlsplit as _split
+    parts = _split(url or "")
+    if parts.username or parts.password:
+        raise ValueError(
+            "webhook url must not embed credentials; use the "
+            "signing secret instead")
+    from src.agent_guard import normalize_host, _parse_aton_ipv4
+    host = normalize_host(parts.hostname or "")
+    if not host:
+        raise ValueError("webhook url host is not allowed")
+    if host == "metadata.google.internal" or host.endswith(
+            ".metadata.google.internal"):
+        raise ValueError(
+            "webhook url host is not allowed (metadata/link-local)")
+    import ipaddress
+    ip = _parse_aton_ipv4(host)
+    if ip is None:
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            ip = None
+    if ip is not None:
+        mapped = getattr(ip, "ipv4_mapped", None)
+        if mapped is not None:
+            ip = mapped
+        blocked = (
+            ipaddress.ip_network("169.254.0.0/16"),
+            ipaddress.ip_network("fe80::/10"),
+            ipaddress.ip_network("fd00:ec2::/32"),
+        )
+        if ip.is_unspecified or ip.is_multicast or any(
+                ip.version == net.version and ip in net
+                for net in blocked):
+            raise ValueError(
+                "webhook url host is not allowed "
+                "(metadata/link-local)")
+
+
 class WebhookStore:
     """SQLite-backed webhook registration.
 
@@ -114,6 +157,22 @@ class WebhookStore:
         return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
     @staticmethod
+    def _public_url(url):
+        # Never echo embedded credentials/query tokens (lane7 F3).
+        from urllib.parse import urlsplit, urlunsplit
+        try:
+            parts = urlsplit(url or "")
+            host = parts.hostname or ""
+            if ":" in host:
+                host = "[%s]" % host
+            netloc = host + (":%d" % parts.port if parts.port else "")
+            query = "***" if parts.query else ""
+            return urlunsplit((parts.scheme, netloc, parts.path,
+                               query, ""))
+        except Exception:
+            return "***"
+
+    @staticmethod
     def _row_to_public(row) -> dict:
         try:
             events = json.loads(row["events"] or "[]")
@@ -121,7 +180,7 @@ class WebhookStore:
             events = []
         return {
             "id": row["id"],
-            "url": row["url"],
+            "url": WebhookStore._public_url(row["url"]),
             "events": events,
             "created_at": row["created_at"],
             # The secret is never returned after registration; the test
@@ -138,13 +197,7 @@ class WebhookStore:
         url = (url or "").strip()
         if not (url.startswith("http://") or url.startswith("https://")):
             raise ValueError("webhook url must start with http:// or https://")
-        from urllib.parse import urlsplit as _split
-        _host = (_split(url).hostname or "").lower()
-        if not _host or _host in ("metadata.google.internal",) \
-                or _host.startswith("169.254.") \
-                or _host.startswith("fd00:ec2:"):
-            raise ValueError(
-                "webhook url host is not allowed (metadata/link-local)")
+        _validate_webhook_url(url)
         events = list(events) if events else list(EVENTS)
         for event in events:
             if event not in EVENTS:
@@ -223,7 +276,14 @@ def _deliver(url: str, secret: str, payload: dict) -> bool:
     class _NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *a, **k):
             return None
-    _opener = urllib.request.build_opener(_NoRedirect)
+    # No env proxy: payloads must never transit a proxy (lane7 F3);
+    # re-validate at delivery so legacy rows cannot reach metadata.
+    try:
+        _validate_webhook_url(url)
+    except ValueError:
+        return False
+    _opener = urllib.request.build_opener(
+        _NoRedirect, urllib.request.ProxyHandler({}))
     for attempt in range(_MAX_ATTEMPTS):
         try:
             req = urllib.request.Request(url, data=body, headers=headers,
@@ -281,11 +341,13 @@ _dispatcher_lock = threading.Lock()
 
 
 def get_dispatcher(db_path: str | None = None) -> WebhookStore:
-    """Process-wide :class:`WebhookStore` singleton (lazy, thread-safe)."""
+    """Process-wide dispatcher, keyed by resolved DB path so a
+    data-home switch/restore never serves a stale store (lane1)."""
     global _dispatcher
+    wanted = db_path or _api_db_path()
     with _dispatcher_lock:
-        if _dispatcher is None or db_path is not None:
-            _dispatcher = WebhookStore(db_path)
+        if _dispatcher is None or _dispatcher.db_path != wanted:
+            _dispatcher = WebhookStore(wanted)
         return _dispatcher
 
 

@@ -126,6 +126,14 @@ async def _run(scope: str, fn, *args):
         result = await anyio.to_thread.run_sync(lambda: fn(*args))
     except HTTPException as exc:
         raise RuntimeError(str(exc.detail)) from exc
+    except ValidationError as exc:
+        # Field/msg only — never echo submitted input (cookie
+        # values rode the raw ValidationError, lane1).
+        parts = ["%s: %s" % (".".join(str(x) for x in e.get("loc", ())),
+                             e.get("msg", "invalid"))
+                 for e in exc.errors()]
+        raise RuntimeError("invalid request: %s"
+                           % "; ".join(parts)) from None
     return json.dumps(result, indent=1)
 
 
@@ -614,8 +622,16 @@ def build_mcp_server() -> FastMCP:
             except ValueError as exc:
                 raise RuntimeError(
                     "cookies_json is not valid JSON: %s" % exc)
-        body = _v1.CookieImportBody(cookies=cookies,
-                                    text=text or None, clear=clear)
+        try:
+            body = _v1.CookieImportBody(cookies=cookies,
+                                        text=text or None,
+                                        clear=clear)
+        except ValidationError as exc:
+            parts = ["%s: %s" % (
+                ".".join(str(x) for x in e.get("loc", ())),
+                e.get("msg", "invalid")) for e in exc.errors()]
+            raise RuntimeError("invalid cookie import: %s"
+                               % "; ".join(parts)) from None
         return await _run(_keys.SCOPE_WRITE, _v1.v1_cookie_import,
                           name, body)
 

@@ -36,52 +36,67 @@ from src.behavior.human import human_scroll, new_rng
 
 logger = logging.getLogger(__name__)
 
-# Consent-button clicker shared by the cookie step (adapted from upstream
-# nazak-browser-studio, MIT). Runs harmlessly when no dialog is present.
+# Consent probe (lane8 M1): READ-ONLY. Returns where a consent button
+# is; the executor clicks it with the real mouse (trusted events) and
+# re-probes to verify the dialog actually went away. Text-label matches
+# only count inside a visible consent container — a bare "Accept"
+# button on a page with no cookie dialog is not consent. Known
+# consent-vendor selectors are specific enough to stand alone.
 COOKIE_CONSENT_JS = """
 () => {
-  // Strict consent matching (F7/H5): exact labels only. The old
-  // aria-label*="accept" / text-starts-with-"accept" matching happily
-  // clicked "Accept offer" and similar non-consent buttons.
-  const selectors = [
-    '#onetrust-accept-btn-handler',
-    '#sp-cc-accept',
-    'button#L2AGLb',
-    'button[jsname="b3VHJd"]',
-    'button[aria-label="Accept" i]',
-    'button[aria-label="Accept all" i]',
-    'button[aria-label="Accept cookies" i]',
-    'button[aria-label="I agree" i]',
-    '[data-testid="cookie-accept"]',
+  const visible = (el) => {
+    if (!el || el.disabled) return false;
+    const r = el.getBoundingClientRect();
+    if (!r.width || !r.height) return false;
+    const st = getComputedStyle(el);
+    return st.visibility !== 'hidden' && st.display !== 'none'
+           && st.opacity !== '0';
+  };
+  const containers = Array.from(document.querySelectorAll(
+    '[id*="cookie" i], [class*="cookie" i], [id*="consent" i],'
+    + ' [class*="consent" i], [id*="gdpr" i], [class*="gdpr" i],'
+    + ' [role="dialog"], [role="alertdialog"]'))
+    .filter(c => visible(c) && /cookie|consent|privacy|gdpr/i
+                 .test(c.textContent || ''));
+  const inConsent = (el) => containers.some(c => c.contains(el));
+  const known = [
+    '#onetrust-accept-btn-handler', '#sp-cc-accept', 'button#L2AGLb',
+    'button[jsname="b3VHJd"]', '[data-testid="cookie-accept"]',
     '[data-cy="cookieAccept"]'
   ];
-  for (const s of selectors) {
-    const el = document.querySelector(s);
-    if (el) { el.click(); return 'clicked:' + s; }
-  }
   const words = ['accept all', 'accept cookies', 'accept', 'i agree',
-                 'agree to cookies', 'allow all', 'allow cookies', 'got it'];
-  const candidates = document.querySelectorAll('button, a[role="button"], div[role="button"]');
+                 'agree to cookies', 'allow all', 'allow cookies',
+                 'got it', 'allow'];
+  const labelled = [
+    'button[aria-label="Accept" i]', 'button[aria-label="Accept all" i]',
+    'button[aria-label="Accept cookies" i]',
+    'button[aria-label="I agree" i]'
+  ];
+  const centre = (el, how) => {
+    const r = el.getBoundingClientRect();
+    return {state: 'button', x: r.x + r.width / 2,
+            y: r.y + r.height / 2, how: how,
+            dialog_present: containers.length > 0};
+  };
+  for (const sel of known) {
+    const el = document.querySelector(sel);
+    if (visible(el)) return centre(el, sel);
+  }
+  for (const sel of labelled) {
+    for (const el of document.querySelectorAll(sel)) {
+      if (visible(el) && inConsent(el)) return centre(el, sel);
+    }
+  }
+  const candidates = document.querySelectorAll(
+    'button, a[role="button"], div[role="button"], input[type="submit"]');
   for (const b of Array.from(candidates)) {
-    const t = (b.textContent || '').trim().toLowerCase();
-    if (t && words.includes(t)) {
-      b.click();
-      return 'clicked:text:' + t;
+    const t = ((b.textContent || b.value || '')).trim().toLowerCase();
+    if (t && words.includes(t) && visible(b) && inConsent(b)) {
+      return centre(b, 'text:' + t);
     }
   }
-  // Distinguish "no dialog" (fine) from "dialog present but nothing
-  // clickable matched" (honest failure, not silent success).
-  const containers = document.querySelectorAll(
-    '[id*="cookie" i], [class*="cookie" i], [id*="consent" i], [class*="consent" i]');
-  for (const c of Array.from(containers)) {
-    const visible = c.getClientRects().length > 0;
-    const text = (c.textContent || '').toLowerCase();
-    if (visible && (text.includes('cookie') || text.includes('consent')
-                    || text.includes('privacy'))) {
-      return 'dialog-present';
-    }
-  }
-  return '';
+  if (containers.length) return {state: 'dialog', dialog_present: true};
+  return {state: 'none', dialog_present: false};
 }
 """
 
@@ -91,7 +106,10 @@ VIDEO_PLAY_JS = """
 async () => {
   const v = document.querySelector('video');
   if (!v) return {ok: false, reason: 'no-video'};
-  try { v.muted = true; await v.play(); } catch (e) { /* checked below */ }
+  try { await v.play(); } catch (e) {
+    try { v.muted = true; await v.play(); } catch (e2) { /* checked below */ }
+  }
+  if (!v.paused && v.muted) { try { v.muted = false; } catch (e) {} }
   return {ok: !v.paused, paused: v.paused, ended: v.ended,
           readyState: v.readyState, currentTime: v.currentTime,
           duration: (isFinite(v.duration) ? v.duration : null)};
@@ -117,7 +135,7 @@ VIDEO_LINK_CLICK_JS = """
 
 _DEFAULT_SEARCH_URL_TEMPLATE = "https://www.google.com/search?q={q}&hl=en"
 
-_ALLOWED_SCHEMES = {"http", "https", "about"}
+_ALLOWED_SCHEMES = {"http", "https"}
 
 _MAX_STEP_SECONDS = 600.0
 
@@ -144,12 +162,14 @@ def _clamped_seconds(value: Any, default: float, *, lo: float = 0.5, hi: float =
 
 
 def sanitize_url(url: str) -> str:
-    """Allow only http(s) and about: navigation targets.
+    """Allow only http(s) and about:blank navigation targets.
 
     Raises:
         ValueError: If the URL uses any other scheme (e.g. file:,
             javascript:, data:) — these are never valid warm-up targets.
     """
+    if str(url).strip().lower() == "about:blank":
+        return "about:blank"
     scheme = urlparse(str(url)).scheme.lower()
     if scheme not in _ALLOWED_SCHEMES:
         raise ValueError(f"refused navigation target with scheme {scheme!r}: {url!r}")
@@ -252,12 +272,16 @@ class ScenarioExecutor:
         Returns:
             True on success, False on failure (including unknown actions).
         """
+        if not isinstance(getattr(step, "params", None), dict):
+            logger.warning("warmup: step params must be an object, got %r",
+                           type(getattr(step, "params", None)).__name__)
+            return False
         if step.action in ("open_url", "google_search"):
             return self._navigate_step(page, step)
         if step.action == "human_scroll":
             return self._scroll_step(page, step)
         if step.action == "dwell":
-            return self._dwell_step(step)
+            return self._dwell_step(page, step)
         if step.action == "watch_youtube":
             return self._watch_step(page, step)
         if step.action == "accept_cookie_dialog":
@@ -287,11 +311,19 @@ class ScenarioExecutor:
         for idx, step in enumerate(scenario.steps, start=1):
             if progress_callback is not None:
                 try:
-                    progress_callback(idx, len(scenario.steps), step.description or step.action)
+                    progress_callback(idx, len(scenario.steps),
+                                  getattr(step, "description", "")
+                                  or getattr(step, "action", "?"))
                 except Exception:
                     pass
-            ok = self.execute_step(page, step)
-            results.append({"step": idx, "action": step.action, "success": ok})
+            try:
+                ok = self.execute_step(page, step)
+            except Exception as exc:  # malformed step shape etc.
+                logger.warning("warmup step %d crashed: %s", idx, exc)
+                ok = False
+            results.append({"step": idx,
+                            "action": getattr(step, "action", "?"),
+                            "success": ok})
             if idx < len(scenario.steps):
                 # Randomized inter-step pause (was a fixed 0.5s after
                 # every step including the last — a timing tell).
@@ -332,7 +364,35 @@ class ScenarioExecutor:
                     "the query would be silently discarded", template)
                 return False
             url = template.replace("{q}", quote_plus(str(query)))
+            # Default Google template: type the query like a person
+            # (lane8 L4: URL-direct search with hl=en on every profile
+            # is a farm signature). Any failure falls back to the
+            # direct URL, reported by the navigation result itself.
+            if template == _DEFAULT_SEARCH_URL_TEMPLATE \
+                    and self._typed_google_search(page, str(query)):
+                return True
         return self._navigate(page, url)
+
+    def _typed_google_search(self, page, query) -> bool:
+        try:
+            if not self._navigate(page, "https://www.google.com/"):
+                return False
+            box = page.locator(
+                'textarea[name="q"], input[name="q"]').first
+            box.click(timeout=5000)
+            from src.behavior.human import human_type
+            # human_type needs a selector; the box is focused, type
+            # via keyboard with human cadence through the primitive
+            # on the same selector when possible.
+            if not human_type(page, 'textarea[name="q"], input[name="q"]',
+                              query):
+                box.fill(query, timeout=5000)
+            page.keyboard.press("Enter")
+            page.wait_for_load_state("domcontentloaded", timeout=15000)
+            return "/search" in str(getattr(page, "url", ""))
+        except Exception as exc:
+            logger.debug("warmup typed search fell back to URL: %s", exc)
+            return False
 
     def _navigate(self, page: Any, url: str) -> bool:
         try:
@@ -362,24 +422,46 @@ class ScenarioExecutor:
         sign = -1 if direction == "up" else 1
         seed = self._rng.randrange(1 << 31)
         deadline = time.monotonic() + max(0.5, duration)
+        moved_any = False
         try:
-            # human_scroll() is our shared human-behavior primitive (2–5
-            # uneven wheel chunks with random pauses); call it repeatedly
-            # until the step's duration budget is spent.
+            # human_scroll verifies an actual scroll delta (lane8 M3):
+            # a short/non-scrollable page fails honestly. Reaching the
+            # bottom mid-step after real movement is still a browsed
+            # page, so later no-move calls do not fail the step.
             while time.monotonic() < deadline:
                 distance = sign * self._rng.uniform(160, 480)
-                if not human_scroll(page, distance=distance, seed=seed):
-                    logger.warning("warmup scroll: wheel dispatch failed")
+                if human_scroll(page, distance=distance, seed=seed):
+                    moved_any = True
+                elif not moved_any:
+                    logger.warning(
+                        "warmup scroll: page did not scroll "
+                        "(short page or wheel dead)")
                     return False
+                else:
+                    break
                 seed = self._rng.randrange(1 << 31)
-                if self._rng.random() < 0.15:  # occasional reader micro-pause
+                if self._rng.random() < 0.15:
                     time.sleep(self._rng.uniform(0.4, 1.1))
-            return True
+            return moved_any
         except Exception as exc:
             logger.warning("warmup scroll failed: %s", exc)
             return False
 
-    def _dwell_step(self, step: ScenarioStep) -> bool:
+    def _dwell_step(self, page: Any, step: ScenarioStep) -> bool:
+        # Lane8 M3: dwell on no page / a dead or blank page is not
+        # browsing and must not rack up a successful step.
+        if page is None:
+            return False
+        try:
+            if page.is_closed():
+                return False
+        except Exception:
+            pass
+        url = getattr(page, "url", None)
+        if isinstance(url, str) and url.strip().lower() in (
+                "", "about:blank"):
+            logger.warning("warmup dwell: page is blank (%r)", url)
+            return False
         min_s = _clamped_seconds(step.params.get("min_sec", 2), 2.0)
         max_s = _clamped_seconds(step.params.get("max_sec", 5), 5.0)
         if max_s < min_s:
@@ -405,11 +487,21 @@ class ScenarioExecutor:
             return False
         state = self._video_state(page, play=True)
         if not state.get("ok"):
-            # Results/listing page: open the first video link, retry.
+            # Results/listing page: open the first video link with a
+            # real locator click (lane8 L4: synthetic a.click() is
+            # untrusted); JS click only as a last resort for pages
+            # without a locator surface.
+            clicked = ""
             try:
-                clicked = page.evaluate(VIDEO_LINK_CLICK_JS)
+                page.locator(
+                    'a[href*="/watch?v="], a[href*="/shorts/"]'
+                ).first.click(timeout=5000)
+                clicked = "locator"
             except Exception:
-                clicked = ""
+                try:
+                    clicked = page.evaluate(VIDEO_LINK_CLICK_JS)
+                except Exception:
+                    clicked = ""
             if clicked:
                 time.sleep(self._rng.uniform(1.0, 2.5))
                 state = self._video_state(page, play=True)
@@ -428,7 +520,15 @@ class ScenarioExecutor:
                            max(0.0, deadline - time.monotonic())))
             state = self._video_state(page, play=False)
             if state.get("ended"):
-                return True  # watched to the end
+                # Ended early is not watching for watch_seconds
+                # (lane8 L4): a 3s clip does not satisfy a 60s step.
+                advanced = float(state.get("currentTime") or 0) - start_t
+                if advanced >= 0.8 * total:
+                    return True
+                logger.warning(
+                    "warmup watch: video ended after %.1fs of %.1fs "
+                    "requested", advanced, total)
+                return False
             if not state.get("ok"):
                 state = self._video_state(page, play=True)
                 if not state.get("ok"):
@@ -452,26 +552,90 @@ class ScenarioExecutor:
         return result if isinstance(result, dict) else {
             "ok": False, "reason": "no video state"}
 
-    def _cookie_step(self, page: Any) -> bool:
-        """Accept a consent dialog if one is present.
+    def _cookie_probe(self, page: Any):
+        """Probe main page + frames. Returns (state, x, y, how).
 
-        Success means: a consent button was clicked, or no consent
-        dialog was present at all (verified by the JS). A visible
-        dialog with no matching button is an honest failure (F7/H5).
+        state: "none" | "dialog" | "button" | "unknown". Frame-local
+        coordinates are translated by the frame element's box.
+        """
+        contexts = [(page, 0, 0)]
+        try:
+            frames = [fr for fr in page.frames if fr != page.main_frame]
+        except Exception:
+            frames = []
+        for fr in frames:
+            ox = oy = 0
+            try:
+                box = fr.frame_element().bounding_box()
+                if box:
+                    ox, oy = box.get("x", 0), box.get("y", 0)
+            except Exception:
+                pass
+            contexts.append((fr, ox, oy))
+        saw_dialog = False
+        for ctx, ox, oy in contexts:
+            try:
+                result = ctx.evaluate(COOKIE_CONSENT_JS)
+            except Exception:
+                continue
+            # Legacy string results (old fakes): "" = none,
+            # "dialog-present" = dialog without a button.
+            if isinstance(result, str):
+                if result == "dialog-present":
+                    saw_dialog = True
+                continue
+            if not isinstance(result, dict):
+                continue
+            if result.get("state") == "button":
+                return ("button", float(result.get("x", 0)) + ox,
+                        float(result.get("y", 0)) + oy,
+                        result.get("how", ""))
+            if result.get("state") == "dialog":
+                saw_dialog = True
+        return ("dialog" if saw_dialog else "none", 0, 0, "")
+
+    def _cookie_step(self, page: Any) -> bool:
+        """Accept a consent dialog if one is present (lane8 M1).
+
+        Success means: no consent dialog anywhere (main page or
+        frames), or a consent button was clicked with the real mouse
+        and the dialog verifiably disappeared on re-probe. A dialog
+        that stays, or has no matching button, is an honest failure.
+        A bare non-consent "Accept" button is never clicked.
         """
         if page is None:
             return False
         try:
-            clicked = page.evaluate(COOKIE_CONSENT_JS)
-            time.sleep(self._rng.uniform(0.5, 1.2))
-            if clicked == "dialog-present":
+            state, x, y, how = self._cookie_probe(page)
+            if state == "none":
+                return True
+            if state == "dialog":
                 logger.warning(
                     "warmup: cookie dialog present but no consent "
                     "button matched")
                 return False
-            logger.debug("warmup: cookie dialog result: %s",
-                         clicked or "no dialog")
-            return True
+            # Real mouse click (trusted), with a human-ish approach.
+            mouse = page.mouse
+            try:
+                mouse.move(x + self._rng.uniform(-4, 4),
+                           y + self._rng.uniform(-3, 3))
+                time.sleep(self._rng.uniform(0.15, 0.5))
+                mouse.click(x, y)
+            except AttributeError:
+                mouse.move(x, y)
+                mouse.down()
+                time.sleep(self._rng.uniform(0.05, 0.12))
+                mouse.up()
+            time.sleep(self._rng.uniform(0.5, 1.2))
+            state2, _x, _y, _how = self._cookie_probe(page)
+            if state2 == "none":
+                logger.debug("warmup: cookie consent accepted via %s",
+                             how)
+                return True
+            logger.warning(
+                "warmup: cookie dialog still present after clicking "
+                "%s (state=%s)", how, state2)
+            return False
         except Exception as exc:
             logger.warning("warmup: cookie dialog handling failed: %s", exc)
             return False

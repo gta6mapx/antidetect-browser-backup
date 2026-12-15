@@ -17,8 +17,10 @@ proxy:
   exponential backoff: ``BASE_BENCH_S * 2**streak`` seconds, capped at
   ``MAX_BENCH_S`` (24h). The proxy rejoins the pool automatically when
   the bench expires.
-- Ban codes (HTTP 403/407/429) count extra against health
-  (``ban_streak`` + an extra failure) and bench the proxy immediately.
+- Only HTTP 407 (proxy authentication) counts as a ban and
+  benches immediately. A target-side 403/429 relayed through the
+  proxy is the check target blocking the exit, not the proxy
+  dying (lane5 MED-7) — it is a plain failure.
 
 When the pinned proxy for a profile is benched or dead, the pool
 automatically picks the healthiest available replacement and re-pins
@@ -41,9 +43,9 @@ import src._vendor  # noqa: F401  (first import: keep stdlib + venv only after t
 
 from src import paths as _paths
 
-#: HTTP statuses treated as bans: they count extra against health and
-#: bench the proxy immediately (mirrors proxyspin's ban-code idea).
-BAN_CODES = {403, 407, 429}
+#: HTTP statuses treated as bans (MED-7: 407 only — the one status
+#: that is unambiguously the proxy itself refusing auth).
+BAN_CODES = {407}
 
 #: Failure streak length that triggers a bench.
 FAIL_STREAK_BENCH = 3
@@ -219,7 +221,7 @@ class StickyPool:
             proxy_name: proxy whose result is recorded.
             ok: True on success; resets the failure streak.
             http_status: response status when available. A ban code
-                (403/407/429) counts as an extra failure, bumps
+                (407) counts as an extra failure, bumps
                 ``ban_streak``, and benches the proxy immediately.
             latency_ms: last observed latency (recorded on success).
 
@@ -310,13 +312,18 @@ class StickyPool:
                                "decrypted; re-enter credentials"}
             self.record_result(proxy_name, False)
             return result
+        from src.proxy.relay import proxy_auth_string
+        try:
+            auth = proxy_auth_string(proxy)
+        except ValueError as exc:
+            result = {"ok": False, "latency_ms": None,
+                      "exit_ip": None, "detected_type": None,
+                      "http_status": None, "error": str(exc)}
+            self.record_result(proxy_name, False)
+            return result
         result = self._manager.check_endpoint(
             proxy["host"], proxy["port"],
-            proxy.get("type") or "http", timeout=10,
-            # M1: username-only proxies sent password "None".
-            auth=("%s:%s" % (proxy["username"],
-                             proxy.get("password") or "")
-                  if proxy.get("username") else ""))
+            proxy.get("type") or "http", timeout=10, auth=auth)
         # M4: self-heal a wrong stored type like test_with_latency,
         # so green health cannot hide a launch-breaking protocol.
         detected = (result.get("detected_type") or "").lower()
@@ -351,10 +358,19 @@ class StickyPool:
                     " WHERE type='table'")}
                 if "proxy_check_verdicts" not in tables:
                     return None
+                # MED-12: verdict country by IDENTITY (endpoint +
+                # credentials), never by name alone — an edited
+                # proxy must not inherit the old exit's country —
+                # and only while the verdict is fresh (24h).
+                from src.proxy.bulk_tools import (
+                    identity_hash, legacy_identity_hash)
                 row = conn.execute(
                     "SELECT exit_ip FROM proxy_check_verdicts"
-                    " WHERE proxy_name = ? AND exit_ip IS NOT NULL",
-                    (proxy.get("name"),)).fetchone()
+                    " WHERE identity_hash IN (?, ?)"
+                    " AND exit_ip IS NOT NULL AND checked_at >= ?",
+                    (identity_hash(proxy),
+                     legacy_identity_hash(proxy),
+                     self._now() - 24 * 3600)).fetchone()
             if not row or not row["exit_ip"]:
                 return None
             from src.proxy.geoip import lookup

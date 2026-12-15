@@ -63,14 +63,57 @@ def on_profile_failed(name: str, error: str) -> None:
 # ---------------------------------------------------------------------------
 
 _bearer_store: keys.ApiKeyStore | None = None
+_bearer_failures: dict = {}
+import threading as _threading
+import time as _time
+_bearer_lock = _threading.Lock()
 
 
 def _bearer_key_store() -> keys.ApiKeyStore:
-    """Shared ApiKeyStore for the bypass middleware (lazy)."""
+    """Shared ApiKeyStore, keyed by resolved DB path (lane1)."""
     global _bearer_store
-    if _bearer_store is None:
-        _bearer_store = keys.ApiKeyStore()
+    wanted = keys._api_db_path()
+    if _bearer_store is None or _bearer_store.db_path != wanted:
+        _bearer_store = keys.ApiKeyStore(wanted)
     return _bearer_store
+
+
+def _bearer_throttled(ip):
+    now = _time.time()
+    with _bearer_lock:
+        hits = [t for t in _bearer_failures.get(ip, [])
+                if now - t < 60]
+        _bearer_failures[ip] = hits
+        return len(hits) >= 30
+
+
+def _bearer_failed(ip):
+    now = _time.time()
+    with _bearer_lock:
+        if len(_bearer_failures) > 4096:
+            _bearer_failures.clear()
+        _bearer_failures.setdefault(ip, []).append(now)
+
+
+def _audit(request, response):
+    """Activity-log mutating API-key/compat ops (lane7 F5)."""
+    try:
+        if request.method in ("GET", "HEAD", "OPTIONS"):
+            return
+        if getattr(response, "status_code", 500) >= 400:
+            return
+        via = getattr(request.state, "auth_via", None)
+        if via not in ("api_key", "compat"):
+            return
+        record = getattr(request.state, "api_key", None) or {}
+        actor = ("api-key:%s" % record.get("id")
+                 if via == "api_key" else "adspower-compat")
+        from src.team.activity import ActivityLog
+        ActivityLog().record(
+            actor, "api.%s" % request.method.lower(),
+            request.url.path)
+    except Exception:
+        pass
 
 
 async def _bearer_bypass_middleware(request, call_next):
@@ -105,7 +148,9 @@ async def _bearer_bypass_middleware(request, call_next):
         request.scope["headers"] = [
             (k, v) for k, v in request.scope.get("headers", [])
             if k.lower() != b"cookie"]
-        return await call_next(request)
+        response = await call_next(request)
+        _audit(request, response)
+        return response
     is_mcp = path == "/mcp" or path.startswith("/mcp/")
     if is_mcp and not auth.lower().startswith("bearer "):
         return JSONResponse(
@@ -116,11 +161,17 @@ async def _bearer_bypass_middleware(request, call_next):
         return await call_next(request)
 
     token = auth[7:].strip()
+    client_ip = request.client.host if request.client else "?"
+    if _bearer_throttled(client_ip):
+        return JSONResponse(
+            {"error": "too many invalid API key attempts; "
+                      "retry in 60s"}, status_code=429)
     try:
         record = _bearer_key_store().verify_bearer(token)
     except Exception:
         record = None
     if record is None:
+        _bearer_failed(client_ip)
         return JSONResponse({"error": "invalid or revoked API key"},
                             status_code=401)
     # Marker read by v1.require_bearer (skip re-verify) and
@@ -132,7 +183,9 @@ async def _bearer_bypass_middleware(request, call_next):
     request.scope["headers"] = [
         (k, v) for k, v in request.scope.get("headers", [])
         if k.lower() != b"cookie"]
-    return await call_next(request)
+    response = await call_next(request)
+    _audit(request, response)
+    return response
 
 
 def mount_api(app, profile_manager_getter, *,

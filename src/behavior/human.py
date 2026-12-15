@@ -20,8 +20,8 @@ says. The classic tells are:
 
 Each primitive below reproduces one of those irregularities using
 :mod:`random` only, is seedable via :func:`new_rng`, and **never raises**:
-every public function returns ``True`` only when the action was actually
-dispatched and ``False`` on any failure, so callers can fall back to a
+every public function returns ``True`` only when the action verifiably
+landed (enabled/visible gate, value readback, scroll delta) and ``False`` on any failure, so callers can fall back to a
 plain Playwright action (the drive layer does exactly that).
 
 The functions operate on a Playwright ``Page`` (as exposed on
@@ -246,11 +246,113 @@ def _point_hits_target(page, selector, tx, ty):
     return result if isinstance(result, bool) else None
 
 
+
+_STATE_JS = """(sel) => {
+  let el = null;
+  try { el = document.querySelector(sel); } catch (e) { return null; }
+  if (!el) return {exists: false};
+  const r = el.getClientRects();
+  const style = getComputedStyle(el);
+  return {
+    exists: true,
+    visible: r.length > 0 && style.visibility !== 'hidden'
+             && style.display !== 'none',
+    disabled: Boolean(el.disabled)
+              || el.getAttribute('aria-disabled') === 'true',
+    readonly: Boolean(el.readOnly),
+    tag: (el.tagName || '').toLowerCase(),
+    type: (el.getAttribute('type') || '').toLowerCase(),
+    value: (typeof el.value === 'string') ? el.value : null,
+    text: el.isContentEditable ? (el.textContent || '') : null,
+    content_editable: Boolean(el.isContentEditable),
+    maxlength: (typeof el.maxLength === 'number' && el.maxLength >= 0)
+               ? el.maxLength : null,
+    pattern: el.getAttribute('pattern'),
+    list: el.getAttribute('list'),
+    autocomplete: el.getAttribute('autocomplete'),
+    inputmode: el.getAttribute('inputmode'),
+    masked: el.hasAttribute('data-mask') || el.hasAttribute('data-inputmask')
+  };
+}"""
+
+
+def _element_state(page, selector):
+    """Best-effort element state dict, or None when the page cannot say.
+
+    Unknown (fake pages, non-CSS selectors Playwright resolves itself)
+    never blocks an action; a *known* disabled/readonly/hidden element
+    must not report a successful click/type (lane8 H5).
+    """
+    try:
+        result = page.evaluate(_STATE_JS, selector)
+    except Exception:
+        result = None
+    if isinstance(result, dict) and "exists" in result:
+        return result
+    # Locator fallback for selectors querySelector cannot parse.
+    state = {}
+    try:
+        loc = page.locator(selector).first
+    except Exception:
+        return None
+    for key, fn_name in (("visible", "is_visible"),
+                         ("enabled", "is_enabled")):
+        fn = getattr(loc, fn_name, None)
+        if fn is None:
+            continue
+        try:
+            state[key] = bool(fn())
+        except Exception:
+            pass
+    if not state:
+        return None
+    if "enabled" in state:
+        state["disabled"] = not state.pop("enabled")
+    state["exists"] = True
+    return state
+
+
+def _clickable_state(page, selector, wait=False):
+    """False only when the element is *known* unclickable (H5).
+
+    With ``wait`` the element gets a bounded chance to appear/enable
+    (slow render) before the verdict — a plain Playwright click would
+    have waited too; reporting False instantly would regress that.
+    """
+    attempts = 30 if wait else 1
+    for attempt in range(attempts):
+        state = _element_state(page, selector)
+        if state is None:
+            return True
+        if state.get("exists") is not False \
+                and not state.get("disabled") \
+                and state.get("visible") is not False:
+            return True
+        if attempt + 1 < attempts:
+            time.sleep(0.1)
+    return False
+
+
+def _read_value(page, selector, state=None):
+    """Current field value/text, or None when it cannot be read back."""
+    if state is not None:
+        if state.get("value") is not None:
+            return state["value"]
+        if state.get("text") is not None:
+            return state["text"]
+    try:
+        return page.locator(selector).first.input_value(timeout=2000)
+    except Exception:
+        return None
+
+
 def _plain_click(page, selector, rng):
     """Fallback: delayed plain locator click. Never raises."""
+    if not _clickable_state(page, selector):
+        return False
     _sleep(rng, 0.05, 0.30)
     try:
-        page.locator(selector).click()
+        page.locator(selector).click(timeout=5000)
         return True
     except Exception:
         return False
@@ -258,6 +360,8 @@ def _plain_click(page, selector, rng):
 
 def _ghost_click_impl(page, selector, seed=None):
     rng = new_rng(seed)
+    if not _clickable_state(page, selector, wait=True):
+        return False
     cursor = _ghost_cursor(page, start=_recall_mouse(page))
     if cursor is None:
         return human_click(page, selector, seed=seed)
@@ -267,6 +371,8 @@ def _ghost_click_impl(page, selector, seed=None):
             return human_click(page, selector, seed=seed)
         if _point_hits_target(page, selector, tx, ty) is False:
             return _plain_click(page, selector, rng)
+        if not _clickable_state(page, selector):
+            return False
         cursor.click({"x": tx, "y": ty})
     except Exception:
         return human_click(page, selector, seed=seed)
@@ -313,22 +419,81 @@ def _is_password_field(page, selector):
         return False
 
 
+def _typos_allowed(page, selector, state, typos):
+    """Typos only where a wrong char is harmless (lane8 L2): never in
+    password/search/masked/pattern/autocomplete/structured fields,
+    where wrong-char+backspace fires suggestion fetches or corrupts
+    masked input."""
+    if not typos or _is_password_field(page, selector):
+        return False
+    if state:
+        if state.get("masked") or state.get("pattern") or state.get("list"):
+            return False
+        if state.get("type") in ("search", "tel", "number", "date",
+                                 "time", "month", "week", "url",
+                                 "email", "password"):
+            return False
+        ac = str(state.get("autocomplete") or "").lower()
+        if ac and ac not in ("off", "on"):
+            return False
+        if state.get("maxlength") is not None and state["maxlength"] <= 8:
+            return False
+    return True
+
+
 def _human_type_impl(page, selector, text, wpm, seed, typos):
     rng = new_rng(seed)
     text = "" if text is None else str(text)
 
+    # Honest gates (lane8 H5): readonly/disabled/hidden fields and
+    # text that cannot fit maxlength fail BEFORE typing a truncated
+    # or swallowed value and reporting success.
+    state = _element_state(page, selector)
+    if state is not None:
+        if state.get("exists") is False or state.get("disabled") \
+                or state.get("readonly") \
+                or state.get("visible") is False:
+            # Bounded chance to appear/enable, then re-check once.
+            if not _clickable_state(page, selector, wait=True):
+                return False
+            state = _element_state(page, selector)
+            if state is not None and (state.get("readonly")
+                                      or state.get("disabled")):
+                return False
+        if state is not None and state.get("maxlength") is not None \
+                and len(text) > state["maxlength"]:
+            return False
+
     # Focus like a person (curved mouse path), plain click as fallback.
     if not human_click(page, selector, seed=seed):
         try:
-            page.locator(selector).click()
+            page.locator(selector).click(timeout=5000)
         except Exception:
             return False
     _sleep(rng, 0.08, 0.35)
 
-    if not text:
-        return True
+    # Exact-value semantics (drive layer verifies value == text):
+    # a prefilled field is cleared first, never silently appended to.
+    initial = _read_value(page, selector, state)
+    if initial:
+        try:
+            page.keyboard.press("Control+A")
+            page.keyboard.press("Backspace")
+        except Exception:
+            return False
+        _sleep(rng, 0.05, 0.20)
+        cleared = _read_value(page, selector)
+        if cleared:
+            return False
 
-    allow_typos = bool(typos) and not _is_password_field(page, selector)
+    if not text:
+        final = _read_value(page, selector)
+        return final is None or final == ""
+
+    allow_typos = _typos_allowed(page, selector, state, typos)
+    # Per-session typo rate around the 2% mean (lane8 L2: a fixed rate
+    # across every field/session is itself a signature).
+    typo_rate = _TYPO_PROBABILITY * rng.uniform(0.25, 1.75)
     target_wpm = rng.uniform(float(wpm[0]), float(wpm[1]))
     base_ms = 12000.0 / max(target_wpm, 1.0)
 
@@ -338,7 +503,7 @@ def _human_type_impl(page, selector, text, wpm, seed, typos):
             _sleep(rng, 0.25, 1.1)
         if allow_typos:
             wrong = _typo_char(rng, ch)
-            if wrong is not None and rng.random() < _TYPO_PROBABILITY:
+            if wrong is not None and rng.random() < typo_rate:
                 try:
                     page.keyboard.type(wrong)
                 except Exception:
@@ -353,6 +518,12 @@ def _human_type_impl(page, selector, text, wpm, seed, typos):
             page.keyboard.type(ch)
         except Exception:
             return False
+
+    # Readback (H5): truncated/swallowed typing is a failure, not True.
+    # Unknown readback (fake page / value-less element) does not block.
+    final = _read_value(page, selector)
+    if final is not None and final != text:
+        return False
     return True
 
 
@@ -380,6 +551,8 @@ def human_click(page, selector, seed=None):
 
 def _human_click_impl(page, selector, seed):
     rng = new_rng(seed)
+    if not _clickable_state(page, selector, wait=True):
+        return False
     _locator, tx, ty = _target_point(page, selector, rng)
     if tx is None:
         return _plain_click(page, selector, rng)
@@ -391,42 +564,53 @@ def _human_click_impl(page, selector, seed):
     if start is None:
         start = (rng.uniform(0, width), rng.uniform(0, height))
 
-    mx, my = (start[0] + tx) / 2.0, (start[1] + ty) / 2.0
     bend = rng.uniform(-120, 120)
-    p1 = (start[0] + (tx - start[0]) * 0.3 + bend,
-          start[1] + (ty - start[1]) * 0.3 - bend)
-    p2 = (start[0] + (tx - start[0]) * 0.7 - bend,
-          start[1] + (ty - start[1]) * 0.7 + bend)
-    _ = (mx, my)
+    p1 = (start[0] + (tx - start[0]) * rng.uniform(0.2, 0.45) + bend,
+          start[1] + (ty - start[1]) * rng.uniform(0.2, 0.45) - bend)
+    p2 = (start[0] + (tx - start[0]) * rng.uniform(0.55, 0.85) - bend,
+          start[1] + (ty - start[1]) * rng.uniform(0.55, 0.85) + bend)
 
-    steps = rng.randint(12, 24)
+    # Steps scale with distance and vary per click (lane8 L2: fixed
+    # 12-24 smoothstep steps + overshoot on EVERY click is learnable).
+    dist = math.hypot(tx - start[0], ty - start[1])
+    steps = max(6, min(34, int(dist / rng.uniform(28, 60)) + rng.randint(4, 10)))
     try:
         for i in range(1, steps + 1):
-            # Smoothstep easing: slow start, fast middle, slow arrival.
             t = i / steps
             eased = t * t * (3 - 2 * t)
             x, y = _bezier_point(start, p1, p2, (tx, ty), eased)
+            if i < steps:  # hand tremor, never on the landing point
+                x += rng.gauss(0, 0.7)
+                y += rng.gauss(0, 0.7)
             page.mouse.move(x, y)
-            # Later (slower) steps also pause a little longer.
-            time.sleep(rng.uniform(0.004, 0.010) + 0.010 * t)
+            time.sleep(rng.uniform(0.003, 0.016))
+            if rng.random() < 0.06:  # occasional mid-path hesitation
+                _sleep(rng, 0.05, 0.28)
 
-        # Overshoot: actually travel past the target, then correct back.
-        angle = rng.uniform(0, 2 * math.pi)
-        over = rng.uniform(4, 14)
-        ox, oy = tx + math.cos(angle) * over, ty + math.sin(angle) * over
-        ox = min(max(ox, 0), width)
-        oy = min(max(oy, 0), height)
-        for i in range(1, 4):
-            x = tx + (ox - tx) * i / 3
-            y = ty + (oy - ty) * i / 3
-            page.mouse.move(x, y)
-            _sleep(rng, 0.008, 0.025)
-        for i in range(1, 4):
-            x = ox + (tx - ox) * i / 3
-            y = oy + (ty - oy) * i / 3
-            page.mouse.move(x, y)
-            _sleep(rng, 0.008, 0.025)
+        # Overshoot-and-correct on roughly half of clicks, not all.
+        if rng.random() < 0.55:
+            angle = rng.uniform(0, 2 * math.pi)
+            over = rng.uniform(3, 16)
+            ox, oy = tx + math.cos(angle) * over, ty + math.sin(angle) * over
+            ox = min(max(ox, 0), width)
+            oy = min(max(oy, 0), height)
+            n_over = rng.randint(2, 4)
+            for i in range(1, n_over + 1):
+                page.mouse.move(tx + (ox - tx) * i / n_over,
+                                ty + (oy - ty) * i / n_over)
+                _sleep(rng, 0.006, 0.030)
+            for i in range(1, n_over + 1):
+                page.mouse.move(ox + (tx - ox) * i / n_over,
+                                oy + (ty - oy) * i / n_over)
+                _sleep(rng, 0.006, 0.030)
 
+        # Re-verify immediately before mouse-down (H5): an overlay or
+        # a disable that landed during the mouse path must not turn
+        # into a click on the wrong element reported as success.
+        if _point_hits_target(page, selector, tx, ty) is False:
+            return _plain_click(page, selector, rng)
+        if not _clickable_state(page, selector):
+            return False
         page.mouse.down()
         _sleep(rng, 0.04, 0.12)
         page.mouse.up()
@@ -441,20 +625,71 @@ def _human_click_impl(page, selector, seed):
 # scrolling
 # --------------------------------------------------------------------------
 
+_SCROLL_JS = """() => {
+  const doc = document.documentElement;
+  const maxY = Math.max(0, doc.scrollHeight - window.innerHeight);
+  let innerTop = 0, innerMax = 0;
+  let el = document.elementFromPoint(window.innerWidth / 2,
+                                     window.innerHeight / 2);
+  while (el && el !== doc && el !== document.body) {
+    if (el.scrollHeight > el.clientHeight + 1) {
+      innerTop = el.scrollTop;
+      innerMax = el.scrollHeight - el.clientHeight;
+      break;
+    }
+    el = el.parentElement;
+  }
+  return {y: window.scrollY, max_y: maxY,
+          inner_top: innerTop, inner_max: innerMax};
+}"""
+
+
+def _scroll_metrics(page):
+    """Scroll position dict, or None when the page cannot answer."""
+    try:
+        result = page.evaluate(_SCROLL_JS)
+    except Exception:
+        return None
+    if isinstance(result, dict) and "y" in result and "max_y" in result:
+        return result
+    return None
+
+
 def human_scroll(page, distance=None, seed=None):
     """Scroll vertically in uneven chunks with random pauses between them.
 
     ``distance`` in pixels (negative scrolls up); when ``None`` a random
-    300–900 px with random sign is used. Scrolls 2–5 chunks via
-    ``mouse.wheel`` with variable per-chunk speed and short pauses while
-    the "user" reads, ending with a micro pause.
-
-    Never raises; returns True when wheel events dispatched.
+    300–900 px with random sign is used. The mouse is moved to the
+    viewport centre first (wheel over a sticky header / at 0,0 often
+    scrolls nothing), and success requires an actual scroll-position
+    change in the requested direction when the page can report one —
+    a short page or already-at-the-limit page is an honest False
+    (lane8 M3), not a dispatched-wheel True. Never raises.
     """
     try:
+        if page is None:
+            return False
         rng = new_rng(seed)
         if distance is None:
             distance = rng.choice((-1, 1)) * rng.uniform(300, 900)
+        distance = float(distance)
+        if distance == 0:
+            return False
+        before = _scroll_metrics(page)
+        if before is not None:
+            room_down = (before["max_y"] - before["y"]) \
+                + (before.get("inner_max", 0) - before.get("inner_top", 0))
+            room_up = before["y"] + before.get("inner_top", 0)
+            if distance > 0 and room_down <= 0:
+                return False
+            if distance < 0 and room_up <= 0:
+                return False
+        width, height = _viewport_size(page)
+        try:
+            page.mouse.move(width / 2 + rng.uniform(-60, 60),
+                            height / 2 + rng.uniform(-60, 60))
+        except Exception:
+            pass  # wheel may still work (fake pages); verified below
         chunks = rng.randint(2, 5)
         remaining = float(distance)
         for i in range(chunks):
@@ -467,6 +702,14 @@ def human_scroll(page, distance=None, seed=None):
             if i < chunks - 1:
                 _sleep(rng, 0.06, 0.30)
         _sleep(rng, 0.08, 0.30)
+        after = _scroll_metrics(page)
+        if before is not None and after is not None:
+            moved = (after["y"] - before["y"]) + (
+                after.get("inner_top", 0) - before.get("inner_top", 0))
+            if distance > 0 and moved <= 0:
+                return False
+            if distance < 0 and moved >= 0:
+                return False
         return True
     except Exception:
         return False

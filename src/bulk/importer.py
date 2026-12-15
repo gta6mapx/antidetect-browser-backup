@@ -69,10 +69,24 @@ _BOOL_FIELDS = ("noise_canvas", "noise_webgl", "noise_audio",
 _INT_FIELDS = ("hardware_concurrency", "device_memory", "touch_points",
                "color_depth")
 
+# L6-20: export every identity field the import allowlist can
+# carry, so a round-trip does not silently regenerate identity.
 _EXPORT_COLUMNS = ("name", "os", "engine", "client_tag", "template",
                    "timezone", "locale", "proxy_name", "tags",
                    "group_name", "remark", "platform_acct",
-                   "startup_urls")
+                   "startup_urls", "user_agent", "platform", "screen",
+                   "webgl_vendor", "webgl_renderer",
+                   "hardware_concurrency", "device_memory",
+                   "touch_points", "color_depth",
+                   "timezone_mode", "language_mode", "webrtc_mode",
+                   "location_mode", "screen_mode", "fonts_mode",
+                   "webgl_mode", "webgpu_mode", "ext_mode",
+                   "noise_canvas", "noise_webgl", "noise_audio",
+                   "noise_mediadevice", "noise_clientrects",
+                   "noise_speech", "random_fingerprint")
+#: Identity fields a CSV cannot carry (reported on export, L6-20).
+_NON_EXPORTED_IDENTITY = ("canvas_seed", "fonts", "geolocation",
+                          "viewport", "cookie_json")
 
 
 def _template_path(name):
@@ -140,11 +154,21 @@ def _coerce_override(key, value):
     columns raise so preview and import agree it is an error.
     """
     if key == "screen":
+        if isinstance(value, dict):
+            try:
+                w, h = int(value["width"]), int(value["height"])
+            except (KeyError, TypeError, ValueError):
+                raise ValueError("screen must look like 1920x1080")
+            if w <= 0 or h <= 0:
+                raise ValueError("screen must look like 1920x1080")
+            return {"width": w, "height": h}
         m = re.match(r"^(\d+)\s*x\s*(\d+)$", str(value).strip())
         if not m:
             raise ValueError("screen must look like 1920x1080")
         return {"width": int(m.group(1)), "height": int(m.group(2))}
     if key in _BOOL_FIELDS:
+        if isinstance(value, bool):
+            return value
         v = str(value).strip().lower()
         if v in ("1", "true", "yes", "on"):
             return True
@@ -155,10 +179,14 @@ def _coerce_override(key, value):
         raise ValueError(
             "unknown CSV column '%s' (not a persona field)" % key)
     if _OVERRIDE_TYPES[key] is int:
+        if isinstance(value, bool):
+            raise ValueError("%s must be a number" % key)
         try:
             return int(value)
         except (TypeError, ValueError):
             raise ValueError("%s must be a number" % key)
+    if not isinstance(value, str):
+        raise ValueError("%s must be a string" % key)
     return value
 
 
@@ -215,8 +243,23 @@ def _row_to_item(row, template_fields, arg_client_tag, arg_template,
         template_fields.get("engine") or "").strip() or "camoufox"
     from src.engines import normalize_engine_name
     engine = normalize_engine_name(engine)  # raises on unknown
-    tags = [t.strip() for t in re.split(r"[,;|]", _cell(row, "tags"))
-            if t.strip()]
+    # L6-20: export writes tags/startup_urls as JSON cells so a
+    # ';' inside a tag/URL survives; legacy ';'-joined cells
+    # still parse the old way.
+    def _list_cell(column):
+        cell = _cell(row, column)
+        if cell.startswith("["):
+            try:
+                parsed = json.loads(cell)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, list):
+                return [str(v) for v in parsed]
+        return None
+    _tags_json = _list_cell("tags")
+    tags = _tags_json if _tags_json is not None else [
+        t.strip() for t in re.split(r"[,;|]", _cell(row, "tags"))
+        if t.strip()]
     from src.profiles.manager import ProfileManager as _PM
     _PM._normalize_tags(tags)  # length validation, shared with create
 
@@ -226,7 +269,10 @@ def _row_to_item(row, template_fields, arg_client_tag, arg_template,
     for k, v in template_fields.items():
         if k in _RESERVED_COLUMNS:
             continue
-        overrides[k] = _coerce_override(k, v) if isinstance(v, str) else v
+        # L6-19: allowlist-check template keys regardless of
+        # value type — non-string canvas_seed/geolocation/fonts
+        # used to pass verbatim though CSV columns are errors.
+        overrides[k] = _coerce_override(k, v)
     for column, value in row.items():
         if column in _RESERVED_COLUMNS or column is None:
             continue
@@ -250,9 +296,12 @@ def _row_to_item(row, template_fields, arg_client_tag, arg_template,
             item[key] = value
     startup = _cell(row, "startup_urls")
     if startup:
+        _urls_json = _list_cell("startup_urls")
+        _urls = _urls_json if _urls_json is not None else [
+            u.strip() for u in re.split(r"[\s;|]+", startup)]
         item["startup_urls"] = [
-            u.strip() for u in re.split(r"[\s;|]+", startup)
-            if u.strip().startswith(("http://", "https://"))]
+            u for u in _urls
+            if u.startswith(("http://", "https://"))]
     return item
 
 
@@ -300,9 +349,13 @@ def bulk_import_preview(csv_path, client_tag=None, template=None,
     pm = profile_manager or ProfileManager(db_path=db_path)
     px = proxy_manager or ProxyManager()
     template_fields = dict(get_template(template)) if template else {}
-    # Live profiles only: a trashed name is reusable on create.
-    existing = {p.get("name") for p in pm.list()}
+    # L6-11: bulk_create SKIPS trashed names (H4) and create
+    # errors on case-variants; preview must mirror both, not
+    # promise 'create' for every trashed/case-variant row.
+    existing = {p.get("name") for p in pm.list(include_deleted=True)}
+    existing_folded = {str(n).casefold() for n in existing if n}
     seen_in_file = set()
+    seen_folded = set()
     rows = []
     summary = {"create": 0, "skip_duplicate": 0, "error": 0, "total": 0}
     for index, row in enumerate(_read_csv_rows(csv_path), start=1):
@@ -342,6 +395,13 @@ def bulk_import_preview(csv_path, client_tag=None, template=None,
                     or item["name"] in seen_in_file:
                 entry["action"] = "skip_duplicate"
                 summary["skip_duplicate"] += 1
+            elif item["name"].casefold() in existing_folded \
+                    or item["name"].casefold() in seen_folded:
+                entry["action"] = "error"
+                entry["error"] = (
+                    "profile name collides with an existing "
+                    "profile differing only by case")
+                summary["error"] += 1
             elif item.get("os") not in ("windows", "macos", "linux"):
                 entry["action"] = "error"
                 entry["error"] = "os must be one of windows/macos/linux"
@@ -352,6 +412,7 @@ def bulk_import_preview(csv_path, client_tag=None, template=None,
                 # Only a row that will actually create blocks a
                 # later same-name row (duplicate-after-error, C17).
                 seen_in_file.add(item["name"])
+                seen_folded.add(item["name"].casefold())
             rows.append(entry)
     return {"dry_run": True, "rows": rows, "summary": summary}
 
@@ -397,16 +458,27 @@ def bulk_import(csv_path, client_tag=None, template=None, db_path=None,
             result["errors"].append(
                 {"name": _cell(row, "name"), "error": str(exc)})
 
+    # L6-17: groups are created only for rows that actually
+    # create — pre-creating for every row orphaned groups for
+    # duplicates/errors.
     for item in items:
-        if item.get("group_name"):
+        group_name = item.pop("group_name", None)
+        outcome = profile_manager.bulk_create([item])
+        result["created"] += outcome["created"]
+        result["skipped"].extend(outcome["skipped"])
+        result["errors"].extend(outcome["errors"])
+        if group_name and outcome["created"]:
             try:
-                profile_manager.create_group(item["group_name"])
+                profile_manager.create_group(group_name)
             except ValueError:
-                pass
-    outcome = profile_manager.bulk_create(items)
-    result["created"] += outcome["created"]
-    result["skipped"].extend(outcome["skipped"])
-    result["errors"].extend(outcome["errors"])
+                pass  # exists (maybe case-variant; assign resolves)
+            try:
+                profile_manager.assign_group(item["name"], group_name)
+            except Exception as exc:
+                result["errors"].append({
+                    "name": item["name"],
+                    "error": "profile created but group assignment "
+                             "failed: %s" % exc})
     return result
 
 
@@ -461,6 +533,7 @@ def bulk_export(csv_path, client_tag=None, db_path=None,
 
     parent = os.path.dirname(os.path.abspath(csv_path))
     os.makedirs(parent, exist_ok=True)
+    non_exported = {}
     with open(csv_path, "w", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=_EXPORT_COLUMNS)
         writer.writeheader()
@@ -468,12 +541,39 @@ def bulk_export(csv_path, client_tag=None, db_path=None,
             values = dict(persona)
             values["proxy_name"] = export_names.get(
                 persona.get("name"), "")
-            values["tags"] = ";".join(persona.get("tags") or [])
-            values["startup_urls"] = ";".join(
+            # L6-20: JSON cells — ';' inside a tag/URL survives.
+            values["tags"] = json.dumps(persona.get("tags") or [])
+            values["startup_urls"] = json.dumps(
                 persona.get("startup_urls") or [])
+            screen = persona.get("screen")
+            if isinstance(screen, dict) and screen.get("width"):
+                values["screen"] = "%sx%s" % (
+                    screen["width"], screen.get("height"))
+            else:
+                values["screen"] = ""
+            for field in _BOOL_FIELDS:
+                if isinstance(persona.get(field), bool):
+                    values[field] = "true" if persona[field] else "false"
+            missing = [f for f in _NON_EXPORTED_IDENTITY
+                       if persona.get(f) not in (None, "", [], {})]
+            if missing:
+                non_exported[persona.get("name")] = missing
             writer.writerow({
                 column: (values.get(column)
                          if values.get(column) is not None else "")
                 for column in _EXPORT_COLUMNS
             })
-    return len(profiles)
+    result = _ExportResult(len(profiles))
+    result.report = {
+        "rows": len(profiles),
+        "non_exported_identity_fields": non_exported,
+        "note": "canvas_seed/fonts/geolocation/viewport/"
+                "cookie_json are not carried by CSV; re-import "
+                "regenerates them",
+    }
+    return result
+
+
+class _ExportResult(int):
+    """Row count (historic return) carrying an export ``report``."""
+    report = None

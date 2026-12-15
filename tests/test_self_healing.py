@@ -110,11 +110,11 @@ class FakePage:
         key = selector[6:] if selector.startswith("xpath=") else selector
         return FakeLocator(self, key)
 
-    def get_by_role(self, role, name=None):
+    def get_by_role(self, role, name=None, **kw):
         key = f"role={role}[name={name!r}]" if name else f"role={role}"
         return FakeLocator(self, key)
 
-    def get_by_text(self, text):
+    def get_by_text(self, text, **kw):
         return FakeLocator(self, text if text.startswith("text=") else f"text={text}")
 
     def get_by_test_id(self, testid):

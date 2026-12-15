@@ -116,6 +116,11 @@ def _upstream_conn(conn):
         else:
             raise ValueError("atyp %s" % atyp)
         port = struct.unpack(">H", _recv_exact(conn, 2))[0]
+        # Lane5 HIGH-2: relay blocks loopback targets, so tests aim
+        # at a public IP and this capture upstream maps it to the
+        # local echo server.
+        if host == "93.184.216.34":
+            host = "127.0.0.1"
         target = socket.create_connection((host, port), timeout=10)
         conn.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
         t1 = threading.Thread(target=_pipe, args=(conn, target), daemon=True)
@@ -207,7 +212,7 @@ def test_relay_roundtrip_with_correct_credentials(upstream_port, echo_port):
         # The browser-facing proxy carries NO credentials (Playwright-safe).
         assert local["host"] == "127.0.0.1"
         assert not local.get("username") and not local.get("password")
-        got = _socks5_noauth_roundtrip(local["port"], "127.0.0.1",
+        got = _socks5_noauth_roundtrip(local["port"], "93.184.216.34",
                                        echo_port, b"hello-relay")
         assert got == b"ECHO:hello-relay"
     finally:
@@ -220,7 +225,7 @@ def test_relay_wrong_credentials_do_not_pass_data(upstream_port, echo_port):
     local, relay = relay_for(proxy)
     try:
         with pytest.raises(Exception):
-            _socks5_noauth_roundtrip(local["port"], "127.0.0.1",
+            _socks5_noauth_roundtrip(local["port"], "93.184.216.34",
                                      echo_port, b"should-not-arrive")
     finally:
         relay.stop()
@@ -299,7 +304,7 @@ def test_relay_survives_client_connection_resets(upstream_port, echo_port):
             sock.sendall(b"\x05\x01\x00garbage")
             sock.close()
         # Relay still serves a real roundtrip afterwards.
-        got = _socks5_noauth_roundtrip(local["port"], "127.0.0.1",
+        got = _socks5_noauth_roundtrip(local["port"], "93.184.216.34",
                                        echo_port, b"after-resets")
         assert got == b"ECHO:after-resets"
         assert relay.is_alive() is True

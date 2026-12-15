@@ -62,10 +62,16 @@ def test_a3_ip_mode_stale_locale_not_hard_blocked():
 
 
 def test_a3_custom_contradiction_still_blocked():
+    # Lane3 F11: custom language + ip timezone is an independent-
+    # pill combo our UI allows; warn, never launch-block. Both
+    # custom stays hard (fully user-authored contradiction).
     verdict = gate_verdict(_win(language_mode="custom"))
-    assert not verdict["allowed"]
+    assert verdict["allowed"], verdict["hard_failures"]
     assert "timezone_locale_region" in [
-        f["check"] for f in verdict["hard_failures"]]
+        f["check"] for f in verdict["warnings"]]
+    both = gate_verdict(_win(language_mode="custom",
+                             timezone_mode="custom"))
+    assert not both["allowed"]
 
 
 def test_a3_effective_from_exit_geo():
@@ -412,11 +418,16 @@ def test_a6_pinned_display_fields_include_gpu_and_labels(tmp_path):
                             "Direct3D11 vs_5_0 ps_5_0), or similar"},
     })
     fields = pinned_display_fields(d)
-    assert fields["webgl_vendor"] == "Google Inc. (Intel)"
-    assert "HD Graphics 400" in fields["webgl_renderer"]
-    assert fields["viewport"] == {"width": 1920, "height": 1040}
+    # Lane3 F3: display GPU is the vendor-sampled presented pair,
+    # not pin gpu fiction; vendor token matches renderer.
+    assert fields["webgl_vendor"].startswith("Google Inc. (")
+    token = fields["webgl_vendor"].split("(")[1].rstrip(")")
+    assert token in fields["webgl_renderer"]
+    # Lane3 F4/F14: viewport is inner (outer - 86 chrome);
+    # fonts are the presented subset, not a None label.
+    assert fields["viewport"] == {"width": 1920, "height": 946}
     assert fields["device_memory"] is None
-    assert fields["fonts"] is None
+    assert isinstance(fields["fonts"], list) and fields["fonts"]
     assert fields["canvas_seed"] is None
 
 
@@ -435,7 +446,7 @@ def test_a12_constrained_draw_matches_persona_screen_cores():
 
 def test_e4_mode_scopes_truthful_and_complete():
     from src.profiles.manager import MODE_FIELD_SCOPES
-    assert len(MODE_FIELD_SCOPES) == 23
+    assert len(MODE_FIELD_SCOPES) == 24  # + dns_mode (Dec 14 2026)
     for field in ("noise_mediadevice", "noise_clientrects",
                   "sync_mode", "bsettings_mode"):
         assert MODE_FIELD_SCOPES[field].startswith("not applied"), field

@@ -10,7 +10,7 @@ apart from reading the local browser dir) and never fails when the browser
 is not installed.
 
 Engine dispatch: :func:`validate` routes on ``profile['engine']`` —
-the full 23 Firefox checks (:class:`ConsistencyValidator`) for camoufox
+the full 27 Firefox checks (:class:`ConsistencyValidator`) for camoufox
 profiles (the default), and a Chromium-appropriate subset
 (:class:`ChromiumConsistencyValidator`) for patchright profiles. The
 Chromium checks assert a Chrome UA (never a ``HeadlessChrome`` token)
@@ -153,6 +153,21 @@ _COUNTRY_CENTRES = {
 }
 _FIREFOX_RE = re.compile(r"Firefox/(\d+)")
 _CHROME_RE = re.compile(r"Chrome/(\d+)")
+
+#: Single engine-normalization table (lane3 F24): every dispatch
+#: site (validator, repair, launch) must agree on aliases.
+_ENGINE_ALIASES = {
+    "camoufox": "camoufox", "firefox": "camoufox",
+    "patchright": "patchright", "chromium": "patchright",
+    "chrome": "patchright",
+}
+
+
+def normalize_engine(engine) -> str:
+    """Canonical engine name; '' for missing, None-ish unknown kept
+    lowercased so callers can reject it instead of guessing."""
+    value = str(engine or "").strip().lower()
+    return _ENGINE_ALIASES.get(value, value)
 
 
 _VERSION_CACHE: Dict[str, Any] = {}
@@ -436,7 +451,8 @@ class ConsistencyValidator:
                                f"timezone {tz!r} country unknown, skipped")
             lat = geo.get("latitude") if isinstance(geo, dict) else None
             lon = geo.get("longitude") if isinstance(geo, dict) else None
-            if not isinstance(lat, (int, float)) \
+            if isinstance(lat, bool) or isinstance(lon, bool) \
+                    or not isinstance(lat, (int, float)) \
                     or not isinstance(lon, (int, float)):
                 return _result(name, False,
                                f"geolocation missing numeric "
@@ -450,8 +466,10 @@ class ConsistencyValidator:
         country, (min_lat, max_lat, min_lon, max_lon) = _TIMEZONE_COUNTRIES[tz]
         lat = geo.get("latitude") if isinstance(geo, dict) else None
         lon = geo.get("longitude") if isinstance(geo, dict) else None
-        if not isinstance(lat, (int, float)) or not isinstance(lon, (int, float)):
+        if isinstance(lat, bool) or isinstance(lon, bool) or not isinstance(lat, (int, float)) or not isinstance(lon, (int, float)):
             return _result(name, False, f"geolocation missing numeric latitude/longitude: {geo!r}")
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            return _result(name, False, f"({lat}, {lon}) outside valid lat/lon range")
         if min_lat <= lat <= max_lat and min_lon <= lon <= max_lon:
             return _result(name, True, f"({lat}, {lon}) inside {country} bounding box")
         return _result(name, False, f"({lat}, {lon}) outside {country} bounding box")
@@ -775,6 +793,23 @@ class ConsistencyValidator:
             return _result(name, False, reduced["detail"])
         return _result(name, True, f"color_depth={cd} plausible for os={os_name!r}")
 
+    def check_engine_known(self, persona: Dict[str, Any]) -> Dict[str, Any]:
+        """Engine must be a known value (lane3 F24).
+
+        Unknown engines used to silently dispatch to the Firefox
+        check set, so a bogus engine + Firefox UA passed the gate
+        while repair/launch treated it differently. Missing engine
+        is the legacy Camoufox default and passes.
+        """
+        name = "engine_known"
+        engine = str(persona.get("engine") or "").strip().lower()
+        if not engine or engine in _ENGINE_ALIASES:
+            return _result(name, True,
+                           f"engine {engine or 'camoufox (default)'!r} known")
+        return _result(name, False,
+                       f"unknown engine {engine!r}; expected camoufox "
+                       f"or patchright")
+
     def check_webdriver_false(self, persona: Dict[str, Any]) -> Dict[str, Any]:
         """Automation tell ``navigator.webdriver`` must be false.
 
@@ -968,6 +1003,7 @@ CHECK_NAMES: List[str] = [
     "webgl_format_coherent",
     "screen_os_coherent",
     "color_depth_os_coherent",
+    "engine_known",
 ]
 
 
@@ -1005,6 +1041,7 @@ CHROMIUM_CHECK_NAMES: List[str] = [
     "fonts_os_sane",
     "screen_os_coherent",
     "color_depth_os_coherent",
+    "engine_known",
 ]
 
 
@@ -1026,30 +1063,31 @@ class ChromiumConsistencyValidator(ConsistencyValidator):
         return self._run_checks(persona, CHROMIUM_CHECK_NAMES)
 
 
-def validate(profile: Dict[str, Any]) -> List[Dict[str, Any]]:
+def validate(profile: Dict[str, Any],
+             exit_geo: Optional[Dict[str, Any]] = None
+             ) -> List[Dict[str, Any]]:
     """Validate a profile persona, dispatching on ``profile['engine']``.
 
-    - ``engine == "patchright"`` (or the ``"chromium"`` alias): the
-      Chromium check set via :class:`ChromiumConsistencyValidator`.
-    - anything else (``"camoufox"``, missing, unknown): the full 23
-      Firefox checks via :class:`ConsistencyValidator` (safe default —
-      unknown engines fall back to the strictest set).
+    Gates the PRESENTED identity (lane3 F1): an already-effective
+    persona is validated as-is, never re-resolved without its exit
+    geo; a raw persona is resolved once, with ``exit_geo`` when the
+    caller resolved the exit. Unknown engines fail the hard
+    ``engine_known`` check instead of silently dispatching Firefox.
 
     Never raises on bad persona data: per-check failures are caught by
     the validators themselves.
     """
     engine = ""
     if isinstance(profile, dict):
-        engine = str(profile.get("engine") or "").strip().lower()
-    # Gate on the EFFECTIVE persona (A3): mode pills resolved, so an
-    # ip-mode stale stored locale does not hard-block. Idempotent
-    # when the caller already resolved with exit geo.
+        engine = normalize_engine(profile.get("engine"))
     try:
-        from src.fingerprint.effective import resolve_effective_persona
-        profile = resolve_effective_persona(profile)
+        from src.fingerprint.effective import (
+            is_effective_persona, resolve_effective_persona)
+        if exit_geo or not is_effective_persona(profile):
+            profile = resolve_effective_persona(profile, exit_geo)
     except Exception:
         pass
-    if engine in ("patchright", "chromium", "chrome"):
+    if engine == "patchright":
         return ChromiumConsistencyValidator().validate(profile)
     validator = ConsistencyValidator()
     validator.engine = engine or "camoufox"
@@ -1080,6 +1118,8 @@ HARD_CHECKS = frozenset({
     "timezone_locale_region",
     "viewport_within_screen",
     "proxy_shape_valid",
+    "engine_known",
+    "locale_format",
 })
 
 #: Per-check fix guidance appended to the block message so the user
@@ -1125,19 +1165,62 @@ class LaunchGateError(ValueError):
             "the profile to launch anyway (logged)." % names)
 
 
-def gate_verdict(profile: Dict[str, Any]) -> Dict[str, Any]:
+def _tz_locale_demoted(profile) -> bool:
+    """timezone_locale_region warn-tier cases (lane3 F2/F11).
+
+    An explicitly custom language OR timezone pill is the user's
+    deliberate choice (independent pills the UI allows) — warn, do
+    not launch-block. Same when ip derivation was impossible
+    (unlisted exit country / unmappable zone): our own software
+    must never hard-block a persona it could not derive for.
+    Both-custom stays hard: that pair is fully user-authored and
+    contradictory with no ip derivation involved.
+    """
+    if not isinstance(profile, dict):
+        return False
+    if profile.get("_locale_derivation_failed"):
+        return True
+    try:
+        from src.fingerprint.effective import (
+            language_mode, timezone_mode)
+        lang_custom = language_mode(profile) == "custom"
+        tz_custom = timezone_mode(profile) in ("custom", "real")
+        return lang_custom != tz_custom
+    except Exception:
+        return False
+
+
+def gate_verdict(profile: Dict[str, Any],
+                 exit_geo: Optional[Dict[str, Any]] = None
+                 ) -> Dict[str, Any]:
     """Two-tier verdict for ``profile`` without raising.
 
     Returns ``{allowed, hard_failures, warnings, results}`` where
     ``hard_failures``/``warnings`` are the failing per-check dicts in
-    each tier. Run this on the POST-geosync persona (the persona as it
-    will actually launch).
+    each tier. Gates the presented (effective) identity: pass the
+    resolved exit geo or an already-effective persona (F1).
     """
-    results = validate(profile)
-    hard = [r for r in results
-            if not r["passed"] and r["check"] in HARD_CHECKS]
+    effective = profile
+    try:
+        from src.fingerprint.effective import (
+            is_effective_persona, resolve_effective_persona)
+        if exit_geo or not is_effective_persona(profile):
+            effective = resolve_effective_persona(profile, exit_geo)
+    except Exception:
+        effective = profile
+    results = validate(effective)
+    demote_tz_locale = _tz_locale_demoted(effective)
+
+    def _is_hard(r):
+        if r["check"] not in HARD_CHECKS:
+            return False
+        if r["check"] == "timezone_locale_region" and demote_tz_locale:
+            return False
+        return True
+
+    hard = [r for r in results if not r["passed"] and _is_hard(r)]
     warnings = [r for r in results
-                if not r["passed"] and r["check"] not in HARD_CHECKS]
+                if not r["passed"] and not _is_hard(r)]
     return {
         "allowed": not hard,
         "hard_failures": hard,
@@ -1146,7 +1229,8 @@ def gate_verdict(profile: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def enforce_launch_gate(profile: Dict[str, Any], logger=None) -> Dict[str, Any]:
+def enforce_launch_gate(profile: Dict[str, Any], logger=None,
+                        exit_geo=None) -> Dict[str, Any]:
     """Enforce the two-tier gate before a launch; return the verdict.
 
     * Hard contradictions raise :class:`LaunchGateError` — unless the
@@ -1157,7 +1241,7 @@ def enforce_launch_gate(profile: Dict[str, Any], logger=None) -> Dict[str, Any]:
     """
     import logging
     log = logger or logging.getLogger("src.fingerprints.validator")
-    verdict = gate_verdict(profile)
+    verdict = gate_verdict(profile, exit_geo=exit_geo)
     name = profile.get("name") if isinstance(profile, dict) else None
     for warning in verdict["warnings"]:
         log.warning("[VALIDATOR] profile=%r warn %s: %s",

@@ -169,7 +169,7 @@ def test_validate_dispatch_camoufox_uses_firefox_checks():
         assert names == CHECK_NAMES
         # Phase 2 / A5: +3 coherence checks (webgl format, screen/OS,
         # color-depth/OS) on top of the original 23.
-        assert len(results) == 26
+        assert len(results) == 27
 
 
 def test_validate_dispatch_missing_engine_defaults_to_firefox():
@@ -224,8 +224,9 @@ def test_firefox_checks_untouched():
     assert CHECK_NAMES[22] == "ua_matches_installed_browser"
     assert CHECK_NAMES[23:] == ["webgl_format_coherent",
                                  "screen_os_coherent",
-                                 "color_depth_os_coherent"]
-    assert len(CHECK_NAMES) == 26
+                                 "color_depth_os_coherent",
+                                 "engine_known"]
+    assert len(CHECK_NAMES) == 27
     persona = _firefox_persona()
     results = ConsistencyValidator().validate(persona)
     failed = [r for r in results if not r["passed"]]

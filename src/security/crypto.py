@@ -60,30 +60,68 @@ def _as_bytes(key: _KeyLike, what: str) -> bytes:
     return bytes(raw)
 
 
+def _valid_key(data) -> bool:
+    try:
+        Fernet(bytes(data))
+        return True
+    except Exception:
+        return False
+
+
 def get_or_create_key() -> bytes:
     """Return the master Fernet key, creating it on first use.
 
-    The key is stored at the data home's ``.master.key`` file (honors
-    ``ANTIDETECT_HOME`` via :mod:`src.paths`). When the file does not
-    exist, a fresh random key is generated, written with ``os.open`` after
-    ``os.makedirs`` of the parent directory, then ``os.chmod(path, 0o600)``
-    so only the owning user can read it. When the file exists, its bytes
-    are returned as-is.
-
-    Returns:
-        The 32-byte URL-safe base64-encoded Fernet key.
-
-    Note: replacing or deleting this file without running
-    :func:`rotate_key` first orphans every previously encrypted value.
+    L6-10: an existing file is VALIDATED. A crash between the
+    O_EXCL create and the write used to leave an empty key file
+    that bricked every encrypt/decrypt with a raw Fernet
+    ValueError forever. Now: empty/corrupt + no ciphertext ->
+    regenerate (corrupt file preserved as ``.master.key.corrupt*``);
+    empty/corrupt + ciphertext -> explicit restore error, never
+    a silent replacement that orphans the data.
     """
     key_path = _key_path()
     if os.path.exists(key_path):
+        # A first-boot winner may be mid-write: wait briefly for
+        # a valid key before declaring the file corrupt.
+        import time as _time
+        data = b""
+        for _ in range(50):
+            try:
+                with open(key_path, "rb") as fh:
+                    data = fh.read().strip()
+            except OSError:
+                data = b""
+            if _valid_key(data):
+                try:
+                    os.chmod(key_path, 0o600)
+                except OSError:
+                    pass
+                return data
+            _time.sleep(0.02)
+        if _ciphertext_present():
+            raise RuntimeError(
+                "master key file is empty/corrupt but encrypted "
+                "data exists; refusing to generate a new key that "
+                "would orphan it — restore .master.key from backup")
+        # No ciphertext: safe to regenerate. Rename the corrupt
+        # file aside first so only one process owns recovery.
+        aside = key_path + ".corrupt"
+        if os.path.exists(aside):
+            aside = "%s.corrupt-%d" % (key_path, os.getpid())
         try:
-            os.chmod(key_path, 0o600)  # tighten loose pre-existing file
+            os.rename(key_path, aside)
         except OSError:
-            pass
-        with open(key_path, "rb") as fh:
-            return fh.read().strip()
+            # Another process is recovering/creating; re-read.
+            try:
+                with open(key_path, "rb") as fh:
+                    data = fh.read().strip()
+            except OSError:
+                data = b""
+            if _valid_key(data):
+                return data
+            raise RuntimeError(
+                "master key file is empty/corrupt and could not "
+                "be regenerated; restore .master.key from backup")
     # M6: a deleted key must not silently mint a replacement that
     # orphans every existing ciphertext.
     if _ciphertext_present():
@@ -97,7 +135,7 @@ def get_or_create_key() -> bytes:
         fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
         # Lost the first-boot race: the winner's key is the key.
-        # It may still be mid-write; wait briefly for content.
+        # It may still be mid-write; wait briefly for valid content.
         import time as _time
         for _ in range(50):
             try:
@@ -105,25 +143,25 @@ def get_or_create_key() -> bytes:
                     data = fh.read().strip()
             except OSError:
                 data = b""
-            if data:
+            if _valid_key(data):
                 return data
             _time.sleep(0.02)
-        raise
+        raise RuntimeError(
+            "master key file exists but is empty/corrupt; "
+            "restore .master.key from backup")
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(key)
+            fh.flush()
+            os.fsync(fh.fileno())
     except BaseException:
         try:
             os.close(fd)
         except OSError:
             pass
         raise
-    # Belt and suspenders: the fd was created with 0o600, but chmod again
-    # in case the file somehow pre-existed with looser permissions (race
-    # between the exists() check and os.open()).
     os.chmod(key_path, 0o600)
     return key
-
 
 def _store_db_paths():
     paths = [_paths.profiles_db(), _proxies_db_path()]
@@ -242,19 +280,16 @@ def _proxies_db_path() -> str:
     return _paths.proxies_db()
 
 
-def _rotate_value(value, old_fernet, new_fernet):
-    if not is_encrypted(value):
-        return value, 0
-    plain = old_fernet.decrypt(value[len(_ENC_PREFIX):].encode("ascii"))
-    return _ENC_PREFIX + new_fernet.encrypt(plain).decode("ascii"), 1
-
-
 def _scan_enc_values(db_path):
-    """List (table, column, rowid, value) for every enc: string.
+    """List (table, column, where_sql, params, value) for enc: strings.
 
-    Generic over all tables/columns (M6): enumerated-column rotation
-    missed fields like a proxy store's change-IP URL. JSON blobs are
-    handled by the caller via substring replacement of each token.
+    Generic over all tables/columns (M6). L6-09: WITHOUT ROWID
+    tables have no rowid — the old scan silently skipped them, so
+    rotation orphaned their values and replace_master_key's
+    leftover check missed them too. Address rows by primary key
+    when rowid is unavailable, and FAIL LOUD on a table that
+    contains enc: values but cannot be addressed — never
+    ``continue`` past ciphertext.
     """
     out = []
     conn = sqlite3.connect(db_path)
@@ -263,23 +298,53 @@ def _scan_enc_values(db_path):
             "SELECT name FROM sqlite_master WHERE type='table' "
             "AND name NOT LIKE 'sqlite_%'")]
         for table in tables:
-            cols = [r[1] for r in conn.execute(
-                'PRAGMA table_info("%s")' % table.replace('"', '""'))]
+            info = conn.execute(
+                'PRAGMA table_info("%s")'
+                % table.replace('"', '""')).fetchall()
+            cols = [r[1] for r in info]
+            pk_cols = [r[1] for r in sorted(
+                (r for r in info if r[5]), key=lambda r: r[5])]
+            qtable = '"%s"' % table.replace('"', '""')
             for col in cols:
+                qcol = '"%s"' % col.replace('"', '""')
                 try:
                     rows = conn.execute(
-                        'SELECT rowid, "%s" FROM "%s"'
-                        % (col.replace('"', '""'),
-                           table.replace('"', '""'))).fetchall()
+                        "SELECT rowid, %s FROM %s"
+                        % (qcol, qtable)).fetchall()
+                    addressed = [("rowid = ?", (rowid,), value)
+                                 for rowid, value in rows]
                 except sqlite3.Error:
-                    continue
-                for rowid, value in rows:
+                    if pk_cols:
+                        qpk = ", ".join(
+                            '"%s"' % c.replace('"', '""')
+                            for c in pk_cols)
+                        rows = conn.execute(
+                            "SELECT %s, %s FROM %s"
+                            % (qpk, qcol, qtable)).fetchall()
+                        where = " AND ".join(
+                            '"%s" IS ?' % c.replace('"', '""')
+                            for c in pk_cols)
+                        addressed = [(where, tuple(r[:-1]), r[-1])
+                                     for r in rows]
+                    else:
+                        rows = conn.execute(
+                            "SELECT %s FROM %s"
+                            % (qcol, qtable)).fetchall()
+                        if any(isinstance(r[0], str)
+                               and "enc:" in r[0] for r in rows):
+                            raise RuntimeError(
+                                "table %r column %r holds encrypted "
+                                "values but has no rowid/primary "
+                                "key to address them; refusing to "
+                                "skip it during key rotation"
+                                % (table, col))
+                        continue
+                for where, params, value in addressed:
                     if isinstance(value, str) and "enc:" in value:
-                        out.append((table, col, rowid, value))
+                        out.append((table, col, where, params, value))
     finally:
         conn.close()
     return out
-
 
 def rotate_key(old_key: _KeyLike, new_key: _KeyLike) -> int:
     """Re-encrypt every ``enc:`` secret from ``old_key`` to ``new_key``.
@@ -320,14 +385,15 @@ def rotate_key(old_key: _KeyLike, new_key: _KeyLike) -> int:
     for db_path in _store_db_paths():
         conn = sqlite3.connect(db_path)
         try:
-            for table, col, rowid, value in _scan_enc_values(db_path):
+            for table, col, where, params, value in \
+                    _scan_enc_values(db_path):
                 new_value = token_re.sub(rot_token, value)
                 if new_value != value:
                     conn.execute(
-                        'UPDATE "%s" SET "%s" = ? WHERE rowid = ?'
+                        'UPDATE "%s" SET "%s" = ? WHERE %s'
                         % (table.replace('"', '""'),
-                           col.replace('"', '""')),
-                        (new_value, rowid))
+                           col.replace('"', '""'), where),
+                        (new_value,) + tuple(params))
             conn.commit()
         except BaseException:
             try:
@@ -347,7 +413,8 @@ def _old_key_only_values(old_raw, new_raw):
     token_re = _re.compile(r"enc:([A-Za-z0-9_\-+/=]+)")
     leftovers = 0
     for db_path in _store_db_paths():
-        for _table, _col, _rowid, value in _scan_enc_values(db_path):
+        for _table, _col, _where, _params, value in \
+                _scan_enc_values(db_path):
             for body in token_re.findall(value):
                 if not _looks_like_fernet_token(body):
                     continue
@@ -385,11 +452,18 @@ def replace_master_key(new_key: _KeyLike) -> str:
     if os.path.exists(key_path):
         with open(key_path, "rb") as fh:
             current = fh.read().strip()
-        if current and current != raw:
-            try:
-                leftovers = _old_key_only_values(current, raw)
-            except Exception:
-                leftovers = 0
+        if current != raw and not _valid_key(current) \
+                and _ciphertext_present():
+            raise RuntimeError(
+                "refusing to replace a corrupt/empty master key "
+                "while encrypted data exists; restore .master.key "
+                "from backup first")
+        if current and current != raw and _valid_key(current):
+            # L6-09: a failed leftover scan must refuse, not
+            # install the new key over unrotated values. (An
+            # invalid current key cannot read anything anyway;
+            # replacing it is the recovery path.)
+            leftovers = _old_key_only_values(current, raw)
             if leftovers:
                 raise RuntimeError(
                     "refusing to replace the master key: %d value(s) "

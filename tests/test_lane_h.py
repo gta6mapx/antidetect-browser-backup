@@ -40,7 +40,8 @@ def test_preview_apply_order_and_spare_prune(managers):
     pm.create("p1")
     pm.create("p2")
     tools = _tools(managers)
-    tools.add_spares([_proxy("10.0.0.1", password="spare-pw"),
+    tools.add_spares([_proxy("10.0.0.1", username="spare-user",
+                      password="spare-pw"),
                       _proxy("10.0.0.2")])
     preview = tools.preview("assign_pool", ["p1", "p2"])
     assert preview["summary"] == {"assign": 2, "skip": 0, "total": 2}

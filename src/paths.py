@@ -44,19 +44,35 @@ def data_dir() -> str:
     ``~/.antidetect-browser`` when it already exists, else ``~/.antidetect``.
     Does not create anything.
     """
-    override = os.environ.get(ENV_VAR)
+    override = (os.environ.get(ENV_VAR) or "").strip()
     if override:
         return os.path.abspath(os.path.expanduser(override))
+    default = os.path.join(_home(), _DEFAULT_DIRNAME)
     legacy = os.path.join(_home(), _LEGACY_DIRNAME)
+    # An established default home (has data) wins over a legacy dir
+    # that appears later (old-version run / stray folder): flipping
+    # would orphan the active DBs/keys (lane1). Legacy only wins
+    # when the default home has no data yet.
+    def _has_data(path):
+        try:
+            return os.path.isdir(path) and bool(os.listdir(path))
+        except OSError:
+            return False
+    if _has_data(default):
+        return default
     if os.path.isdir(legacy):
         return legacy
-    return os.path.join(_home(), _DEFAULT_DIRNAME)
+    return default
 
 
 def ensure_data_dir() -> str:
-    """Return :func:`data_dir`, creating it when missing."""
+    """Create the data home owner-only (0700) and return it."""
     path = data_dir()
     os.makedirs(path, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
     return path
 
 

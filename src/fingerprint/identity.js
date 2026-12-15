@@ -27,12 +27,61 @@
 function __adApplyIdentity(cfg) {
     'use strict';
 
-    // Idempotence guard (H1): one application per document, ever.
+    // Idempotence guard (H1/F23): one application per identity per
+    // document. Non-registry Symbol (Symbol.for was enumerable by
+    // any page); a DIFFERENT identity hash re-applies (F20 stale
+    // identity after persona edit) instead of no-oping forever.
+    const identityHash = (() => {
+        const text = cfg.userAgent + '|' + cfg.webglRenderer + '|'
+            + cfg.languages.join(',') + '|' + cfg.canvasSeedInt;
+        let h = 2166136261;
+        for (let i = 0; i < text.length; i++) {
+            h ^= text.charCodeAt(i);
+            h = Math.imul(h, 16777619);
+        }
+        return (h >>> 0).toString(16);
+    })();
     try {
-        if (window[Symbol.for('ad.identity')]) return;
-        Object.defineProperty(window, Symbol.for('ad.identity'),
-                              {value: 1});
+        for (const sym of Object.getOwnPropertySymbols(window)) {
+            if (String(sym.description || '')
+                    .startsWith('ad.identity')
+                    && window[sym] === identityHash) return;
+        }
+        Object.defineProperty(window, Symbol('ad.identity'),
+                              {value: identityHash});
     } catch (e) { /* guard unavailable; injection dedupe stands */ }
+
+    // Proxy cycle trap (F13 CreepJS recursion lie):
+    // Object.setPrototypeOf(fn, Object.create(fn)).toString() must
+    // throw TypeError like native; a bare Proxy forwards the set
+    // to the target and the cycle (through the proxy identity)
+    // recurses instead. Own installer so the trap knows the proxy.
+    try {
+        overridePropertyWithProxy = function (obj, name, handler) {
+            const original = obj[name];
+            let proxy;
+            const wrapped = Object.assign({}, handler, {
+                setPrototypeOf(target, newProto) {
+                    let node = newProto;
+                    const seen = new Set();
+                    while (node) {
+                        if (node === target || node === proxy
+                                || seen.has(node)) {
+                            throw new TypeError(
+                                'Cyclic __proto__ value');
+                        }
+                        seen.add(node);
+                        node = Object.getPrototypeOf(node);
+                    }
+                    return Reflect.setPrototypeOf(target, newProto);
+                },
+            });
+            proxy = new Proxy(original,
+                              stripProxyFromErrors(wrapped));
+            redefineProperty(obj, name, {value: proxy});
+            redirectToString(proxy, original);
+        };
+    } catch (e) { /* vendor installer stands */ }
 
     // ---- navigator -------------------------------------------------
     const nav = {
@@ -159,6 +208,13 @@ function __adApplyIdentity(cfg) {
                 if (!proto || !proto.getParameter) continue;
                 overridePropertyWithProxy(proto, 'getParameter', {
                     apply(target, ctx, args) {
+                        if (!(ctx instanceof WebGLRenderingContext)
+                                && !(window.WebGL2RenderingContext
+                                    && ctx instanceof
+                                        WebGL2RenderingContext)) {
+                            throw new TypeError(
+                                'Illegal invocation');
+                        }
                         const param = args && args[0];
                         if (caps.has(param)) {
                             const native = cache.Reflect.apply(
@@ -279,20 +335,28 @@ function __adApplyIdentity(cfg) {
                 ondischargingtimechange: null,
                 onlevelchange: null,
             };
+            const startedAt = Date.now();
+            const elapsedS = () => (Date.now() - startedAt) / 1000;
             const props = {
-                charging: batt.charging,
-                // JSON cannot carry Infinity; null in cfg means it.
-                chargingTime: batt.chargingTime === null
-                    ? Infinity : batt.chargingTime,
-                dischargingTime: batt.dischargingTime === null
-                    ? Infinity : batt.dischargingTime,
-                level: batt.level,
+                charging: () => batt.charging,
+                chargingTime: () => batt.chargingTime === null
+                    ? Infinity
+                    : Math.max(0, batt.chargingTime - elapsedS()),
+                dischargingTime: () => batt.dischargingTime === null
+                    ? Infinity
+                    : Math.max(0, batt.dischargingTime - elapsedS()),
+                // Level drifts plausibly instead of frozen (F23):
+                // ~1%/10min discharging, faster charging, clamped.
+                level: () => {
+                    const delta = elapsedS() / 60000
+                        * (batt.charging ? 1 : -0.1);
+                    return Math.max(0, Math.min(1,
+                        batt.level + delta));
+                },
             };
-            for (const [key, value] of Object.entries(props)) {
-                // Non-enumerable own props: vanilla BatteryManager
-                // has Object.keys() == [] (M8).
+            for (const [key, getter] of Object.entries(props)) {
                 Object.defineProperty(manager, key, {
-                    get() { return value; },
+                    get: getter,
                     enumerable: false,
                     configurable: true,
                 });
@@ -307,7 +371,13 @@ function __adApplyIdentity(cfg) {
             }
             overridePropertyWithProxy(
                 Object.getPrototypeOf(navigator), 'getBattery', {
-                    apply() { return Promise.resolve(manager); },
+                    apply(target, ctx) {
+                        if (ctx !== navigator) {
+                            throw new TypeError(
+                                'Illegal invocation');
+                        }
+                        return Promise.resolve(manager);
+                    },
                     get(target, prop, receiver) {
                         useStrictModeExceptions(prop);
                         return Reflect.get(target, prop, receiver);
@@ -316,31 +386,66 @@ function __adApplyIdentity(cfg) {
         }
     } catch (e) { /* leave native battery */ }
 
-    // ---- Intl default locale + timezone ----------------------------
-    // Receiver-preserving proxies: the previous spoofer .bind()-ed
-    // resolvedOptions to the spoofer instance and every call threw
-    // "incompatible receiver" (verified live).
+    // ---- Intl default locale + timezone (F16) -------------------
+    // Pin ONLY omitted locale/timezone. Explicit
+    // Intl.DateTimeFormat('fr-FR', {timeZone: 'UTC'}) keeps fr-FR/UTC
+    // in resolvedOptions AND formatting (vendor overrideIntlAPI
+    // overwrote explicit values; detectable + functional break).
     try {
-        // Display language (E4): cfg.displayLocale null = "Real"
-        // mode, leave host Intl locale alone; otherwise Intl
-        // follows the display locale (default: based on language).
-        if (cfg.displayLocale) {
-            overrideIntlAPI(cfg.displayLocale);
+        const intlFlags = new WeakMap();
+        const intlNames = ['DateTimeFormat', 'NumberFormat',
+            'Collator', 'PluralRules', 'RelativeTimeFormat',
+            'ListFormat', 'DisplayNames', 'Segmenter'];
+        for (const name of intlNames) {
+            const Orig = Intl[name];
+            if (!Orig) continue;
+            const Wrapped = function (locales, options) {
+                const defaultedLocale = locales === undefined
+                    || locales === null;
+                if (defaultedLocale && cfg.displayLocale) {
+                    locales = cfg.displayLocale;
+                }
+                const inst = new Orig(locales, options);
+                intlFlags.set(inst, {
+                    locale: defaultedLocale,
+                    tz: !(options && options.timeZone),
+                });
+                return inst;
+            };
+            Wrapped.prototype = Orig.prototype;
+            if (Orig.supportedLocalesOf) {
+                Wrapped.supportedLocalesOf =
+                    Orig.supportedLocalesOf.bind(Orig);
+            }
+            try {
+                redirectToString(Wrapped, Orig.toString);
+            } catch (e) { /* readable toString */ }
+            Object.defineProperty(Intl, name, {
+                value: Wrapped, writable: true, configurable: true});
         }
-        overridePropertyWithProxy(
-            Intl.DateTimeFormat.prototype, 'resolvedOptions', {
-                apply(target, ctx, args) {
-                    const options = cache.Reflect.apply(target, ctx, args);
-                    if (cfg.timezone) {
-                        options.timeZone = cfg.timezone;
-                    }
-                    return options;
-                },
-                get(target, prop, receiver) {
-                    useStrictModeExceptions(prop);
-                    return Reflect.get(target, prop, receiver);
-                },
-            });
+        for (const name of ['DateTimeFormat', 'NumberFormat']) {
+            overridePropertyWithProxy(
+                Intl[name].prototype, 'resolvedOptions', {
+                    apply(target, ctx, args) {
+                        const options = cache.Reflect.apply(
+                            target, ctx, args);
+                        const flags = intlFlags.get(ctx);
+                        if (flags && flags.locale
+                                && cfg.displayLocale) {
+                            options.locale = cfg.displayLocale;
+                        }
+                        if (flags && flags.tz && cfg.timezone
+                                && name === 'DateTimeFormat') {
+                            options.timeZone = cfg.timezone;
+                        }
+                        return options;
+                    },
+                    get(target, prop, receiver) {
+                        useStrictModeExceptions(prop);
+                        return Reflect.get(target, prop, receiver);
+                    },
+                });
+        }
     } catch (e) { /* leave native Intl */ }
 
     // ---- canvas: seeded, stable, non-mutating noise ----------------
@@ -362,7 +467,13 @@ function __adApplyIdentity(cfg) {
                     const h = (Math.imul(p + 1, 2654435761) ^ seed) >>> 0;
                     if (h % 997 >= 3) continue;
                     const i = (y * width + x) * 4 + ((h >>> 8) % 3);
-                    data[i] += (h >>> 16) & 1 ? 1 : -1;
+                    // Parity scheme (F18): set channel LSB to the
+                    // hash bit. Round-trip get->put->get is stable
+                    // (second pass sees parity already set).
+                    const want = (h >>> 16) & 1;
+                    if ((data[i] & 1) !== want) {
+                        data[i] += data[i] < 255 ? 1 : -1;
+                    }
                 }
             }
             return imageData;
@@ -372,6 +483,9 @@ function __adApplyIdentity(cfg) {
         overridePropertyWithProxy(
             CanvasRenderingContext2D.prototype, 'getImageData', {
                 apply(target, ctx, args) {
+                    if (!(ctx instanceof CanvasRenderingContext2D)) {
+                        throw new TypeError('Illegal invocation');
+                    }
                     const imageData =
                         cache.Reflect.apply(target, ctx, args);
                     try {
@@ -408,6 +522,9 @@ function __adApplyIdentity(cfg) {
         overridePropertyWithProxy(
             HTMLCanvasElement.prototype, 'toDataURL', {
                 apply(target, ctx, args) {
+                    if (!(ctx instanceof HTMLCanvasElement)) {
+                        throw new TypeError('Illegal invocation');
+                    }
                     try {
                         if (ctx.width > 0 && ctx.height > 0) {
                             return cache.Reflect.apply(
@@ -426,6 +543,9 @@ function __adApplyIdentity(cfg) {
             overridePropertyWithProxy(
                 HTMLCanvasElement.prototype, 'toBlob', {
                     apply(target, ctx, args) {
+                        if (!(ctx instanceof HTMLCanvasElement)) {
+                            throw new TypeError('Illegal invocation');
+                        }
                         try {
                             if (ctx.width > 0 && ctx.height > 0) {
                                 return cache.Reflect.apply(
@@ -590,27 +710,66 @@ function __adApplyIdentity(cfg) {
     if (cfg.noiseAudio) try {
         const seed = cfg.canvasSeedInt >>> 0;
         const done = new WeakSet();
-        overridePropertyWithProxy(
-            AudioBuffer.prototype, 'getChannelData', {
-                apply(target, ctx, args) {
-                    const data = cache.Reflect.apply(target, ctx, args);
-                    try {
-                        if (!done.has(ctx)) {
-                            done.add(ctx);
-                            for (let i = 0; i < data.length; i += 997) {
-                                const h = (Math.imul(i + 1, 2654435761)
-                                    ^ seed) >>> 0;
-                                data[i] += ((h & 1) ? 1 : -1) * 1e-7;
-                            }
+        const noiseBuffer = (buffer) => {
+            if (done.has(buffer)) return;
+            done.add(buffer);
+            for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+                // Raw access via prototype original captured below.
+                const data = origGetChannelData.call(buffer, ch);
+                for (let i = 0; i < data.length; i += 997) {
+                    const h = (Math.imul(i + 1, 2654435761)
+                        ^ seed) >>> 0;
+                    data[i] += ((h & 1) ? 1 : -1) * 1e-7;
+                }
+            }
+        };
+        const origGetChannelData =
+            AudioBuffer.prototype.getChannelData;
+        const wrapAudio = (name) => {
+            if (!AudioBuffer.prototype[name]) return;
+            overridePropertyWithProxy(
+                AudioBuffer.prototype, name, {
+                    apply(target, ctx, args) {
+                        if (!(ctx instanceof AudioBuffer)) {
+                            throw new TypeError(
+                                'Illegal invocation');
                         }
-                    } catch (e) {}
-                    return data;
-                },
-                get(target, prop, receiver) {
-                    useStrictModeExceptions(prop);
-                    return Reflect.get(target, prop, receiver);
-                },
-            });
+                        // Noise BEFORE any read path (F18:
+                        // copyFromChannel before getChannelData
+                        // returned clean samples to compare).
+                        try { noiseBuffer(ctx); } catch (e) {}
+                        return cache.Reflect.apply(target, ctx, args);
+                    },
+                    get(target, prop, receiver) {
+                        useStrictModeExceptions(prop);
+                        return Reflect.get(target, prop, receiver);
+                    },
+                });
+        };
+        wrapAudio('getChannelData');
+        wrapAudio('copyFromChannel');
+        // copyToChannel writes page data into the buffer; noise
+        // after the write so later reads match getChannelData.
+        if (AudioBuffer.prototype.copyToChannel) {
+            overridePropertyWithProxy(
+                AudioBuffer.prototype, 'copyToChannel', {
+                    apply(target, ctx, args) {
+                        if (!(ctx instanceof AudioBuffer)) {
+                            throw new TypeError(
+                                'Illegal invocation');
+                        }
+                        const result = cache.Reflect.apply(
+                            target, ctx, args);
+                        done.delete(ctx);
+                        try { noiseBuffer(ctx); } catch (e) {}
+                        return result;
+                    },
+                    get(target, prop, receiver) {
+                        useStrictModeExceptions(prop);
+                        return Reflect.get(target, prop, receiver);
+                    },
+                });
+        }
     } catch (e) { /* leave native audio */ }
 
     // ---- WebGPU (webgpu_mode, E4/A13) ------------------------------
@@ -671,14 +830,27 @@ function __adApplyIdentity(cfg) {
     // Firefox media.peerconnection.enabled=false does.
     try {
         if (cfg.webrtcDisabled) {
-            const rtc = {};
+            // Own data properties of window (F15): prototype
+            // override silently no-opped, API stayed live.
             for (const name of ['RTCPeerConnection',
                                 'webkitRTCPeerConnection',
                                 'RTCSessionDescription',
                                 'RTCIceCandidate', 'RTCDataChannel']) {
-                if (name in window) rtc[name] = undefined;
+                if (!(name in window)) continue;
+                const desc = Object.getOwnPropertyDescriptor(
+                    window, name);
+                try {
+                    if (desc && 'value' in desc
+                            && typeof redefineProperty === 'function') {
+                        redefineProperty(window, name,
+                                         {value: undefined});
+                    } else {
+                        Object.defineProperty(window, name, {
+                            value: undefined, writable: true,
+                            configurable: true, enumerable: false});
+                    }
+                } catch (e) { /* leave native */ }
             }
-            overrideInstancePrototype(window, rtc);
         }
     } catch (e) { /* leave native WebRTC */ }
 
@@ -691,6 +863,32 @@ function __adApplyIdentity(cfg) {
                 if (k in conn) values[k] = cfg.connection[k];
             }
             overrideInstancePrototype(conn, values);
+            // downlink/rtt jitter by minute bucket (F23 frozen
+            // values); seeded so tabs agree within a minute.
+            const proto = Object.getPrototypeOf(conn);
+            const jitter = (base, spread) => {
+                const bucket = Math.floor(Date.now() / 60000);
+                const h = (Math.imul(bucket + 1, 2654435761)
+                    ^ (cfg.canvasSeedInt >>> 0)) >>> 0;
+                return base + ((h % (spread * 2 + 1)) - spread);
+            };
+            if ('downlink' in conn) {
+                Object.defineProperty(proto, 'downlink', {
+                    get() {
+                        return Math.max(0.5, Math.round(
+                            jitter(cfg.connection.downlink * 10, 5))
+                            / 10);
+                    },
+                    enumerable: true, configurable: true});
+            }
+            if ('rtt' in conn) {
+                Object.defineProperty(proto, 'rtt', {
+                    get() {
+                        return Math.max(0,
+                            jitter(cfg.connection.rtt, 25));
+                    },
+                    enumerable: true, configurable: true});
+            }
         }
     } catch (e) { /* leave native connection */ }
     try {
@@ -699,6 +897,10 @@ function __adApplyIdentity(cfg) {
             overridePropertyWithProxy(
                 Object.getPrototypeOf(navigator.storage), 'estimate', {
                     apply(target, ctx, args) {
+                        if (ctx !== navigator.storage) {
+                            throw new TypeError(
+                                'Illegal invocation');
+                        }
                         const result = cache.Reflect.apply(
                             target, ctx, args);
                         return Promise.resolve(result).then((est) => ({
@@ -763,7 +965,21 @@ function __adApplyIdentity(cfg) {
                 try {
                     const q = String(args && args[0] || '')
                         .toLowerCase().replace(/\s+/g, '');
-                    if (q.includes('(pointer:coarse)')
+                    const resMatch = q.match(
+                        /\((min-|max-)?resolution:([\d.]+)(dppx|dpi|dpcm)\)/);
+                    if (resMatch) {
+                        let want = parseFloat(resMatch[2]);
+                        if (resMatch[3] === 'dpi') want /= 96;
+                        if (resMatch[3] === 'dpcm') want /= 37.8;
+                        const dpr = cfg.devicePixelRatio || 1;
+                        const matches = resMatch[1] === 'min-'
+                            ? dpr >= want
+                            : resMatch[1] === 'max-'
+                                ? dpr <= want
+                                : Math.abs(dpr - want) < 0.01;
+                        Object.defineProperty(result, 'matches',
+                            {value: matches, configurable: true});
+                    } else if (q.includes('(pointer:coarse)')
                             || q.includes('(any-pointer:coarse)')
                             || q.includes('(hover:none)')
                             || q.includes('(any-hover:none)')) {
@@ -783,6 +999,43 @@ function __adApplyIdentity(cfg) {
             },
         });
     } catch (e) { /* leave native matchMedia */ }
+
+    // ---- plugins: brand-coherent list (F23) ----------------------
+    // Microsoft Edge PDF Viewer under a Google Chrome UA (and vice
+    // versa) is a brand tell. Present a filtered PluginArray-like
+    // reusing the native Plugin objects.
+    try {
+        const isEdge = /Edg\//.test(cfg.userAgent);
+        const nativePlugins = Array.from(navigator.plugins || []);
+        const filtered = nativePlugins.filter((plugin) => {
+            const name = plugin.name || '';
+            if (/Microsoft Edge PDF/.test(name)) return isEdge;
+            if (/Chrome PDF|Chromium PDF/.test(name)) return !isEdge;
+            return true;
+        });
+        if (filtered.length !== nativePlugins.length) {
+            const pluginArray = {};
+            filtered.forEach((plugin, i) => {
+                pluginArray[i] = plugin;
+                if (plugin.name) pluginArray[plugin.name] = plugin;
+            });
+            Object.defineProperties(pluginArray, {
+                length: {value: filtered.length},
+                item: {value: (i) => filtered[i] || null},
+                namedItem: {value: (name) =>
+                    filtered.find((pl) => pl.name === name) || null},
+                refresh: {value: () => {}},
+                [Symbol.iterator]: {
+                    value: function* () { yield* filtered; }},
+            });
+            if (window.PluginArray && PluginArray.prototype) {
+                Object.setPrototypeOf(pluginArray,
+                                      PluginArray.prototype);
+            }
+            overrideInstancePrototype(navigator,
+                                      {plugins: pluginArray});
+        }
+    } catch (e) { /* leave native plugins */ }
 
     // ---- Web Workers (A2/H5): persona prelude ---------------------
     // Primary path is CDP Target auto-attach (injection.py): the

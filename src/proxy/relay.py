@@ -54,6 +54,15 @@ a guessing loop. Raw verbose lines are never stored (they can carry
 hostnames and, on auth errors, credential material) — only counts,
 the last target host, and a classified last-event kind.
 
+Target policy (lane5 HIGH-2/MED-9/MED-13): loopback, private,
+reserved and intranet targets are BLOCKED in the relay for every
+spelling (localhost == 127.0.0.1 == ::1), whether or not DoH
+interception is active — profile content can never reach this
+machine's or the proxy provider's local services through the
+relay, and intranet names never leak to a resolver. UDP
+domain-form targets are dropped (no upstream-resolver DNS for
+UDP); only global IP-literal UDP targets pass.
+
 UDP (improvement #29): a pproxy UDP listener is started on the SAME
 loopback port as the TCP listener (``udp_start_server`` with
 ``urserver=[upstream]``), so SOCKS5 UDP datagrams sent to the relay
@@ -128,16 +137,17 @@ def validate_proxy_credentials(proxy) -> None:
             raise ValueError(
                 "proxy %s contains control characters (newline/tab), "
                 "which proxy authentication cannot carry" % label)
+    if password and not username:
+        # M11 + lane5 MED-10: password-only was refused for SOCKS
+        # but silently dialed UNAUTHENTICATED for http/https in
+        # relay/DoH/probe paths. Refuse for every type at
+        # add/launch, fail-closed.
+        raise ValueError(
+            "proxy has a password but no username; proxy "
+            "authentication cannot carry a password alone — add "
+            "the username or clear the password")
     if ptype not in _AUTH_BLOCKED_TYPES:
         return
-    if password and not username:
-        # M11: SOCKS username/password auth has no password-only
-        # form (verified against a local pproxy upstream: empty-user
-        # auth is refused). Refuse at add/launch, fail-closed.
-        raise ValueError(
-            "SOCKS proxy has a password but no username; SOCKS "
-            "authentication cannot carry a password alone — add the "
-            "username or clear the password")
     if not username:
         return
     # Note: '#', '@' and '/' INSIDE a username/password were verified
@@ -165,6 +175,23 @@ def validate_proxy_credentials(proxy) -> None:
                 "(max 255 bytes)" % label)
 
 
+def proxy_auth_string(proxy) -> str:
+    """``user:pass`` auth string, "" when credential-free.
+
+    Raises ValueError on password-only (MED-10) so no probe/check
+    path can silently send no auth. Never log the return value.
+    """
+    proxy = proxy or {}
+    if proxy.get("password") and not proxy.get("username"):
+        raise ValueError(
+            "proxy has a password but no username; refusing to "
+            "probe unauthenticated")
+    if proxy.get("username"):
+        return "%s:%s" % (proxy["username"],
+                          proxy.get("password") or "")
+    return ""
+
+
 def _upstream_uri(proxy) -> str:
     """pproxy URI for the real proxy, credentials in the ``#user:pass``
     fragment (pproxy's documented auth slot)."""
@@ -175,6 +202,11 @@ def _upstream_uri(proxy) -> str:
     host = validate_proxy_host(proxy["host"])
     if ":" in host:  # IPv6 literal needs brackets in a URI
         host = "[%s]" % host
+    if ptype.startswith("socks4"):
+        # HIGH-1: SOCKS4 userid is username ONLY; pproxy used to
+        # send "user:pass" as the userid (auth rejects + password
+        # disclosed to a userid-only endpoint).
+        return "%s://%s:%s#%s" % (ptype, host, int(proxy["port"]), user)
     return "%s://%s:%s#%s:%s" % (
         ptype, host, int(proxy["port"]), user, password)
 
@@ -203,10 +235,7 @@ def _probe_upstream_proxy(proxy, check_host=None, check_port=None,
         # check_endpoint does not use instance state; avoid creating
         # a store (DB file) just to probe.
         checker = ProxyManager.__new__(ProxyManager)
-        auth = ""
-        if proxy.get("username"):
-            auth = "%s:%s" % (proxy["username"],
-                              proxy.get("password") or "")
+        auth = proxy_auth_string(proxy)
         result = checker.check_endpoint(
             proxy["host"], int(proxy["port"]),
             str(proxy.get("type") or "socks5").lower(),
@@ -278,13 +307,25 @@ class LocalProxyRelay:
     """
 
     def __init__(self, proxy, alived_interval=ALIVED_INTERVAL_S,
-                 udp=True, check_host=None, check_port=None):
-        if not needs_relay(proxy):
+                 udp=True, check_host=None, check_port=None,
+                 dns_plan=None):
+        # Relay is also forced for DoH DNS interception (dns_doh):
+        # any proxied profile whose plan is active needs the relay
+        # in-path even when Playwright could use the proxy directly,
+        # because the relay is where hostnames get resolved.
+        self._dns_plan = dns_plan if (
+            isinstance(dns_plan, dict) and dns_plan.get("active")) else None
+        if not needs_relay(proxy) and not self._dns_plan:
             raise ValueError(
                 "proxy does not need a relay (only authenticated "
                 "SOCKS4/SOCKS5 proxies do)")
         validate_proxy_credentials(proxy)
         self._proxy = dict(proxy)
+        self._doh_resolver = None
+        if self._dns_plan:
+            from src.proxy.dns_doh import DohResolver
+            self._doh_resolver = DohResolver(
+                self._proxy, self._dns_plan["doh_url"])
         self._alived_interval = alived_interval
         self._check_host = check_host
         self._check_port = check_port
@@ -337,6 +378,137 @@ class LocalProxyRelay:
         self._last_fail_at = None
         self._last_probe_at = None
         self._last_probe_ok_at = None
+
+    def _install_target_guard(self, remote):
+        """Target guard + optional DoH interception (always on).
+
+        Wraps pproxy's ``prepare_connection``/``udp_prepare_
+        connection`` on the upstream connection object:
+
+        * loopback/private/reserved/intranet TCP targets are
+          refused (HIGH-2/MED-9) with or without DoH — the old
+          localhost-direct path let profile content reach local
+          services and masked relay death, while 127.0.0.1 went to
+          the proxy's loopback (split-brain);
+        * with DoH active, a domain target is resolved through the
+          chosen provider (carried through the upstream proxy) and
+          the upstream CONNECT carries the IP, fail-closed;
+        * UDP domain-form targets are dropped (MED-13: they used
+          to bypass DoH and hand the hostname to the upstream
+          resolver); only global IP-literal UDP passes.
+        """
+        resolver = self._doh_resolver
+        original = remote.prepare_connection
+        original_udp = remote.udp_prepare_connection
+        from src.proxy.dns_doh import is_blocked_target
+
+        def udp_prepare_connection(host, port, data):
+            if not host or is_blocked_target(host):
+                raise OSError("blocked UDP target")
+            try:
+                import ipaddress
+                ipaddress.ip_address(str(host))
+            except ValueError:
+                raise OSError(
+                    "UDP domain target dropped (no upstream DNS)")
+            return original_udp(host, port, data)
+
+        remote.udp_prepare_connection = udp_prepare_connection
+
+        async def prepare_connection(reader_remote, writer_remote,
+                                     host, port):
+            if not host:
+                return await original(reader_remote, writer_remote,
+                                      host, port)
+            if resolver is not None and host.lower() == str(
+                    resolver.doh_host or "").lower():
+                # The provider's own name: upstream resolver seeing
+                # it reveals nothing about visited sites, and
+                # resolving it via itself would recurse. (A loopback
+                # custom DoH endpoint is the operator's explicit
+                # dev choice, still carried through the proxy.)
+                return await original(reader_remote, writer_remote,
+                                      host, port)
+            if is_blocked_target(host):
+                try:
+                    writer_remote.close()
+                except Exception:
+                    pass
+                raise OSError(
+                    "blocked local/private target %s" % host)
+            if resolver is None:
+                return await original(reader_remote, writer_remote,
+                                      host, port)
+            ips = await resolver.resolve_all(host)
+            # No per-host log line: visited hostnames do not belong
+            # in the on-disk log (adversarial re-test, Dec 15).
+            ptype = str(self._proxy.get("type") or "").lower()
+            last_exc = None
+            for index, ip in enumerate(ips):
+                try:
+                    if ptype in ("http", "https"):
+                        # pproxy's HTTP connect never checks the
+                        # CONNECT status (a 502 reads as success and
+                        # the channel dies silently) — and forcing
+                        # the relay in-path for HTTP proxies is new
+                        # with DoH interception, so do the CONNECT
+                        # ourselves with a status check, which also
+                        # makes next-IP fallback possible.
+                        return await self._http_connect(
+                            reader_remote, writer_remote, ip, port)
+                    return await original(reader_remote, writer_remote,
+                                          ip, port)
+                except Exception as exc:
+                    last_exc = exc
+                    if index + 1 >= len(ips):
+                        raise
+                    # First answer refused/unreachable: fresh
+                    # upstream connection, next answer. Still
+                    # fail-closed — hostname never goes upstream.
+                    try:
+                        writer_remote.close()
+                    except Exception:
+                        pass
+                    reader_remote, writer_remote = \
+                        await remote.open_connection(
+                            host, port, None, None)
+            raise last_exc  # unreachable; ips is non-empty
+
+        remote.prepare_connection = prepare_connection
+
+    # Back-compat alias (older tests/callers).
+    _install_doh_interception = _install_target_guard
+
+    async def _http_connect(self, reader_remote, writer_remote,
+                            ip, port):
+        """HTTP(S) upstream CONNECT with status validation.
+
+        ``reader_remote``/``writer_remote`` are pproxy's already-open
+        stream to the upstream proxy (TLS-wrapped by pproxy itself
+        for https upstreams). Raises on non-200 so the caller can
+        fall through to the next DNS answer.
+        """
+        import base64 as _b64
+        authority = "[%s]:%d" % (ip, port) if ":" in ip \
+            else "%s:%d" % (ip, port)
+        lines = ["CONNECT %s HTTP/1.1" % authority,
+                 "Host: %s" % authority]
+        auth = proxy_auth_string(self._proxy)
+        if auth:
+            token = _b64.b64encode(auth.encode()).decode()
+            lines.append("Proxy-Authorization: Basic %s" % token)
+        writer_remote.write(
+            ("\r\n".join(lines) + "\r\n\r\n").encode())
+        await writer_remote.drain()
+        head = await asyncio.wait_for(
+            reader_remote.readuntil(b"\r\n\r\n"), 15)
+        status = head.split(b"\r\n", 1)[0]
+        from src.proxy.dns_doh import http_status_code
+        code = http_status_code(status)
+        if code is None or not 200 <= code < 300:
+            raise OSError("upstream HTTP CONNECT refused: %r"
+                          % status[:80])
+        return reader_remote, writer_remote
 
     # -- pproxy hooks (called on the relay event-loop thread) --------
     def _verbose(self, message):
@@ -631,6 +803,8 @@ class LocalProxyRelay:
             bind_port = self.port or 0  # restarts keep the same port
             server = pproxy.Server("socks5://127.0.0.1:%d" % bind_port)
             remote = pproxy.Connection(_upstream_uri(self._proxy))
+            # Guard always (HIGH-2), DoH interception when planned.
+            self._install_target_guard(remote)
             args = dict(rserver=[remote], ruport=False,
                         salgorithm="fa", debug=0,
                         verbose=self._verbose, modstat=self._modstat)
@@ -846,6 +1020,12 @@ class LocalProxyRelay:
                 # upstream alived probes + browser preconnects, so
                 # they are diagnostics, not proof of page traffic.
                 "listener_auth": "none (loopback only)",
+                "target_policy": ("loopback/private/intranet "
+                                  "targets blocked; UDP domain "
+                                  "targets dropped"),
+                "hosts_note": ("top visited hostnames are a "
+                               "browsing-history diagnostic; "
+                               "member/admin visibility only"),
                 "connections_note": ("includes upstream probes and "
                                      "browser preconnects"),
                 "stop_timed_out": bool(
@@ -992,7 +1172,16 @@ class RelayDeathWatchdog:
         return "suspect"
 
 
-def relay_for(proxy):
+def relay_needed(proxy, dns_plan=None):
+    """True when a relay must sit in-path: authenticated SOCKS
+    (Playwright limit) or active DoH DNS interception."""
+    if needs_relay(proxy):
+        return True
+    return bool(proxy and isinstance(dns_plan, dict)
+                and dns_plan.get("active"))
+
+
+def relay_for(proxy, dns_plan=None):
     """Start a relay for ``proxy`` when one is needed.
 
     Returns ``(effective_proxy, relay)``: the proxy dict the browser
@@ -1000,9 +1189,9 @@ def relay_for(proxy):
     dict) and the :class:`LocalProxyRelay` to stop at browser close
     (None when no relay was needed).
     """
-    if not needs_relay(proxy):
+    if not relay_needed(proxy, dns_plan):
         return proxy, None
-    relay = LocalProxyRelay(proxy)
+    relay = LocalProxyRelay(proxy, dns_plan=dns_plan)
     local = relay.start()
     return local, relay
 

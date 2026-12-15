@@ -212,6 +212,30 @@ def _safe_notes(issues, summary, started_by_us, was_running):
     return notes
 
 
+def _cdp_browser_identity(endpoint):
+    """Browser GUID from CDP /json/version, or None.
+
+    L6-13: /browser/active may carry no debug_port, so endpoint
+    comparison alone cannot prove the running instance is the one
+    we started. The webSocketDebuggerUrl embeds a per-launch
+    browser GUID — same GUID = same instance, even if the user
+    restarted the profile onto the same port.
+    """
+    if not endpoint:
+        return None
+    try:
+        import json as _json
+        import urllib.request
+        with urllib.request.urlopen(
+                endpoint.rstrip("/") + "/json/version",
+                timeout=2) as resp:
+            data = _json.loads(resp.read().decode("utf-8", "replace"))
+        ws = str(data.get("webSocketDebuggerUrl") or "")
+        return ws.rsplit("/", 1)[-1] or None
+    except Exception:
+        return None
+
+
 def run_full_session_import(profile_ref, *, base_url=None, api_key=None,
                             profile_manager=None, proxy_manager=None,
                             client=None, headless=True) -> dict:
@@ -286,6 +310,7 @@ def run_full_session_import(profile_ref, *, base_url=None, api_key=None,
     started_by_us = False
     was_running = None  # tri-state: unknown != not running (M7)
     start_endpoint = None
+    start_identity = None
     try:
         # -- 3: make sure the AdsPower profile is running -------------
         try:
@@ -306,6 +331,8 @@ def run_full_session_import(profile_ref, *, base_url=None, api_key=None,
             start_endpoint = endpoint
         except AdsPowerError as exc:
             raise FullSessionError(str(exc))
+        if started_by_us:
+            start_identity = _cdp_browser_identity(start_endpoint)
 
         # -- 4: extract the live session (memory only, M5: no
         # plaintext package file left in migrations/ on crash) ----
@@ -344,9 +371,18 @@ def run_full_session_import(profile_ref, *, base_url=None, api_key=None,
                         still_endpoint = ads.cdp_endpoint(still)
                     except Exception:
                         still_endpoint = None
-                if still_running and (
-                        still_endpoint is None
-                        or still_endpoint == start_endpoint):
+                # L6-13: unknown endpoint (no debug_port) means
+                # do NOT stop on endpoint evidence alone — it may
+                # be the user's restarted instance. Stop only a
+                # proven-same instance: same endpoint, or same
+                # CDP browser GUID at the start endpoint.
+                proven_same = (
+                    still_endpoint is not None
+                    and still_endpoint == start_endpoint) or (
+                    start_identity is not None
+                    and _cdp_browser_identity(start_endpoint)
+                    == start_identity)
+                if still_running and proven_same:
                     ads.stop_profile(ads_id)
             except Exception:
                 pass  # never mask the import's own outcome

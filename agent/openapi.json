@@ -1120,6 +1120,70 @@
      }
     }
    }
+  },
+  "/api/v1/migrate/adspower/profiles": {
+   "get": {
+    "summary": "V1 List Adspower Profiles",
+    "description": "List the AdsPower profiles on this PC (id/no, name, group,\nrunning) so an agent can pick one for a full-session import.\n502 when AdsPower is unreachable on the dashboard's PC.",
+    "operationId": "v1_list_adspower_profiles_api_v1_migrate_adspower_profiles_get",
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {}
+       }
+      }
+     }
+    },
+    "security": [
+     {
+      "HTTPBearer": []
+     }
+    ]
+   }
+  },
+  "/api/v1/migrate/adspower/full-session": {
+   "post": {
+    "summary": "V1 Full Session Import",
+    "description": "Import one live AdsPower profile \u2014 logins and open tabs\nincluded \u2014 as a new profile here. Counts-only result; 409 when\nthe name already exists (never overwritten), 404 for an unknown\nAdsPower id/no, 502 when AdsPower is unreachable or a stage\nfails.",
+    "operationId": "v1_full_session_import_api_v1_migrate_adspower_full_session_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/src__api__v1__FullSessionImportBody"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {}
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    },
+    "security": [
+     {
+      "HTTPBearer": []
+     }
+    ]
+   }
   }
  },
  "components": {
@@ -1845,10 +1909,12 @@
     "properties": {
      "username": {
       "type": "string",
+      "maxLength": 128,
       "title": "Username"
      },
      "password": {
       "type": "string",
+      "maxLength": 1024,
       "title": "Password"
      }
     },
@@ -1865,10 +1931,12 @@
     "properties": {
      "current_password": {
       "type": "string",
+      "maxLength": 1024,
       "title": "Current Password"
      },
      "new_password": {
       "type": "string",
+      "maxLength": 1024,
       "title": "New Password"
      }
     },
@@ -2411,6 +2479,28 @@
        }
       ],
       "title": "Fonts"
+     },
+     "dns_mode": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Dns Mode"
+     },
+     "dns_doh_url": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Dns Doh Url"
      },
      "latitude": {
       "anyOf": [
@@ -3445,6 +3535,28 @@
       ],
       "title": "Hardware Acceleration"
      },
+     "dns_mode": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Dns Mode"
+     },
+     "dns_doh_url": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Dns Doh Url"
+     },
      "display_locale": {
       "anyOf": [
        {
@@ -3715,10 +3827,12 @@
     "properties": {
      "username": {
       "type": "string",
+      "maxLength": 64,
       "title": "Username"
      },
      "password": {
       "type": "string",
+      "maxLength": 1024,
       "title": "Password"
      },
      "role": {

@@ -227,7 +227,8 @@ def test_m2_ban_bench_survives_plain_failure(managers):
     _pm, xm = managers
     xm.add("b", "10.6.0.1", 8080)
     pool = xm.sticky_pool
-    pool.record_result("b", False, http_status=403)
+    # Lane5 MED-7: 407 (proxy-auth) is the ban code; 403 is target-side.
+    pool.record_result("b", False, http_status=407)
     assert pool.is_benched("b")
     pool.record_result("b", False)  # plain failure, streak 2 < 3
     assert pool.is_benched("b")

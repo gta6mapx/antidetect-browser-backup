@@ -311,6 +311,13 @@ class _SyncSession(threading.Thread):
         if self.is_alive():
             self.join(timeout=timeout)
 
+    def _persona(self, name):
+        persona = dict(self.manager.persona_getter(name))
+        lock = (getattr(self.manager, "lock_map", {}) or {}).get(name)
+        if lock is not None:
+            persona["_profile_lock"] = lock
+        return persona
+
     # -------------------------------------------------------------- launching
     def _launch_all(self):
         """Launch master + followers (best effort each).
@@ -340,7 +347,7 @@ class _SyncSession(threading.Thread):
                 follower.state = "failed"
             return
         try:
-            persona = self.manager.persona_getter(self.master_name)
+            persona = self._persona(self.master_name)
         except Exception as exc:
             self.last_error = "master persona not found: %s" % exc
             logger.warning("sync session %s: %s", self.session_id, self.last_error)
@@ -363,7 +370,7 @@ class _SyncSession(threading.Thread):
                 follower.state = "failed"
                 continue
             try:
-                persona = self.manager.persona_getter(name)
+                persona = self._persona(name)
             except Exception as exc:
                 follower.state = "failed"
                 logger.warning("sync session %s: follower %s persona not found: %s",
@@ -387,7 +394,7 @@ class _SyncSession(threading.Thread):
     def _launch_all_patchright(self):
         launch = self._patchright_launcher()
         try:
-            persona = self.manager.persona_getter(self.master_name)
+            persona = self._persona(self.master_name)
         except Exception as exc:
             self.last_error = "master persona not found: %s" % exc
             logger.warning("sync session %s: %s", self.session_id, self.last_error)
@@ -417,7 +424,7 @@ class _SyncSession(threading.Thread):
         """
         launch = self._patchright_launcher()
         try:
-            persona = self.manager.persona_getter(name)
+            persona = self._persona(name)
             follower.launched = launch(persona, headless=self.headless)
             follower.state = "ready"
         except Exception as exc:
@@ -456,8 +463,16 @@ class _SyncSession(threading.Thread):
                     continue
                 self._dispatch(name, follower, action)
         finally:
+            # F11/F19: close-and-confirm (tree-dead skip, finish
+            # survivors); lock release stays with server reaper.
             try:
-                follower.launched.close()
+                from src.profiles.lifecycle import close_and_confirm
+                if not close_and_confirm(
+                        follower.launched,
+                        label="sync follower '%s'" % name):
+                    follower.state = "failed"
+                    self.last_error = (
+                        "sync follower %s exit unconfirmed" % name)
             except Exception:
                 pass
             follower.launched = None
@@ -947,7 +962,14 @@ class _SyncSession(threading.Thread):
 
     # --------------------------------------------------------------- teardown
     def _close_all(self):
-        """Close every browser this session launched (never raises)."""
+        """Close every browser this session launched (never raises).
+
+        F8: set _stop_event FIRST — natural session end (master
+        X-close / capture fail) never set it, so patchright
+        follower workers looped forever with browsers open.
+        Survivors after the join deadline get tree finish.
+        """
+        self._stop_event.set()
         if self.engine == "patchright":
             # M1: join follower threads against ONE deadline, not
             # 10s each sequentially.
@@ -955,12 +977,38 @@ class _SyncSession(threading.Thread):
             for thread in list(self._follower_threads.values()):
                 thread.join(timeout=max(
                     0.0, deadline - time.monotonic()))
+            survivors = {
+                n: t for n, t in self._follower_threads.items()
+                if t.is_alive()}
+            for name in survivors:
+                follower = self.followers.get(name)
+                launched = getattr(follower, "launched", None)
+                tree = getattr(launched, "_process_tree", None)
+                if tree is not None and not tree.uncertain:
+                    try:
+                        tree.finish(grace_s=2.0)
+                    except Exception:
+                        pass
+                if follower is not None:
+                    follower.state = "failed"
+                self.last_error = (
+                    "sync follower %s exit unconfirmed" % name)
+            for thread in survivors.values():
+                thread.join(timeout=3.0)
             self._follower_threads = {
                 n: t for n, t in self._follower_threads.items()
                 if t.is_alive()}
             if self.master_launched is not None:
                 try:
-                    self.master_launched.close()
+                    from src.profiles.lifecycle import (
+                        close_and_confirm)
+                    if not close_and_confirm(
+                            self.master_launched,
+                            label="sync master '%s'"
+                            % self.master_name) \
+                            and not self.last_error:
+                        self.last_error = (
+                            "sync master exit unconfirmed")
                 except Exception:
                     pass
                 self.master_launched = None
@@ -970,7 +1018,10 @@ class _SyncSession(threading.Thread):
             if item is None:
                 continue
             try:
-                if item.close() is False and not self.last_error:
+                from src.profiles.lifecycle import close_and_confirm
+                if not close_and_confirm(
+                        item, label="sync browser") \
+                        and not self.last_error:
                     self.last_error = "a session browser close " \
                         "was not confirmed"
             except Exception:
@@ -1012,8 +1063,8 @@ class _SyncSession(threading.Thread):
                 "master_ready": self.master_ready,
                 "capture_state": self.capture_state,
                 "capture_error": self.capture_error,
-                "state": ("stopped" if self._stop_event.is_set()
-                          or not self._any_alive() else
+                "state": ("stopped" if not self._any_alive() else
+                          "stopping" if self._stop_event.is_set() else
                           "ready" if self.master_ready
                           and self.capture_state == "ready" else
                           "degraded" if self.master_ready else
@@ -1030,8 +1081,7 @@ class _SyncSession(threading.Thread):
                 "queue_depth": self.inbound.qsize(),
                 "mirrored_total": self.mirrored_total,
                 "dropped_total": self.dropped_total,
-                "alive": self._any_alive()
-                         and not self._stop_event.is_set(),
+                "alive": self._any_alive(),
                 "started_at": self.started_at,
                 "last_error": self.last_error,
                 "limitations": (
@@ -1063,6 +1113,10 @@ class SyncManager:
             persona_getter = ProfileManager().get
         self.persona_getter = persona_getter
         self.launchers = dict(launchers or {})
+        # name -> ProfileLock (server sync_start): personas handed
+        # to engines carry _profile_lock so browser identities are
+        # recorded in the lock at launch (F10).
+        self.lock_map = {}
         self._sessions = {}
         self._lock = threading.Lock()
 

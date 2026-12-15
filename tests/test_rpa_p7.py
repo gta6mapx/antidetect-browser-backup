@@ -365,8 +365,12 @@ def test_run_job_injected_page_no_browser_launch():
 
     pw_sync.sync_playwright = _boom
     page = FakePage()
+    recipe = json.loads(json.dumps(SAMPLE_RECIPE))
+    # Lane8 H1: a csv_column field in a no-data run now fails unless
+    # explicitly optional — this test's point is page injection.
+    recipe["flow"][0]["field_mappings"][0]["optional"] = True
     try:
-        engine.run_job("job-inject-1", dict(SAMPLE_RECIPE), data_path=None,
+        engine.run_job("job-inject-1", recipe, data_path=None,
                        page=page)
     finally:
         pw_sync.sync_playwright = orig
@@ -376,8 +380,8 @@ def test_run_job_injected_page_no_browser_launch():
     summary = engine.get_summary("job-inject-1")
     check("run_job: summary 1 success", summary.get("success") == 1
           and summary.get("failed") == 0, summary)
-    # NOTE: the empty row means the csv_column text field is correctly
-    # skipped (upstream skips empty values); the literal checkbox still fills.
+    # NOTE: the csv_column field is marked optional, so the empty row
+    # skips it; the literal checkbox still fills.
     check("run_job: injected page was driven",
           page.checked.get("#agree") is True and "#go" in page.clicked
           and page.navigated == ["https://example.com/form"],

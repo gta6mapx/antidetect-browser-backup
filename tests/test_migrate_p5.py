@@ -324,8 +324,10 @@ def test_import_empty_cookie_file_is_noop():
         fh.write("[]")
         path = fh.name
     try:
+        # L6-16: invalid-entry count is always reported.
         assert ck.import_cookies("any-profile", path,
-                                 profile_manager=pm) == {"imported": 0}
+                                 profile_manager=pm) == {
+            "imported": 0, "cookies_invalid": 0}
     finally:
         os.unlink(path)
 

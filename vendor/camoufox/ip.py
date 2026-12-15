@@ -106,11 +106,27 @@ PROXY_LOOKUP_FAILED = (
 )
 
 
-@lru_cache(maxsize=None)
+_public_ip_cache = {}
+_PUBLIC_IP_TTL_S = 300.0
+
+
 def public_ip(proxy: Optional[str] = None) -> str:
     """
-    Sends a request to a public IP api
+    Sends a request to a public IP api.
+
+    Lane4 F14: TTL cache (was lru_cache forever — a VPN/exit change
+    presented the stale real IP's locale/timezone indefinitely).
     """
+    import time as _time
+    hit = _public_ip_cache.get(proxy)
+    if hit and _time.time() - hit[0] < _PUBLIC_IP_TTL_S:
+        return hit[1]
+    ip = _public_ip_uncached(proxy)
+    _public_ip_cache[proxy] = (_time.time(), ip)
+    return ip
+
+
+def _public_ip_uncached(proxy: Optional[str] = None) -> str:
     URLS = [
         # Prefers IPv4
         "https://api.ipify.org",

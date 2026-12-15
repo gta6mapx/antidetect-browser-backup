@@ -32,6 +32,10 @@ _SECRET_KEYS = (r"password|passwd|pwd|token|secret|api[_-]?key"
                 r"|change_ip_url|private[_-]?key|access[_-]?token")
 _SECRET_PAIR = re.compile(
     r"(?i)\b(" + _SECRET_KEYS + r")\b(\s*[:=]\s*)(\S+)")
+# "password is X" / "passwd X" (no =/:) in exception text.
+_SECRET_PROSE = re.compile(
+    r"(?i)\b(password|passwd|pwd|token|secret|api[_-]?key)"
+    r"(\s+(?:is\s+)?)(\S+)")
 # Dict/JSON repr: 'password': 'x' / "token": "x" (quoted value).
 _SECRET_QUOTED = re.compile(
     r"(?i)(['\"]?(?:" + _SECRET_KEYS + r")['\"]?\s*[:=]\s*)"
@@ -48,7 +52,21 @@ def redact(text):
     text = _SECRET_QUOTED.sub(
         lambda m: m.group(1) + m.group(2) + "***" + m.group(2), text)
     text = _SECRET_PAIR.sub(lambda m: m.group(1) + m.group(2) + "***", text)
+    text = _SECRET_PROSE.sub(
+        lambda m: m.group(1) + m.group(2) + "***", text)
     return _URL_USERINFO.sub(r"\1***@", text)
+
+
+class _RedactFormatter(logging.Formatter):
+    """Redact the FULL formatted record incl. traceback (lane1):
+    the filter only rewrote msg, so exc_info text carrying a
+    credential reached antidetect.log verbatim."""
+
+    def format(self, record):
+        return redact(super().format(record))
+
+    def formatException(self, exc_info):
+        return redact(super().formatException(exc_info))
 
 
 class _RedactFilter(logging.Filter):
@@ -85,7 +103,7 @@ def setup_logging(level=logging.INFO):
                 handler.close()
             except Exception:
                 pass
-    fmt = logging.Formatter(
+    fmt = _RedactFormatter(
         "%(asctime)s %(levelname)s %(name)s: %(message)s")
     console = logging.StreamHandler()
     console.setLevel(logging.WARNING)
@@ -109,7 +127,10 @@ def setup_logging(level=logging.INFO):
         print("[LOG] WARNING: could not open log file %s (%s); "
               "console logging only" % (path, exc), flush=True)
         path = None
-    _CONFIGURED_FOR = log_file_path()
+    # Only mark configured on success: a failed file handler must
+    # retry on the next call, not claim a nonexistent log path
+    # for the process lifetime (lane1).
+    _CONFIGURED_FOR = log_file_path() if path else None
     if path:
         # Visible in the run.bat window so the owner knows exactly
         # where the log lives (data home, NOT the install folder).

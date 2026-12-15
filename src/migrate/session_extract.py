@@ -158,11 +158,12 @@ def extract_session(cdp_endpoint, source="adspower", profile_name=None,
                 _seen_tabs.add(_t["url"])
                 _tabs.append(_t)
         tabs = _tabs
+        from src.cookies.manager import _cookie_identity
         _by_cookie = {}
         for _c in cookies:
             if isinstance(_c, dict):
-                _by_cookie[(_c.get("name"), _c.get("domain")
-                            or _c.get("url"), _c.get("path"))] = _c
+                # L6-14: partitioned cookies are distinct.
+                _by_cookie[_cookie_identity(_c)] = _c
         cookies = list(_by_cookie.values())
         storage_state = {"cookies": cookies,
                          "origins": _merge_origins(

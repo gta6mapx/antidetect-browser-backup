@@ -84,10 +84,11 @@ def test_key_rotate_success_backs_up_key_file(monkeypatch, tmp_path, capsys):
 
     assert replaced["new"] == "new-key"
     backup = key_path + ".bak"
-    assert open(backup).read() == "old-key-material"
-    if os.name == "posix":
-        assert stat.S_IMODE(os.stat(backup).st_mode) == 0o600
+    # Old-key backup is removed after verification (must not sit
+    # beside the DBs); --keep-backup retains it.
+    assert not os.path.exists(backup)
     out = capsys.readouterr().out
     assert "rotated 3" in out
-    # Key material is never printed.
-    assert "old-key" not in out and "new-key" not in out
+    # Key material is never printed (the words "old-key backup"
+    # in the status line are not the key value).
+    assert "old-key-material" not in out

@@ -39,33 +39,14 @@ Phase 2 (A2/A7/A8/A11):
 
 import json
 import logging
+import threading
 
 log = logging.getLogger("src.fingerprint.injection")
 
-
-def persona_override_script(persona: dict) -> str:
-    """Legacy shim: standalone platform/touch/cores pinning snippet.
-
-    Superseded by the consolidated identity script; kept for callers
-    that need a tiny standalone snippet. Unlike the old version the
-    properties are configurable, so re-injection cannot throw
-    "Cannot redefine property".
-    """
-    platform = str(persona.get("platform") or "Win32")
-    lines = [
-        "Object.defineProperty(navigator, 'platform', "
-        "{get: () => %s, configurable: true, enumerable: true});"
-        % json.dumps(platform),
-        "Object.defineProperty(navigator, 'maxTouchPoints', "
-        "{get: () => 0, configurable: true, enumerable: true});",
-    ]
-    hc = persona.get("hardware_concurrency")
-    if hc:
-        lines.append(
-            "Object.defineProperty(navigator, 'hardwareConcurrency', "
-            "{get: () => %d, configurable: true, enumerable: true});"
-            % int(hc))
-    return "\n".join(lines)
+#: Shared-worker targetId -> identity hash (F20): shared workers
+#: are browser-level, so two contexts/personas on one browser can
+#: cross-apply; a conflict is recorded, never silent first-wins.
+_SHARED_WORKER_OWNERS = {}
 
 
 def build_consolidated_script(persona: dict, worker_wrap=True) -> str:
@@ -170,6 +151,7 @@ class InjectionHandle:
         self._ensured = {}   # id(page) -> {session, script_id}
         self._child_msg_id = 0
         self._shared_targets = set()
+        self._pending_child = {}  # msg_id -> pending resume state
         self._browser_session = None
         self._ua_params = None
         try:
@@ -192,56 +174,113 @@ class InjectionHandle:
 
     def _child_send(self, session, session_id, method, params):
         self._child_msg_id += 1
+        msg_id = self._child_msg_id
         session.send("Target.sendMessageToTarget", {
             "sessionId": session_id,
             "message": json.dumps({
-                "id": self._child_msg_id,
+                "id": msg_id,
                 "method": method,
                 "params": params,
             }),
         })
+        return msg_id
+
+    def _resume_child(self, session, session_id):
+        try:
+            self._child_send(
+                session, session_id,
+                "Runtime.runIfWaitingForDebugger", {})
+        except Exception:
+            pass
+
+    def _finish_child(self, pending):
+        session, session_id = pending["session"], pending["session_id"]
+        try:
+            if self._ua_params is not None:
+                self._child_send(
+                    session, session_id,
+                    "Emulation.setUserAgentOverride", self._ua_params)
+        except Exception as exc:
+            self.errors.append("child-ua-override: %s" % exc)
+        finally:
+            self._resume_child(session, session_id)
+
+    def _on_child_message(self, session, params):
+        """Record child evaluate errors; resume only after the
+        identity evaluate RESPONSE (F20 race: fire-and-forget
+        resume overtook evaluate, worker script read host identity
+        before the prelude landed — verified live)."""
+        try:
+            message = json.loads((params or {}).get("message") or "{}")
+        except Exception:
+            return
+        msg_id = message.get("id")
+        result = message.get("result") or {}
+        exception = result.get("exceptionDetails") \
+            or message.get("error")
+        if exception:
+            self.errors.append(
+                "child-evaluate: %s" % str(exception)[:300])
+            log.error("[INJECT] child identity evaluate failed: %s",
+                      str(exception)[:300])
+        pending = self._pending_child.pop(msg_id, None)
+        if pending is not None:
+            timer = pending.get("timer")
+            if timer is not None:
+                timer.cancel()
+            self._finish_child(pending)
 
     def _apply_child_identity(self, session, session_id, target_type):
         """Prelude + UA metadata into a paused child target, resume.
 
-        Order matters (verified live): Runtime.evaluate FIRST --
-        Runtime.enable before it races the worker script start and
-        the prelude lands after the script has read host identity.
-        Resume is unconditional: a paused target must never hang
-        the site even when identity application fails.
+        Resume is gated on the evaluate response (see
+        _on_child_message) with a 5s timer fallback so a lost
+        response never hangs the site. Errors are recorded on the
+        handle and surface in identity health (F20).
         """
         try:
             if target_type == "iframe":
-                # OOPIF: full identity script at document_start of
-                # future navigations + immediate evaluate (M13).
                 self._child_send(
                     session, session_id, "Page.enable", {})
                 self._child_send(
                     session, session_id,
                     "Page.addScriptToEvaluateOnNewDocument",
                     {"source": self.script})
-                self._child_send(
+                msg_id = self._child_send(
                     session, session_id, "Runtime.evaluate",
                     {"expression": self.script, "returnByValue": True})
             elif self.worker_prelude:
-                self._child_send(
+                msg_id = self._child_send(
                     session, session_id, "Runtime.evaluate",
                     {"expression": self.worker_prelude,
                      "returnByValue": True})
-            if self._ua_params is not None:
-                self._child_send(
-                    session, session_id,
-                    "Emulation.setUserAgentOverride", self._ua_params)
+            else:
+                self.errors.append(
+                    "child-identity %s: no worker prelude built"
+                    % target_type)
+                self._finish_child({"session": session,
+                                    "session_id": session_id})
+                return
+            pending = {"session": session, "session_id": session_id,
+                       "target_type": target_type}
+            self._pending_child[msg_id] = pending
+
+            def _timeout(mid=msg_id):
+                stale = self._pending_child.pop(mid, None)
+                if stale is not None:
+                    self.errors.append(
+                        "child-identity %s: evaluate response "
+                        "timeout; resumed" % stale["target_type"])
+                    self._finish_child(stale)
+
+            timer = threading.Timer(5.0, _timeout)
+            timer.daemon = True
+            pending["timer"] = timer
+            timer.start()
         except Exception as exc:
             self.errors.append(
                 "child-identity %s: %s" % (target_type, exc))
-        finally:
-            try:
-                self._child_send(
-                    session, session_id,
-                    "Runtime.runIfWaitingForDebugger", {})
-            except Exception:
-                pass
+            self._resume_child(session, session_id)
 
     def _on_child_attached(self, session, params):
         try:
@@ -289,6 +328,16 @@ class InjectionHandle:
                 if target_id in self._shared_targets:
                     return
                 self._shared_targets.add(target_id)
+                import hashlib
+                identity_hash = hashlib.sha256(
+                    (self.script or "").encode()).hexdigest()[:16]
+                owner = _SHARED_WORKER_OWNERS.get(target_id)
+                if owner and owner != identity_hash:
+                    self.errors.append(
+                        "shared-worker %s already owned by another "
+                        "persona identity; identity may be stale"
+                        % target_id)
+                _SHARED_WORKER_OWNERS[target_id] = identity_hash
                 attached = session.send("Target.attachToTarget", {
                     "targetId": target_id, "flatten": False})
                 self._apply_child_identity(
@@ -298,6 +347,13 @@ class InjectionHandle:
 
         try:
             session.on("Target.attachedToTarget", _on_attached)
+            try:
+                session.on(
+                    "Target.receivedMessageFromTarget",
+                    lambda params, _s=session:
+                        self._on_child_message(_s, params))
+            except Exception:
+                pass
             session.send("Target.setAutoAttach", {
                 "autoAttach": True,
                 "waitForDebuggerOnStart": True,
@@ -335,6 +391,10 @@ class InjectionHandle:
                     "Target.attachedToTarget",
                     lambda params, _s=session:
                         self._on_child_attached(_s, params))
+                session.on(
+                    "Target.receivedMessageFromTarget",
+                    lambda params, _s=session:
+                        self._on_child_message(_s, params))
             session.send("Target.setAutoAttach", {
                 "autoAttach": True,
                 "waitForDebuggerOnStart": True,
@@ -410,8 +470,10 @@ def install_consolidated_injection(context, persona: dict):
     script = build_consolidated_script(persona, worker_wrap=False)
     try:
         prelude = build_worker_prelude(persona)
-    except Exception:
-        prelude = None
+    except Exception as exc:
+        # Never silently launch with host worker identity (F20).
+        raise RuntimeError(
+            "worker identity prelude failed to build: %s" % exc)
     handle = InjectionHandle(context, persona, script,
                              worker_prelude=prelude)
     existing = []
@@ -442,24 +504,30 @@ def install_consolidated_injection(context, persona: dict):
     return handle
 
 
-_READBACK_JS = """() => {
+_READBACK_JS = """async () => {
   const uaData = navigator.userAgentData || null;
   let timezone = null, intlLocale = null, numberLocale = null;
+  let intlExplicit = null;
   try {
     const o = Intl.DateTimeFormat().resolvedOptions();
     timezone = o.timeZone; intlLocale = o.locale;
     numberLocale = Intl.NumberFormat().resolvedOptions().locale;
+    const ex = new Intl.DateTimeFormat('fr-FR', {timeZone: 'UTC'})
+      .resolvedOptions();
+    intlExplicit = ex.locale + '|' + ex.timeZone;
   } catch (e) { timezone = 'error:' + e.message; }
-  let webglVendor = null, webglRenderer = null;
-  try {
-    const gl = document.createElement('canvas').getContext('webgl');
-    const ext = gl && gl.getExtension('WEBGL_debug_renderer_info');
-    if (ext) {
-      webglVendor = gl.getParameter(ext.UNMASKED_VENDOR_WEBGL);
-      webglRenderer = gl.getParameter(ext.UNMASKED_RENDERER_WEBGL);
-    }
-  } catch (e) {}
-  let canvasHash = null;
+  const glInfo = (kind) => {
+    try {
+      const gl = document.createElement('canvas').getContext(kind);
+      const ext = gl && gl.getExtension('WEBGL_debug_renderer_info');
+      if (!ext) return [null, null];
+      return [gl.getParameter(ext.UNMASKED_VENDOR_WEBGL),
+              gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)];
+    } catch (e) { return [null, null]; }
+  };
+  const [webglVendor, webglRenderer] = glInfo('webgl');
+  const [webgl2Vendor, webgl2Renderer] = glInfo('webgl2');
+  let canvasHash = null, canvasHash2 = null;
   try {
     const c = document.createElement('canvas');
     c.width = 240; c.height = 60;
@@ -467,16 +535,83 @@ _READBACK_JS = """() => {
     ctx.font = '14px Arial';
     ctx.fillText('identity-readback', 4, 24);
     ctx.fillStyle = '#369'; ctx.fillRect(10, 32, 80, 18);
-    const data = ctx.getImageData(0, 0, 240, 60).data;
-    let h = 2166136261;
-    for (let i = 0; i < data.length; i += 7) {
-      h ^= data[i]; h = Math.imul(h, 16777619);
-    }
-    canvasHash = (h >>> 0).toString(16);
+    const hash = () => {
+      const data = ctx.getImageData(0, 0, 240, 60).data;
+      let h = 2166136261;
+      for (let i = 0; i < data.length; i += 7) {
+        h ^= data[i]; h = Math.imul(h, 16777619);
+      }
+      return (h >>> 0).toString(16);
+    };
+    canvasHash = hash();
+    const img = ctx.getImageData(0, 0, 240, 60);
+    ctx.putImageData(img, 0, 0);
+    canvasHash2 = hash();
   } catch (e) {}
-  let fontsCheck = null;
+  const fontCheck = (name) => {
+    try { return document.fonts.check('12px "' + name + '"'); }
+    catch (e) { return null; }
+  };
+  let uaHighEntropy = null;
   try {
-    fontsCheck = document.fonts.check('12px Calibri, sans-serif');
+    if (uaData && uaData.getHighEntropyValues) {
+      const he = await uaData.getHighEntropyValues(
+        ['platformVersion', 'architecture', 'uaFullVersion',
+         'fullVersionList']);
+      uaHighEntropy = {
+        platformVersion: he.platformVersion,
+        architecture: he.architecture,
+        uaFullVersion: he.uaFullVersion,
+        fullVersionList: (he.fullVersionList || []).map(
+          (b) => b.brand + '/' + b.version),
+      };
+    }
+  } catch (e) {}
+  let iframeIdentity = null;
+  try {
+    const frame = document.createElement('iframe');
+    frame.style.display = 'none';
+    document.body.appendChild(frame);
+    const w = frame.contentWindow;
+    iframeIdentity = {
+      userAgent: w.navigator.userAgent,
+      platform: w.navigator.platform,
+      language: w.navigator.language,
+    };
+    frame.remove();
+  } catch (e) {}
+  let workerIdentity = null;
+  try {
+    workerIdentity = await new Promise((resolve) => {
+      const src = "const c=new OffscreenCanvas(32,32);"
+        + "let v=null,r=null;try{const gl=c.getContext('webgl');"
+        + "const ext=gl&&gl.getExtension("
+        + "'WEBGL_debug_renderer_info');"
+        + "if(ext){v=gl.getParameter(ext.UNMASKED_VENDOR_WEBGL);"
+        + "r=gl.getParameter(ext.UNMASKED_RENDERER_WEBGL);}}"
+        + "catch(e){}"
+        + "postMessage({userAgent:navigator.userAgent,"
+        + "platform:navigator.platform,"
+        + "language:navigator.language,"
+        + "webglVendor:v,webglRenderer:r});";
+      const worker = new Worker(URL.createObjectURL(
+        new Blob([src], {type: 'text/javascript'})));
+      const timer = setTimeout(() => resolve({timeout: true}), 4000);
+      worker.onmessage = (e) => {
+        clearTimeout(timer); worker.terminate(); resolve(e.data);
+      };
+      worker.onerror = (e) => {
+        clearTimeout(timer);
+        resolve({error: String(e.message || e)});
+      };
+    });
+  } catch (e) { workerIdentity = {error: String(e)}; }
+  let battery = null;
+  try {
+    if (navigator.getBattery) {
+      const b = await navigator.getBattery();
+      battery = {charging: b.charging, level: b.level};
+    }
   } catch (e) {}
   return {
     userAgent: navigator.userAgent,
@@ -491,6 +626,7 @@ _READBACK_JS = """() => {
     timezone: timezone,
     intlLocale: intlLocale,
     numberLocale: numberLocale,
+    intlExplicit: intlExplicit,
     screenWidth: screen.width,
     screenHeight: screen.height,
     screenAvailWidth: screen.availWidth,
@@ -504,14 +640,28 @@ _READBACK_JS = """() => {
     userAgentDataPlatform: uaData ? uaData.platform : null,
     userAgentDataBrands: uaData
       ? uaData.brands.map((b) => b.brand + '/' + b.version) : null,
+    uaHighEntropy: uaHighEntropy,
     webglVendor: webglVendor,
     webglRenderer: webglRenderer,
+    webgl2Vendor: webgl2Vendor,
+    webgl2Renderer: webgl2Renderer,
     canvasHash: canvasHash,
-    fontsCheckCalibri: fontsCheck,
+    canvasHash2: canvasHash2,
+    fontsCheckCalibri: fontCheck('Calibri'),
+    fontsCheckHelvetica: fontCheck('Helvetica'),
+    plugins: navigator.plugins
+      ? Array.from(navigator.plugins).map((pl) => pl.name) : null,
     pluginsLength: navigator.plugins ? navigator.plugins.length : null,
     doNotTrack: navigator.doNotTrack,
     connectionEffectiveType: navigator.connection
       ? navigator.connection.effectiveType : null,
+    connectionDownlink: navigator.connection
+      ? navigator.connection.downlink : null,
+    battery: battery,
+    iframeIdentity: iframeIdentity,
+    workerIdentity: workerIdentity,
+    isSecureContext: window.isSecureContext,
+    rtcPeerConnection: typeof RTCPeerConnection,
     webdriver: navigator.webdriver,
   };
 }"""
@@ -546,7 +696,16 @@ def readback_probe(page, persona: dict) -> dict:
                 "source": source, "error": str(exc)}
     from src.fingerprint.client_hints import derive_user_agent_data
     from src.fingerprint.spoofer import build_config
-    config = build_config(persona)
+    try:
+        config = build_config(persona)
+    except Exception as exc:
+        # Never raises (F19): a persona that cannot build a config
+        # is failed health, not an exception escaping the probe.
+        return {"observed": observed, "drift": {
+                    "config": {"expected": "buildable persona",
+                               "observed": str(exc)}},
+                "status": "failed", "source": source,
+                "error": str(exc)}
     ua_data = derive_user_agent_data(
         persona, presented_renderer=config["webglRenderer"])
     expected = {
@@ -595,10 +754,81 @@ def readback_probe(page, persona: dict) -> dict:
         if want is None:
             continue
         got = observed.get(field)
-        if got is None and field in _secure_context_fields:
+        if got is None and field in _secure_context_fields \
+                and not observed.get("isSecureContext"):
             continue
         if got != want:
             drift[field] = {"expected": want, "observed": got}
+    # Extended surface (F19): WebGL2, canvas round-trip stability,
+    # explicit Intl, fonts vs persona OS, plugins brand, iframe +
+    # worker identity, UAD high entropy, WebRTC disabled surface.
+    if config["webglRenderer"]:
+        for field in ("webgl2Vendor", "webgl2Renderer"):
+            want = config["webglVendor"] if "Vendor" in field \
+                else config["webglRenderer"]
+            got = observed.get(field)
+            if got is not None and got != want:
+                drift[field] = {"expected": want, "observed": got}
+    if observed.get("canvasHash") and observed.get("canvasHash2") \
+            and observed["canvasHash"] != observed["canvasHash2"]:
+        drift["canvasStability"] = {
+            "expected": observed["canvasHash"],
+            "observed": observed["canvasHash2"]}
+    if observed.get("intlExplicit") not in (None, "fr-FR|UTC"):
+        drift["intlExplicit"] = {"expected": "fr-FR|UTC",
+                                 "observed": observed["intlExplicit"]}
+    os_name = str(persona.get("os") or "").lower()
+    if os_name == "windows" \
+            and observed.get("fontsCheckHelvetica") is True \
+            and "Helvetica" not in config["fonts"]:
+        drift["fontsCheckHelvetica"] = {"expected": False,
+                                        "observed": True}
+    if os_name == "macos" \
+            and observed.get("fontsCheckCalibri") is True \
+            and "Calibri" not in config["fonts"]:
+        drift["fontsCheckCalibri"] = {"expected": False,
+                                      "observed": True}
+    plugins = observed.get("plugins") or []
+    if "Edg/" not in config["userAgent"] and any(
+            "Microsoft Edge PDF" in name for name in plugins):
+        drift["plugins"] = {"expected": "no Edge PDF plugin",
+                            "observed": plugins}
+    for realm in ("iframeIdentity", "workerIdentity"):
+        sub = observed.get(realm)
+        if not isinstance(sub, dict) or sub.get("timeout") \
+                or sub.get("error"):
+            if sub is not None:
+                drift[realm] = {"expected": "identity probe",
+                                "observed": sub}
+            continue
+        for field, want in (("userAgent", config["userAgent"]),
+                            ("platform", config["platform"]),
+                            ("language", config["language"])):
+            if sub.get(field) != want:
+                drift["%s.%s" % (realm, field)] = {
+                    "expected": want, "observed": sub.get(field)}
+        if realm == "workerIdentity" and config["webglRenderer"] \
+                and sub.get("webglRenderer") != config["webglRenderer"]:
+            drift["workerIdentity.webglRenderer"] = {
+                "expected": config["webglRenderer"],
+                "observed": sub.get("webglRenderer")}
+    he = observed.get("uaHighEntropy")
+    if ua_data and isinstance(he, dict):
+        if he.get("uaFullVersion") not in (
+                None, ua_data["uaFullVersion"]):
+            drift["uaFullVersion"] = {
+                "expected": ua_data["uaFullVersion"],
+                "observed": he.get("uaFullVersion")}
+        if he.get("architecture") not in (
+                None, ua_data["architecture"]):
+            drift["architecture"] = {
+                "expected": ua_data["architecture"],
+                "observed": he.get("architecture")}
+    if config["webrtcDisabled"] \
+            and observed.get("rtcPeerConnection") != "undefined":
+        drift["rtcPeerConnection"] = {
+            "expected": "undefined",
+            "observed": observed.get("rtcPeerConnection")}
     if observed.get("webdriver"):
         drift["webdriver"] = {"expected": False,
                               "observed": observed.get("webdriver")}

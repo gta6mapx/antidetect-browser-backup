@@ -162,6 +162,12 @@ def verify_binary(engine, path=None, manifest=None) -> dict:
                 "path": exe}
     with _lock:
         entry = _load_manifest(manifest).get(engine)
+    if entry is not None and not isinstance(entry, dict):
+        return {"ok": False, "status": "verify_error",
+                "engine": engine, "path": exe,
+                "remedy": "binary manifest entry is malformed; "
+                          "re-download the browser (Browsers -> "
+                          "download) to re-record it"}
     if not entry or entry.get("path") != os.path.abspath(exe):
         recorded = record_binary(engine, exe, manifest)
         warning = ("first sight of this %s binary: its hash was "
@@ -182,11 +188,28 @@ def verify_binary(engine, path=None, manifest=None) -> dict:
                 "remedy": "browser executable changed since it was "
                           "installed; re-download it (Browsers -> "
                           "download) before launching"}
-    # Sibling payload libraries (recorded entries only; a legacy
-    # manifest without siblings verifies exe-only and upgrades on
-    # next record).
+    # Sibling payload libraries. A legacy manifest without
+    # siblings must NOT verify as clean (lane1: a new DLL beside
+    # the exe passed): re-record with a loud warning instead.
     recorded_siblings = entry.get("siblings")
-    if recorded_siblings is not None:
+    if recorded_siblings is None:
+        recorded = record_binary(engine, exe, manifest)
+        warning = ("legacy %s manifest had no sibling hashes; "
+                   "re-recorded now including payload libraries "
+                   "(trust-on-first-use for siblings); if you did "
+                   "not just install/update it, re-download it"
+                   % engine)
+        print("[INTEGRITY] %s" % warning, flush=True)
+        return {"ok": recorded is not None, "status": "recorded",
+                "engine": engine, "path": exe,
+                "sha256": (recorded or {}).get("sha256"),
+                "warning": warning}
+    if not isinstance(recorded_siblings, dict):
+        return {"ok": False, "status": "verify_error",
+                "engine": engine, "path": exe,
+                "remedy": "binary manifest siblings are malformed; "
+                          "re-download the browser to re-record"}
+    if True:
         current = _siblings(exe)
         changed = sorted(
             name for name in set(recorded_siblings) | set(current)

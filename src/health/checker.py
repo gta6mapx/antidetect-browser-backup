@@ -242,7 +242,7 @@ class HealthChecker:
 
         :func:`src.fingerprints.validator.validate` dispatches on
         ``persona['engine']``: the Chromium check set for patchright
-        profiles, the 23 Firefox checks otherwise.
+        profiles, the 27 Firefox checks otherwise.
         """
         try:
             from src.fingerprints.validator import validate
@@ -372,7 +372,9 @@ class HealthChecker:
             parsers = {"parse_creepjs": parse_creepjs,
                        "parse_pixelscan": parse_pixelscan}
             lock = _acquire_health_lock(persona)
-            browser = launch_profile(persona, headless=True)
+            browser = launch_profile(
+                dict(persona, _profile_lock=lock)
+                if lock is not None else persona, headless=True)
             outcome["browser"] = browser
             try:
                 from src.profiles.lifecycle import capture_process_tree
@@ -440,11 +442,10 @@ class HealthChecker:
                 for name, _u, _p in _DETECTION_SITES})
         finally:
             if browser is not None:
-                try:
-                    browser.close()
-                except Exception:
-                    pass
-            if lock is not None:
+                from src.profiles.lifecycle import close_and_confirm
+                close_and_confirm(browser, lock=lock,
+                                  label="health probe")
+            elif lock is not None:
                 lock.release()
 
     @staticmethod
@@ -454,7 +455,9 @@ class HealthChecker:
         lock = None
         try:
             lock = _acquire_health_lock(persona)
-            browser = launch_profile(persona, headless=True)
+            browser = launch_profile(
+                dict(persona, _profile_lock=lock)
+                if lock is not None else persona, headless=True)
             page = browser.page
             page.goto(url, timeout=_DETECTION_GOTO_TIMEOUT_MS)
             html = page.content()
@@ -471,11 +474,10 @@ class HealthChecker:
                                  "reason": str(exc)[:200]}
         finally:
             if browser is not None:
-                try:
-                    browser.close()
-                except Exception:
-                    pass
-            if lock is not None:
+                from src.profiles.lifecycle import close_and_confirm
+                close_and_confirm(browser, lock=lock,
+                                  label="health probe")
+            elif lock is not None:
                 lock.release()
 
     @staticmethod
@@ -485,7 +487,9 @@ class HealthChecker:
         lock = None
         try:
             lock = _acquire_health_lock(persona)
-            browser = launch_profile(persona, headless=True)
+            browser = launch_profile(
+                dict(persona, _profile_lock=lock)
+                if lock is not None else persona, headless=True)
             page = browser.page
             page.goto(_IP_CHECK_URL, timeout=_GOTO_TIMEOUT_MS)
             html = page.content()
@@ -500,9 +504,8 @@ class HealthChecker:
                                  "reason": str(exc)[:200]}
         finally:
             if browser is not None:
-                try:
-                    browser.close()
-                except Exception:
-                    pass
-            if lock is not None:
+                from src.profiles.lifecycle import close_and_confirm
+                close_and_confirm(browser, lock=lock,
+                                  label="health probe")
+            elif lock is not None:
                 lock.release()

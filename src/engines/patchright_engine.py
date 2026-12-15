@@ -205,15 +205,22 @@ def ensure_chromium_binary() -> bool:
     with _ENSURE_LOCK:
         if chromium_binary_present():
             return True
-        try:
-            subprocess.run(
-                [sys.executable, "-m", "patchright", "install",
-                 "chromium"],
-                check=False, capture_output=True, timeout=1800,
-            )
-        except Exception:
-            pass
-        return chromium_binary_present()
+        # F15: cross-process install lock too (second dashboard).
+        from src.profiles.locks import cross_process_lock
+        with cross_process_lock(
+                "patchright-install",
+                present=chromium_binary_present):
+            if chromium_binary_present():
+                return True
+            try:
+                subprocess.run(
+                    [sys.executable, "-m", "patchright", "install",
+                     "chromium"],
+                    check=False, capture_output=True, timeout=1800,
+                )
+            except Exception:
+                pass
+            return chromium_binary_present()
 
 
 def install_platform_spoof(context, platform: str) -> None:
@@ -387,6 +394,13 @@ def build_context_kwargs(persona: dict, headless: bool = False,
     if viewport:
         kwargs["viewport"] = {"width": int(viewport["width"]),
                               "height": int(viewport["height"])}
+    # Lane3: native DPR/screen/viewport geometry so matchMedia /
+    # visualViewport / layout agree with JS devicePixelRatio.
+    try:
+        from src.fingerprint.spoofer import context_identity_kwargs
+        kwargs.update(context_identity_kwargs(persona))
+    except Exception:
+        pass
 
     # Desktop-only: never emulate touch (host Chromium reported
     # maxTouchPoints=10 live; persona injection also pins it to 0).
@@ -461,6 +475,13 @@ def build_context_kwargs(persona: dict, headless: bool = False,
     proxy_opts = _playwright_proxy(persona.get("proxy"))
     if proxy_opts:
         kwargs["proxy"] = proxy_opts
+        # DNS: Chromium Secure DNS must not resolve around the
+        # proxy (whoer DNS-country leak). With a SOCKS proxy
+        # Chromium already sends hostnames to the proxy; disabling
+        # DoH/async DNS explicitly keeps resolution in the relay
+        # (country-matched DoH, dns_doh) or at the upstream.
+        kwargs["args"] = list(kwargs.get("args", [])) + [
+            "--disable-features=DnsOverHttps,AsyncDns"]
 
     # Headless-shell may be absent while the full Chromium build is present
     # (e.g. partial installs). Point the launch at the resolved full binary
@@ -547,6 +568,37 @@ def _apply_webrtc_pref(user_data_dir: str, policy: str) -> None:
     os.replace(tmp_path, prefs_path)
 
 
+def _apply_session_restore_pref(user_data_dir: str) -> None:
+    """Disable native session restore in Preferences (see launch).
+
+    restore_on_startup=5 (new tab page); startup_urls cleared so
+    Chromium never loads a saved tab before identity injection.
+    tabs.json (our own restore) reopens saved tabs afterwards.
+    """
+    default_dir = os.path.join(user_data_dir, "Default")
+    os.makedirs(default_dir, exist_ok=True)
+    prefs_path = os.path.join(default_dir, "Preferences")
+    prefs = {}
+    if os.path.isfile(prefs_path):
+        try:
+            with open(prefs_path, encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if isinstance(loaded, dict):
+                prefs = loaded
+        except Exception:
+            prefs = {}
+    session = prefs.get("session")
+    if not isinstance(session, dict):
+        session = {}
+    session["restore_on_startup"] = 5
+    session["startup_urls"] = []
+    prefs["session"] = session
+    tmp_path = "%s.tmp-%s" % (prefs_path, secrets.token_hex(6))
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        json.dump(prefs, fh)
+    os.replace(tmp_path, prefs_path)
+
+
 class LaunchedPatchrightProfile:
     """Wrapper around a launched patchright profile.
 
@@ -596,30 +648,37 @@ class LaunchedPatchrightProfile:
             return True
         from src.proxy.relay import stop_relay_monitor
         stop_relay_monitor(self)
-        try:
-            from src.browser.tabs import snapshot_tabs
-            snapshot_tabs(self._context, self._user_data_dir)
-        except Exception:
-            pass
-        # M16: page.close failure alone never wedges close;
-        # context + driver stop decide.
-        try:
-            self._page.close()
-        except Exception:
-            pass
+        # F19: tree proven dead incl. driver — context.close /
+        # playwright.stop wedge forever; relay stop only.
+        skip_driver = bool(getattr(
+            self, "_skip_driver_teardown", False))
+        if not skip_driver:
+            try:
+                from src.browser.tabs import snapshot_tabs
+                snapshot_tabs(self._context, self._user_data_dir)
+            except Exception:
+                pass
+            # M16: page.close failure alone never wedges close;
+            # context + driver stop decide.
+            try:
+                self._page.close()
+            except Exception:
+                pass
         ok = True
         try:
-            try:
-                self._context.close()
-            except Exception as exc:
-                ok = False
-                self._close_error = "%s: %s" % (
-                    type(exc).__name__, exc)
-            try:
-                self._playwright.stop()
-            except Exception as exc:
-                ok = False
-                self._close_error = "%s: %s" % (type(exc).__name__, exc)
+            if not skip_driver:
+                try:
+                    self._context.close()
+                except Exception as exc:
+                    ok = False
+                    self._close_error = "%s: %s" % (
+                        type(exc).__name__, exc)
+                try:
+                    self._playwright.stop()
+                except Exception as exc:
+                    ok = False
+                    self._close_error = "%s: %s" % (
+                        type(exc).__name__, exc)
         finally:
             if self._relay is not None:
                 if not self._relay_recorded:
@@ -694,17 +753,43 @@ def _clear_stale_singleton_locks(user_data_dir):
                for n in names):
         return
     live = False
+    # F18: SingletonLock symlink encodes hostname-pid; a live pid
+    # there is the owner regardless of cmdline readability.
+    try:
+        target = os.readlink(os.path.join(
+            user_data_dir, "SingletonLock"))
+        pid_text = target.rsplit("-", 1)[-1]
+        if pid_text.isdigit():
+            from src.profiles.locks import pid_alive
+            if pid_alive(int(pid_text)):
+                return
+    except OSError:
+        pass
     try:
         import psutil
         needle = os.path.normcase(os.path.normpath(user_data_dir))
-        for proc in psutil.process_iter(["pid", "cmdline"]):
+        for proc in psutil.process_iter(["pid", "cmdline", "name"]):
             if proc.info["pid"] == os.getpid():
                 continue
-            for part in proc.info.get("cmdline") or []:
-                candidate = os.path.normcase(
-                    os.path.normpath(str(part).strip('"')))
-                if candidate == needle or candidate.endswith(
-                        "=" + needle) or candidate.startswith(
+            cmdline = proc.info.get("cmdline")
+            if cmdline is None:
+                name = str(proc.info.get("name") or "").lower()
+                if any(t in name for t in
+                       ("chrome", "chromium", "firefox")):
+                    live = True
+                    break
+                continue
+            for part in cmdline:
+                raw = str(part).strip('"')
+                if "=" in raw:
+                    raw = raw.split("=", 1)[1]
+                if not os.path.isabs(raw):
+                    try:
+                        raw = os.path.join(proc.cwd(), raw)
+                    except Exception:
+                        pass
+                candidate = os.path.normcase(os.path.normpath(raw))
+                if candidate == needle or candidate.startswith(
                         needle + os.sep):
                     live = True
                     break
@@ -739,18 +824,19 @@ def _resolve_launch_persona(profile):
     if persona.get("random_fingerprint"):
         try:
             from src.fingerprints.generator import generate_persona
+            from src.fingerprint.spoofer import (
+                randomized_persona_fields)
             fresh = generate_persona(
                 persona.get("name") or "profile",
                 os=persona.get("os") or "windows", engine="chromium")
-            for key in ("user_agent", "platform", "screen", "viewport",
-                        "webgl_vendor", "webgl_renderer", "fonts",
-                        "hardware_concurrency", "device_memory",
-                        "color_depth", "canvas_seed", "touch_points"):
-                persona[key] = fresh[key]
+            # Lane3: full rotation incl DPR/languages/battery/DNT.
+            persona.update(randomized_persona_fields(persona, fresh))
             print("[IDENTITY] profile '%s': random_fingerprint on — "
                   "fresh in-memory fingerprint this launch"
                   % persona.get("name"), flush=True)
         except Exception as exc:
+            # Lane3: surface in health, never silently stored.
+            persona["_random_fingerprint_error"] = str(exc)
             print("[IDENTITY] random_fingerprint regeneration "
                   "failed, using stored fingerprint: %s" % exc,
                   flush=True)
@@ -824,9 +910,22 @@ class PatchrightEngine(Engine):
         # hand the browser the credential-free loopback proxy instead.
         relay = None
         proxy_name = (profile.get("proxy") or {}).get("name")
-        from src.proxy.relay import needs_relay, relay_for
-        if needs_relay(profile.get("proxy")):
-            local_proxy, relay = relay_for(profile["proxy"])
+        from src.proxy.dns_doh import launch_dns_plan
+        from src.proxy.relay import relay_for, relay_needed
+        plan = launch_dns_plan(profile)
+        print("[DNS] profile '%s': mode=%s provider=%s country=%s "
+              "source=%s guaranteed=%s active=%s" % (
+                  profile.get("name"), plan["effective_mode"],
+                  plan["provider"], plan["country"],
+                  plan["country_source"],
+                  plan["country_guaranteed"], plan["active"]),
+              flush=True)
+        for _dns_warning in plan.get("warnings") or []:
+            print("[DNS] WARNING profile '%s': %s"
+                  % (profile.get("name"), _dns_warning), flush=True)
+        if relay_needed(profile.get("proxy"), plan):
+            local_proxy, relay = relay_for(profile["proxy"],
+                                           dns_plan=plan)
             profile = dict(profile, proxy=local_proxy)
         # AdsPower-compat facade: transient debug port on the persona
         # copy it hands us. Popped so it never persists or leaks into
@@ -850,6 +949,16 @@ class PatchrightEngine(Engine):
         # mode change never leaves a stale policy behind. Logged so
         # the console proves which policy a launch actually used
         # (the inert --force- switch leaked silently, Dec 12 2026).
+        # Lane3 restored-tab first-load leak: native Chromium
+        # session restore loads saved tabs BEFORE identity
+        # injection can register. Disable it (tabs.json restore
+        # reopens them after injection); restore_tabs=False also
+        # lands here.
+        try:
+            _apply_session_restore_pref(user_data_dir)
+        except Exception as exc:
+            print("[TABS] session-restore pref apply failed: %s"
+                  % exc, flush=True)
         try:
             from src.fingerprint.webrtc import (
                 chromium_webrtc_pref, webrtc_protection)
@@ -896,6 +1005,17 @@ class PatchrightEngine(Engine):
             if relay is not None:
                 relay.stop()
             raise
+        # F10: capture+record identities immediately.
+        _early = type("_Early", (), {})()
+        _early.browser = context
+        _early._playwright = playwright
+        _early._user_data_dir = user_data_dir
+        try:
+            from src.profiles.lifecycle import attach_tree_and_record
+            _early_tree = attach_tree_and_record(
+                _early, profile.get("_profile_lock"))
+        except Exception:
+            _early_tree = None
         # ONE consolidated identity injection (plan #23, rebuilt
         # round 2 lane E; Phase 2 A7 barrier): existing pages are
         # injected synchronously, failures raise/record instead of
@@ -939,6 +1059,7 @@ class PatchrightEngine(Engine):
         # injection is the single identity source for every tab.
         launched = LaunchedPatchrightProfile(
             playwright, context, page, user_data_dir=user_data_dir)
+        launched._process_tree = _early_tree
         launched._relay = relay
         launched._proxy_name = proxy_name
         launched.debug_port = debug_port
@@ -982,6 +1103,13 @@ class PatchrightEngine(Engine):
                     "restored-tab reload: %s" % exc)
                 if health.get("status") == "ok":
                     health["status"] = "drift"
+        if profile.get("_random_fingerprint_error"):
+            health.setdefault("errors", []).append(
+                "random_fingerprint failed, stored identity "
+                "presented: %s"
+                % profile["_random_fingerprint_error"])
+            if health.get("status") == "ok":
+                health["status"] = "drift"
         launched.identity_health = health
         launched.readback = health
         # C5: stored cookie_json applies on first launch, then clears.

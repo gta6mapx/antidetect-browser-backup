@@ -10,6 +10,7 @@ Run once on Windows:
 """
 import json
 import os
+import subprocess
 import sys
 
 def find_camoufox_policies():
@@ -38,8 +39,14 @@ def patch_policies(path):
         original = f.read()
     data = json.loads(original.decode("utf-8"))
     
+    if not isinstance(data, dict):
+        raise ValueError("policies.json root is not an object")
     policies = data.get("policies", {})
+    if not isinstance(policies, dict):
+        raise ValueError("policies.json 'policies' is not an object")
     search = policies.get("SearchEngines", {})
+    if not isinstance(search, dict):
+        raise ValueError("policies.json 'SearchEngines' is not an object")
     
     # Remove Google from the Remove list.
     remove_list = search.get("Remove", [])
@@ -86,8 +93,27 @@ def patch_policies(path):
     os.replace(tmp, path)
     print(f"  Patched {path}")
 
+def browser_running():
+    """True if a Camoufox process is up (patching under it can be
+    overwritten on exit / not picked up until restart anyway)."""
+    try:
+        if os.name == "nt":
+            out = subprocess.run(
+                ["tasklist", "/FI", "IMAGENAME eq camoufox.exe"],
+                capture_output=True, text=True, timeout=10).stdout
+            return "camoufox.exe" in out.lower()
+        return subprocess.run(["pgrep", "-x", "camoufox"],
+                              capture_output=True, timeout=10).returncode == 0
+    except Exception:
+        return False  # cannot tell: patching is still better than refusing
+
+
 def main():
     print("Camoufox Search Fix")
+    if browser_running():
+        print("ERROR: Camoufox profile browser chal raha hai - pehle "
+              "saare profiles band karo, phir ye script chalao.")
+        return 1
     print("=" * 40)
     candidates = find_camoufox_policies()
     if not candidates:

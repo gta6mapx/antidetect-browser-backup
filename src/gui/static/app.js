@@ -237,15 +237,18 @@ async function requireAuth() {
     const buildEl = document.getElementById("build-ver");
     if (buildEl) {
       buildEl.textContent = "build " + (me.build || "unknown");
+      const _authGen = (window.__authGen = (window.__authGen || 0) + 1);
       // E16: surface a genuinely newer build (compare-API verified);
       // a mere difference (rollback/dirty) is labelled, not sold as
       // an update. Fire-and-forget: offline must not block the UI.
       req("GET", "/api/update-check").then(u => {
-        if (u.update_available) {
-          buildEl.textContent += " · update available (close dashboard, run pc\\update.bat)";
-        } else if (u.differs) {
-          buildEl.textContent += " · differs from GitHub main";
-        }
+        // L11: concurrent requireAuth calls stacked the note repeatedly.
+        if (_authGen !== window.__authGen) return;
+        const note = u.update_available
+          ? " · update available (close dashboard, run pc\\update.bat)"
+          : u.differs ? " · differs from GitHub main" : "";
+        if (note && !buildEl.textContent.includes(note))
+          buildEl.textContent += note;
       }).catch(() => {});
     }
     const chip = document.getElementById("user-chip");
@@ -389,12 +392,37 @@ function toast(message, kind = "info") {
   const el = document.createElement("div");
   if (kind === "ok") kind = "success";  // legacy callers
   el.className = "ps-toast " + (kind === "error" ? "error" : kind === "success" ? "success" : "");
-  el.textContent = message;
+  const text = document.createElement("span");
+  text.textContent = message;
+  el.appendChild(text);
   const host = $("toasts");
   if (!host) { console.warn(message); return; }
+  // L7: bounded stack, close button, hover pauses dismissal, and
+  // errors stay long enough to read (was 4.3s for everything).
+  while (host.children.length >= 5) host.firstElementChild.remove();
+  const close = document.createElement("button");
+  close.type = "button";
+  close.className = "ps-toast-close";
+  close.setAttribute("aria-label", "Dismiss");
+  close.textContent = "✕";
+  close.addEventListener("click", () => el.remove());
+  el.appendChild(close);
   host.appendChild(el);
-  setTimeout(() => { el.style.opacity = "0"; el.style.transition = "opacity .3s"; }, 3800);
-  setTimeout(() => el.remove(), 4300);
+  const life = kind === "error" ? 10000 : 4300;
+  let fadeTimer = null, removeTimer = null;
+  const arm = () => {
+    fadeTimer = setTimeout(() => {
+      el.style.opacity = "0"; el.style.transition = "opacity .3s";
+    }, life - 500);
+    removeTimer = setTimeout(() => el.remove(), life);
+  };
+  const disarm = () => {
+    clearTimeout(fadeTimer); clearTimeout(removeTimer);
+    el.style.opacity = "";
+  };
+  el.addEventListener("mouseenter", disarm);
+  el.addEventListener("mouseleave", arm);
+  arm();
 }
 
 /* ---------------- Field validation ---------------- */
@@ -591,6 +619,19 @@ function statusCell(p) {
   return `<span class="ps-status-dot ${esc(st)}"></span><span class="ps-status-label">${esc(label)}</span>`;
 }
 
+// L9: proxy_label is "host:port"; an IPv6 host contains colons, so
+// split(":")[0] gave a fragment. Bracketed or bare IPv6: drop only
+// the trailing :port.
+function proxyHostFromLabel(label) {
+  const t = String(label || "");
+  if (t.startsWith("[")) {
+    const close = t.indexOf("]");
+    return close > 0 ? t.slice(1, close) : t;
+  }
+  const first = t.indexOf(":"), last = t.lastIndexOf(":");
+  if (first < 0) return t;
+  return first === last ? t.slice(0, first) : t.slice(0, last);
+}
 function renderTable() {
   const body = $("profiles-body");
   if (!body) return;
@@ -607,6 +648,7 @@ function renderTable() {
     if (b) b.addEventListener("click", () => showView("new-profile"));
     const cf = $("empty-clear-filters");
     if (cf) cf.addEventListener("click", clearProfileFilters);
+    renderBulkBar();  // L9: bulk bar/select-all must not go stale
     renderPagination();
     return;
   }
@@ -618,7 +660,7 @@ function renderTable() {
     // IP with geo (from proxy).
     let ipHtml = `<span class="ps-proxy off">—</span>`;
     if (p.proxy_label && p.proxy_label !== "Direct") {
-      const host = p.proxy_label.split(":")[0];
+      const host = proxyHostFromLabel(p.proxy_label);
       ipHtml = `<div class="ps-ip"><span class="ps-proxy"><span class="ps-proxy-ic">&#8646;</span>${esc(p.proxy_label)}</span><span class="ps-geo" data-host="${esc(host)}"></span></div>`;
     }
     const stopping = p.status === "stopping";
@@ -755,6 +797,13 @@ function selectedNames() {
   return [...state.selected];
 }
 
+// L6: bulk failures name the profile and the reason (capped list).
+function bulkFailText(failed) {
+  const shown = failed.slice(0, 5)
+    .map(f => f.name + (f.err ? ": " + f.err : "")).join("; ");
+  return shown + (failed.length > 5
+    ? `; and ${failed.length - 5} more` : "");
+}
 async function bulkLaunch() {
   const names = selectedNames();
   if (names.length === 0) { toast("No profiles selected", "error"); return; }
@@ -770,11 +819,12 @@ async function bulkLaunch() {
     );
     for (const r of results) {
       if (r.status === "fulfilled") ok++;
-      else failed.push(r.reason.name || "?");
+      else failed.push({ name: r.reason.name || "?",
+                         err: r.reason.err && (r.reason.err.message || r.reason.err) });
     }
     if (i + WAVE < names.length) await new Promise(r => setTimeout(r, DELAY_MS));
   }
-  if (failed.length) toast(`Launched ${ok}, failed: ${failed.join(", ")}`, "error");
+  if (failed.length) toast(`Launched ${ok}, failed — ${bulkFailText(failed)}`, "error");
   else toast(`Launched ${ok} profiles`, "success");
   await refreshProfiles();
 }
@@ -785,7 +835,12 @@ async function bulkStop() {
   // Smart: stop all in parallel (fast).
   const results = await Promise.allSettled(names.map(n => api.stop(n)));
   const ok = results.filter(r => r.status === "fulfilled").length;
-  toast(`Stopped ${ok}/${names.length}`, ok === names.length ? "success" : "info");
+  const failed = results.map((r, i) => r.status === "rejected"
+    ? { name: names[i], err: r.reason && (r.reason.message || r.reason) }
+    : null).filter(Boolean);
+  if (failed.length)
+    toast(`Stopped ${ok}/${names.length}, failed — ${bulkFailText(failed)}`, "error");
+  else toast(`Stopped ${ok}/${names.length}`, "success");
   await refreshProfiles();
 }
 
@@ -805,14 +860,15 @@ async function bulkDelete() {
     const results = await Promise.allSettled(
       batch.map(n => api.deleteProfile(n).then(() => {
         state.selected.delete(n); return n;
-      }).catch(e => { throw n; }))
+      }).catch(e => { throw { name: n, err: e }; }))
     );
     for (const r of results) {
       if (r.status === "fulfilled") ok++;
-      else failed.push(r.reason);
+      else failed.push({ name: r.reason.name || "?",
+                         err: r.reason.err && (r.reason.err.message || r.reason.err) });
     }
   }
-  if (failed.length) toast(`Deleted ${ok}, failed: ${failed.join(", ")}`, "error");
+  if (failed.length) toast(`Deleted ${ok}, failed — ${bulkFailText(failed)}`, "error");
   else toast(`Deleted ${ok} profiles`, "success");
   await refreshProfiles();
   renderBulkBar();
@@ -863,7 +919,8 @@ async function submitBulkEdit(e) {
     toast("Nothing to change", "error");
     return;
   }
-  let ok = 0, failed = 0;
+  let ok = 0;
+  const failed = [];
   for (const name of names) {
     try {
       const payload = {};
@@ -872,11 +929,14 @@ async function submitBulkEdit(e) {
       if (changeGroup) payload.group_name = groupVal || null;
       await api.updateProfile(name, payload);
       ok++;
-    } catch (e) { failed++; }
+    } catch (e) { failed.push({ name, err: e.message || e }); }
   }
-  toast(`Updated ${ok}/${names.length}${failed ? ` (${failed} failed)` : ""}`,
-    failed ? "info" : "success");
-  $("modal-bulk-edit").hidden = true;
+  if (failed.length)
+    toast(`Updated ${ok}/${names.length}, failed — ${bulkFailText(failed)}`, "error");
+  else toast(`Updated ${ok}/${names.length}`, "success");
+  // L6: if everything failed the modal stays open so the user can
+  // fix the input and retry instead of re-selecting.
+  if (ok > 0) $("modal-bulk-edit").hidden = true;
   await refreshProfiles();
 }
 
@@ -949,16 +1009,19 @@ function renderSessionStatus(s) {
 async function openBulkSessionStatus() {
   const names = selectedNames();
   if (names.length === 0) return;
+  const gen = (window.__healthGen = (window.__healthGen || 0) + 1);
   $("health-title").textContent = `Session status — ${names.length} profiles`;
   $("health-body").innerHTML = `<div class="ps-empty">Checking sessions&hellip;</div>`;
   openModal("modal-health");
   try {
     const statuses = await api.sessionStatusBulk(names);
+    if (gen !== window.__healthGen || $("modal-health").hidden) return;
     $("health-body").innerHTML =
       `<div class="ps-check-list">${names.map(n =>
         sessionStatusRow(n, statuses[n] || { status: "error",
           detail: "No result returned" })).join("")}</div>`;
   } catch (e) {
+    if (gen !== window.__healthGen || $("modal-health").hidden) return;
     $("health-body").innerHTML =
       `<div class="ps-empty">Session check failed: ${esc(e.message || e)}</div>`;
   }
@@ -1078,7 +1141,7 @@ document.addEventListener("click", (e) => {
   }
   // OS pills (General tab).
   const osp = e.target.closest("#edit-os-pills .ps-os-pill");
-  if (osp) {
+  if (osp && !osp.disabled) {
     document.querySelectorAll("#edit-os-pills .ps-os-pill").forEach(x =>
       x.classList.toggle("active", x === osp));
     regenEditUaIfMismatched();
@@ -1152,6 +1215,19 @@ function uaCoherent(ua, os, browser) {
     : ua.includes("Firefox/");
   return osOk && brOk;
 }
+// M3: only the LATEST UA request may land. Rapid OS/engine switches
+// used to let the slower earlier reply overwrite the newer UA,
+// recreating the UA/OS mismatch. Returns null for a stale reply.
+function npUaRequest(os, browser) {
+  const gen = (window.__npUaGen = (window.__npUaGen || 0) + 1);
+  return api.randomUA(os, browser)
+    .then(r => (gen === window.__npUaGen ? r : null));
+}
+function editUaRequest(os, browser) {
+  const gen = (window.__editUaGen = (window.__editUaGen || 0) + 1);
+  return api.randomUA(os, browser)
+    .then(r => (gen === window.__editUaGen ? r : null));
+}
 async function regenEditUaIfMismatched() {
   if (window.__editUaDirty) return;  // user-typed UA is theirs
   const os = editOsVal();
@@ -1159,8 +1235,9 @@ async function regenEditUaIfMismatched() {
     ? "chrome" : "firefox";
   if (uaCoherent($("edit-ua").value, os, browser)) return;
   try {
-    const r = await api.randomUA(os, browser);
-    if (!window.__editUaDirty) $("edit-ua").value = r.user_agent;
+    const r = await editUaRequest(os, browser);
+    if (r && !window.__editUaDirty && editOsVal() === os)
+      $("edit-ua").value = r.user_agent;
   } catch { /* backend coherence guard still protects save */ }
 }
 function editOsVal() {
@@ -1327,6 +1404,7 @@ function renderPlatformChip(selectId, listId) {
 
 /* ---------------- Full-page New Profile ---------------- */
 function showView(name) {
+  window.__currentView = name;
   $("view-profiles").hidden = name !== "profiles";
   $("view-analytics").hidden = name !== "analytics";
   $("view-scraper").hidden = name !== "scraper";
@@ -1337,7 +1415,8 @@ function showView(name) {
   const navMap = { "profiles": "nav-profiles", "analytics": "nav-analytics", "scraper": "nav-scraper", "new-profile": null };
   const nav = navMap[name] ? $(navMap[name]) : null;
   if (nav) nav.classList.add("active");
-  if (name === "new-profile") initNewProfilePage();
+  if (name === "new-profile")
+    window.__npInitPromise = initNewProfilePage();
   if (name === "analytics") renderAnalytics();
   if (name === "scraper") scraperLoadStats();
   window.scrollTo(0, 0);
@@ -1348,6 +1427,12 @@ async function initNewProfilePage() {
   // cookie or proxy password into a new profile.
   const _form = $("form-new-page");
   if (_form) _form.reset();
+  // L2: reopen on General, not wherever the last visit left the tabs
+  // (the name field lives on General).
+  document.querySelectorAll("#new-tabs .ps-tab").forEach(x =>
+    x.classList.toggle("active", x.dataset.tab === "general"));
+  document.querySelectorAll("#view-new-profile .ps-tabpane").forEach(pn =>
+    pn.classList.toggle("active", pn.dataset.pane === "general"));
   document.querySelectorAll("#view-new-profile .ps-pill").forEach(pl =>
     pl.classList.remove("active"));
   const _defPill = (gid, val) => document.querySelectorAll(
@@ -1397,37 +1482,9 @@ async function initNewProfilePage() {
   gsel.innerHTML = `<option value="">Ungrouped</option>` +
     state.groups.map(g => `<option value="${esc(g.name)}">${esc(g.name)}</option>`).join("");
   loadProxyOptions("np-proxy");
-  // Apply global preference defaults (best-effort).
-  try {
-    const pdata = await api.getPreferences();
-    if (_npGen !== window.__npGen) return;  // a newer open owns the form
-    const p = pdata.preferences || {};
-    const setPillVal = (gid, val) => {
-      const g = document.getElementById(gid);
-      if (!g || !val) return;
-      g.querySelectorAll(".ps-pill").forEach(pl => {
-        pl.classList.toggle("active", pl.dataset.val === val);
-      });
-    };
-    if (pillVal("np-os") === _npSnap.os) setPillVal("np-os", p.default_os);
-    if (pillVal("np-browser") === _npSnap.browser)
-      setPillVal("np-browser", p.default_engine);
-    if (pillVal("np-timezone") === _npSnap.timezone)
-      setPillVal("np-timezone", p.default_timezone_mode);
-    if ($("np-tz")) $("np-tz").hidden =
-      pillVal("np-timezone") !== "custom";
-    if (p.default_language_mode && pillVal("np-lang-mode") === _npSnap.lang)
-      setPillVal("np-lang-mode", p.default_language_mode);
-    if ($("np-locale")) $("np-locale").hidden =
-      pillVal("np-lang-mode") !== "custom";
-    window.__npDefaultLanguageMode = p.default_language_mode || null;
-    // Default startup URLs are stored ";" separated; the New Profile
-    // tabs field (#np-tabs) holds one URL per line — the exact format
-    // the submit path splits on. Prefill only when the field is empty.
-    if (p.default_startup_urls && $("np-tabs")
-        && $("np-tabs").value === _npSnap.tabs && !$("np-tabs").value.trim())
-      $("np-tabs").value = p.default_startup_urls.replace(/;/g, "\n");
-  } catch { /* non-fatal */ }
+  // M2: attach pill/seg/toggle/counter handlers SYNCHRONOUSLY,
+  // before any await — clicks during the prefs fetch used to be
+  // silently ignored (dead controls for up to the 20s timeout).
   // Pills: single-select.
   document.querySelectorAll("#view-new-profile .ps-pills").forEach(group => {
     group.querySelectorAll(".ps-pill").forEach(pill => {
@@ -1458,8 +1515,9 @@ async function initNewProfilePage() {
           const os = pillVal("np-os") || "windows";
           const browser = pillVal("np-browser") === "patchright"
             ? "chrome" : "firefox";
-          api.randomUA(os, browser).then(r => {
-            if (window.__npUaAuto !== false) {
+          npUaRequest(os, browser).then(r => {
+            if (r && window.__npUaAuto !== false
+                && (pillVal("np-os") || "windows") === os) {
               $("np-ua").value = r.user_agent;
               renderNewOverview();
             }
@@ -1501,14 +1559,49 @@ async function initNewProfilePage() {
   $("np-remark").oninput = () => {
     $("np-remark-count").textContent = `${$("np-remark").value.length} / 2000`;
   };
+  // Apply global preference defaults (best-effort).
+  try {
+    const pdata = await api.getPreferences();
+    if (_npGen !== window.__npGen) return;  // a newer open owns the form
+    const p = pdata.preferences || {};
+    const setPillVal = (gid, val) => {
+      const g = document.getElementById(gid);
+      if (!g || !val) return;
+      g.querySelectorAll(".ps-pill").forEach(pl => {
+        pl.classList.toggle("active", pl.dataset.val === val);
+      });
+    };
+    if (pillVal("np-os") === _npSnap.os) setPillVal("np-os", p.default_os);
+    if (pillVal("np-browser") === _npSnap.browser)
+      setPillVal("np-browser", p.default_engine);
+    if (pillVal("np-timezone") === _npSnap.timezone)
+      setPillVal("np-timezone", p.default_timezone_mode);
+    if ($("np-tz")) $("np-tz").hidden =
+      pillVal("np-timezone") !== "custom";
+    if (p.default_language_mode && pillVal("np-lang-mode") === _npSnap.lang)
+      setPillVal("np-lang-mode", p.default_language_mode);
+    if ($("np-locale")) $("np-locale").hidden =
+      pillVal("np-lang-mode") !== "custom";
+    window.__npDefaultLanguageMode = p.default_language_mode || null;
+    if (p.default_dns_mode && $("np-dns-mode"))
+      $("np-dns-mode").value = p.default_dns_mode;
+    // Default startup URLs are stored ";" separated; the New Profile
+    // tabs field (#np-tabs) holds one URL per line — the exact format
+    // the submit path splits on. Prefill only when the field is empty.
+    if (p.default_startup_urls && $("np-tabs")
+        && $("np-tabs").value === _npSnap.tabs && !$("np-tabs").value.trim())
+      $("np-tabs").value = p.default_startup_urls.replace(/;/g, "\n");
+  } catch { /* non-fatal */ }
   // Auto-generate a random UA on page open (AdsPower shows a default UA).
   if (!$("np-ua").value && _npGen === window.__npGen) {
     try {
-      const r = await api.randomUA(pillVal("np-os") || "windows",
+      const _os = pillVal("np-os") || "windows";
+      const r = await npUaRequest(_os,
         pillVal("np-browser") === "patchright" ? "chrome" : "firefox");
       // Only fill if still empty and this open is still current —
       // never overwrite a UA the user typed meanwhile.
-      if (_npGen === window.__npGen && !$("np-ua").value)
+      if (r && _npGen === window.__npGen && !$("np-ua").value
+          && (pillVal("np-os") || "windows") === _os)
         $("np-ua").value = r.user_agent;
     } catch (e) { /* leave empty on failure */ }
   }
@@ -1611,7 +1704,8 @@ if ($("np-new-fp")) $("np-new-fp").addEventListener("click", async () => {
   try {
     const os = pillVal("np-os") || "windows";
     const browser = pillVal("np-browser") === "patchright" ? "chrome" : "firefox";
-    const r = await api.randomUA(os, browser);
+    const r = await npUaRequest(os, browser);
+    if (!r || (pillVal("np-os") || "windows") !== os) return;
     $("np-ua").value = r.user_agent;
     window.__npUaAuto = true;
     renderNewOverview();
@@ -1625,7 +1719,8 @@ if ($("np-ua-shuffle")) $("np-ua-shuffle").addEventListener("click", async () =>
   const os = pillVal("np-os") || "windows";
   const browser = pillVal("np-browser") === "patchright" ? "chrome" : "firefox";
   try {
-    const r = await api.randomUA(os, browser);
+    const r = await npUaRequest(os, browser);
+    if (!r || (pillVal("np-os") || "windows") !== os) return;
     $("np-ua").value = r.user_agent;
     window.__npUaAuto = true;
     renderNewOverview();
@@ -1702,6 +1797,11 @@ if ($("np-renderer-shuffle")) $("np-renderer-shuffle").addEventListener("click",
 
 if ($("form-new-page")) $("form-new-page").addEventListener("submit", async (e) => {
   e.preventDefault();
+  // M2: submitting before init settles used hard defaults and
+  // ignored saved preference defaults that had not landed yet.
+  if (window.__npInitPromise) {
+    try { await window.__npInitPromise; } catch { /* prefs best-effort */ }
+  }
   const nameEl = $("np-name");
   if (!nameEl.value.trim()) {
     // Name lives on the General pane — bring it into view before marking.
@@ -1791,6 +1891,7 @@ if ($("form-new-page")) $("form-new-page").addEventListener("submit", async (e) 
     bsettings_mode: pillVal("np-bsettings-mode") || null,
     humanize: $("np-humanize").value === "" ? null
       : $("np-humanize").value === "1",
+    dns_mode: $("np-dns-mode").value || "auto",
     restore_tabs: $("np-restore-tabs").classList.contains("on"),
     hardware_acceleration: $("np-hw-accel").classList.contains("on"),
     display_locale: pillVal("np-displang-mode") === "custom"
@@ -2287,7 +2388,11 @@ if ($("btn-activity-clear")) $("btn-activity-clear").addEventListener("click", a
 /* ---------------- Users UI (admin only on the server) ---------------- */
 if ($("nav-users")) $("nav-users").addEventListener("click", async () => {
   const me = await requireAuth().catch(() => null);
-  if (me && me.role !== "admin") {
+  if (!me) {
+    toast("Could not verify your session — check the backend and retry.", "error");
+    return;
+  }
+  if (me.role !== "admin") {
     toast("User management needs the admin role", "error");
     return;
   }
@@ -2298,6 +2403,7 @@ if ($("nav-users")) $("nav-users").addEventListener("click", async () => {
 const USER_ROLES = ["admin", "member", "viewer"];
 
 async function renderUsersList() {
+  const gen = (window.__usersGen = (window.__usersGen || 0) + 1);
   const wrap = $("users-list");
   const errBox = $("users-error");
   errBox.hidden = true;
@@ -2305,7 +2411,9 @@ async function renderUsersList() {
   let users = [];
   try {
     users = await api.listUsers();
+    if (gen !== window.__usersGen) return;  // L10 stale reply
   } catch (e) {
+    if (gen !== window.__usersGen) return;
     wrap.innerHTML = "";
     errBox.hidden = false;
     errBox.innerHTML = `<span class="err">Could not load users: ${esc(e.message || e)}</span>`;
@@ -2593,11 +2701,12 @@ async function renderAnalytics() {
     { val: 100 - g.pct, color: "#ffffff12", label: "out" },
   ], 150, 20, g.pct + "%", "logged in");
   const trustAvg = t.avg || 0;
-  const trustColor = trustAvg >= 80 ? "#3ddc84" : trustAvg >= 60 ? "#f5b942" : "#ff6b6b";
+  const trustColor = t.avg == null ? "#8a8f98"
+    : trustAvg >= 80 ? "#3ddc84" : trustAvg >= 60 ? "#f5b942" : "#ff6b6b";
   const trustRing = _donut([
     { val: trustAvg, color: trustColor, label: "score" },
     { val: 100 - trustAvg, color: "#ffffff12", label: "rest" },
-  ], 150, 20, trustAvg, "avg trust");
+  ], 150, 20, t.avg == null ? "—" : trustAvg, "avg trust");
   const legend = (items) => items.map(i =>
     `<span class="ps-an-legend"><i style="background:${i[1]}"></i>${esc(i[0])} <b>${i[2]}</b></span>`).join("");
   const issues = (d.issues || []).map(i =>
@@ -2652,7 +2761,7 @@ async function renderAnalytics() {
   <div class="ps-an-cols">
     <div class="ps-an-panel"><h3>Recent Activity</h3><div class="ps-an-feed">${acts || '<div class="ps-an-sub">No activity yet</div>'}</div></div>
     <div class="ps-an-panel"><h3>Issues ${d.issue_count ? `(${d.issue_count})` : ""}</h3>
-      ${issues || '<div class="ps-an-sub">No issues — sab theek hai ✓</div>'}
+      ${issues || '<div class="ps-an-sub">No issues — all clear ✓</div>'}
       ${relayLines ? `<h3 style="margin-top:12px">Proxy relays</h3>${relayLines}` : ""}</div>
   </div>`;
 }
@@ -2928,7 +3037,10 @@ function profilesSignature() {
     state.total, state.total_pages, state.page, state.page_size,
     state.query, state.tag, state.multiTag, state.group,
     state.tag_counts, state.multi_tag_counts, state.aggregates,
-    [...state.selected].sort(), rows,
+    // L9: selection is NOT in the signature — toggling a checkbox
+    // already updates the DOM + bulk bar, and including it forced a
+    // full re-render (focus loss) on the next auto-refresh.
+    rows,
   ]);
 }
 
@@ -2947,7 +3059,7 @@ function renderProfilesError(message) {
   const body = $("profiles-body");
   if (!body) return;
   body.innerHTML = `<tr><td colspan="11"><div class="ps-empty">
-    Profiles load nahi hue: ${esc(message || "backend error")}<br>
+    Profiles failed to load: ${esc(message || "backend error")}<br>
     <button class="ps-btn primary sm" id="profiles-retry" style="margin-top:8px">Retry</button>
     </div></td></tr>`;
   const btn = $("profiles-retry");
@@ -3036,11 +3148,25 @@ async function refreshProfilesOnce() {
   refreshProfiles._loadedOnce = true;
 }
 
+// Throttled load-failure toast: signal the failure (M8) without
+// spamming when several selects refresh in a row.
+function loadFailToast(key, message) {
+  const now = Date.now();
+  window.__loadFailAt = window.__loadFailAt || {};
+  if (now - (window.__loadFailAt[key] || 0) < 10000) return;
+  window.__loadFailAt[key] = now;
+  toast(message, "error");
+}
 async function refreshGroups() {
   try {
     state.groups = await api.listGroups();
   } catch (e) {
-    state.groups = [];
+    // M8: keep last-known groups — emptying them made every group
+    // select show only "Ungrouped" and an edit save could silently
+    // ungroup the profile.
+    loadFailToast("groups",
+      "Could not load groups (" + (e.message || e) +
+      ") — showing the last known list.");
     return;
   }
   const sel = $("group-filter");
@@ -3076,14 +3202,46 @@ setInterval(autoRefresh, 5000);
 
 /* ---------------- Modals ---------------- */
 let _modalSeq = 0;
+// L8: sidebar highlight follows the open modal section, and returns
+// to the current view when the last modal closes.
+const MODAL_NAV = {
+  "modal-trash": "nav-trash", "modal-proxies": "nav-proxies",
+  "modal-sync": "nav-sync", "modal-rpa": "nav-rpa",
+  "modal-warmup": "nav-warmup", "modal-activity": "nav-activity",
+  "modal-users": "nav-users", "modal-bulk": "nav-bulk",
+  "modal-migrate": "nav-import", "modal-proxy-tools": "nav-proxy-tools",
+  "modal-backups": "nav-backups", "modal-api": "nav-api",
+  "modal-prefs": "nav-prefs",
+};
+function setNavActive(navId) {
+  document.querySelectorAll(".ps-navitem").forEach(el =>
+    el.classList.toggle("active", el.id === navId));
+}
+function restoreNavActive() {
+  const viewNav = { profiles: "nav-profiles", analytics: "nav-analytics",
+                    scraper: "nav-scraper" };
+  setNavActive(viewNav[window.__currentView] || "nav-profiles");
+}
 function openModal(id) {
   const el = $(id);
   if (!el) return;
+  clearModalSecrets(el);  // L12/M5: never reopen onto typed secrets
   el.hidden = false;
   el.dataset.openSeq = String(++_modalSeq);
+  if (MODAL_NAV[id]) setNavActive(MODAL_NAV[id]);
   const first = el.querySelector("input[type=text], select");
   if (first) setTimeout(() => first.focus(), 50);
 }
+// Any close path (direct hidden=true included): clear secrets, and
+// when no overlay remains, restore the view's sidebar highlight.
+document.querySelectorAll(".ps-overlay").forEach(bd => {
+  new MutationObserver(() => {
+    if (!bd.hidden) return;
+    clearModalSecrets(bd);
+    if (!document.querySelector(".ps-overlay:not([hidden])"))
+      restoreNavActive();
+  }).observe(bd, { attributes: true, attributeFilter: ["hidden"] });
+});
 function closeModal(el) {
   const bd = el.closest(".ps-overlay");
   if (bd) bd.hidden = true;
@@ -3095,7 +3253,23 @@ function editFormDirty() {
       !== JSON.stringify(window.__editInitial);
   } catch { return false; }
 }
+// M5/L12: typed secrets and the shown-once API key must not sit in
+// hidden DOM after the modal closes (or before it reopens).
+function clearModalSecrets(bd) {
+  if (!bd) return;
+  if (bd.id === "modal-api") {
+    const box = $("api-key-once");
+    if (box) { box.innerHTML = ""; box.hidden = true; }
+  } else if (bd.id === "modal-users") {
+    if ($("user-new-pass")) $("user-new-pass").value = "";
+  } else if (bd.id === "modal-backups") {
+    if ($("bk-password")) $("bk-password").value = "";
+    if ($("totp-secret")) $("totp-secret").value = "";
+  }
+}
 async function closeOverlayGuarded(bd) {
+  // Blocking change-password gate is never dismissable.
+  if (bd.id === "modal-change-password" && bd.dataset.blocking) return;
   // Backdrop/Escape must not silently discard unsaved edit input.
   if (bd.id === "modal-edit" && editFormDirty()) {
     const discard = await psConfirm({
@@ -3105,10 +3279,18 @@ async function closeOverlayGuarded(bd) {
     });
     if (!discard) return;
   }
+  clearModalSecrets(bd);
   bd.hidden = true;
 }
+// M4: X/Cancel go through the SAME guarded close as backdrop/Escape
+// — they used to hide the edit modal unconditionally, silently
+// discarding unsaved input.
 document.querySelectorAll("[data-close]").forEach(b =>
-  b.addEventListener("click", () => closeModal(b)));
+  b.addEventListener("click", () => {
+    const bd = b.closest(".ps-overlay");
+    if (bd) closeOverlayGuarded(bd);
+    else closeModal(b);
+  }));
 document.querySelectorAll(".ps-overlay").forEach(bd =>
   bd.addEventListener("mousedown", (e) => {
     // Blocking change-password (seeded-admin gate) is not dismissable.
@@ -3198,7 +3380,13 @@ async function loadProxyOptions(selId, keepOption) {
   try {
     state.proxies = await api.listProxies();
     state.proxiesLoaded = true;
-  } catch { /* keep whatever we had; proxies optional */ }
+  } catch (e) {
+    // M8: keep last-known proxies, but say so — a stale list with
+    // no signal reads as truth.
+    loadFailToast("proxies",
+      "Could not load proxies (" + (e.message || e) +
+      ") — showing the last known list.");
+  }
   const cur = sel.value;
   sel.innerHTML =
     (keepOption ? `<option value="__keep__">Keep unchanged</option>` : "") +
@@ -3540,8 +3728,10 @@ if ($("form-warmup")) $("form-warmup").addEventListener("submit", async (e) => {
           clearInterval(_warmupPoll);
           refreshProfiles();
         }
-      } catch {
+      } catch (e) {
         clearInterval(_warmupPoll);
+        // L5: do not leave "running…" up forever on a failed poll.
+        box.innerHTML = `<div class="ps-empty">Warm-up status check failed: ${esc(e.message || e)} — the warm-up may still be running; reopen to check again.</div>`;
       }
     }, 3000);
   } catch (err) {
@@ -3601,6 +3791,15 @@ function fillEditForm(prof) {
   gsel.innerHTML = `<option value="">Ungrouped</option>` +
     state.groups.map(g =>
       `<option value="${esc(g.name)}">${esc(g.name)}</option>`).join("");
+  if (prof.group_name
+      && ![...gsel.options].some(o => o.value === prof.group_name)) {
+    // M8: group list failed/stale — keep the profile's real group
+    // selectable so saving another change cannot ungroup it.
+    const opt = document.createElement("option");
+    opt.value = prof.group_name;
+    opt.textContent = prof.group_name + " (current)";
+    gsel.appendChild(opt);
+  }
   gsel.value = prof.group_name || "";
   // proxy
   loadProxyOptions("edit-proxy").then(() => {
@@ -3723,6 +3922,7 @@ function fillEditForm(prof) {
   const _setTgl = (id, on) => { const el = $(id); if (el) {
     el.classList.toggle("on", on);
     el.setAttribute("aria-checked", on); } };
+  if ($("edit-dns-mode")) $("edit-dns-mode").value = fp.dns_mode || "auto";
   _setTgl("edit-restore-tabs", fp.restore_tabs !== false);
   _setTgl("edit-hw-accel", fp.hardware_acceleration !== false);
   // Unknown WebGL vendor: keep it as an option instead of blanking.
@@ -3835,9 +4035,13 @@ function fillEditForm(prof) {
     `<div class="ps-ov-row"><span class="k">${esc(k)}</span><span class="v" title="${esc(String(v))}">${esc(String(v))}</span></div>`).join("");
   // Scope labels next to mode controls (server-sent, Phase 2 / E4).
   const scopes = prof.mode_field_scopes || {};
-  document.querySelectorAll("[data-scope-for]").forEach(el => {
-    const text = scopes[el.dataset.scopeFor];
-    if (text) el.textContent = text;
+  // L4: edit hints only (create form has its own), and an absent
+  // scope restores the static default instead of leaving the
+  // previous profile's text.
+  document.querySelectorAll("#modal-edit [data-scope-for]").forEach(el => {
+    if (el.dataset.defaultScope === undefined)
+      el.dataset.defaultScope = el.textContent;
+    el.textContent = scopes[el.dataset.scopeFor] || el.dataset.defaultScope;
   });
   // Snapshot for changed-fields-only submit (A10): opening and
   // saving the dialog must not materialize defaults or reset
@@ -3900,9 +4104,14 @@ function collectEditPayload() {
     proxy_name: proxy_name,
     custom_proxy: custom_proxy,
     group_name: $("edit-group").value || null,
-    timezone: $("edit-tz").value.trim() || null,
+    // L3: like create (and display_locale/fonts below), a non-custom
+    // mode sends null — the hidden field's stale value must not be
+    // stored against a "Based on IP" display.
+    timezone: editPillVal("edit-tz-mode") === "custom"
+      ? ($("edit-tz").value.trim() || null) : null,
     timezone_mode: editPillVal("edit-tz-mode"),
-    locale: $("edit-locale").value.trim() || null,
+    locale: editPillVal("edit-lang-mode") === "custom"
+      ? ($("edit-locale").value.trim() || null) : null,
     language_mode: editPillVal("edit-lang-mode"),
     user_agent: $("edit-ua").value.trim() || null,
     platform: $("edit-platform").value.trim() || null,
@@ -3932,6 +4141,7 @@ function collectEditPayload() {
     screen_height: screen_height,
     tags: $("edit-multi-tags").value.split(",")
       .map(t => t.trim()).filter(Boolean),
+    dns_mode: $("edit-dns-mode") ? ($("edit-dns-mode").value || "auto") : "auto",
     restore_tabs: $("edit-restore-tabs").classList.contains("on"),
     hardware_acceleration: $("edit-hw-accel").classList.contains("on"),
     display_locale: editPillVal("edit-displang-mode") === "custom"
@@ -4012,6 +4222,10 @@ async function submitEdit(e) {
     return;
   }
   const name = $("edit-name").value;
+  if (["android", "ios"].includes(editOsVal())) {
+    toast("Android/iOS profiles are not supported yet — choose Windows, macOS or Linux", "error");
+    return;
+  }
   // E3: a half-filled custom proxy is a validation error, never a
   // silent detach (it used to fall through to the saved dropdown).
   if (!$("edit-proxy-custom").hidden) {
@@ -4132,8 +4346,10 @@ if ($("edit-ua-shuffle")) $("edit-ua-shuffle").addEventListener("click", async (
   const browser = filter !== "all" ? filter
     : (engine === "patchright" ? "chrome" : "firefox");
   try {
-    const r = await api.randomUA(os, browser);
+    const r = await editUaRequest(os, browser);
+    if (!r || editOsVal() !== os) return;
     $("edit-ua").value = r.user_agent;
+    window.__editUaDirty = false;
     toast("New User-Agent generated", "success");
   } catch (err) {
     toast("Failed: " + (err.message || err), "error");
@@ -4141,11 +4357,14 @@ if ($("edit-ua-shuffle")) $("edit-ua-shuffle").addEventListener("click", async (
 });
 
 async function openHealth(name) {
+  const gen = (window.__healthGen = (window.__healthGen || 0) + 1);
   $("health-title").textContent = name;
   $("health-body").innerHTML = `<div class="ps-empty">Loading health&hellip;</div>`;
   openModal("modal-health");
   const [hRes, sRes] = await Promise.allSettled(
     [api.health(name), api.sessionStatus(name)]);
+  // L10: a slower earlier open must not overwrite a newer one.
+  if (gen !== window.__healthGen || $("modal-health").hidden) return;
   let html = "";
   if (sRes.status === "fulfilled") html += renderSessionStatus(sRes.value);
   else html += `<div class="ps-health-sec">Session</div>
@@ -4287,7 +4506,7 @@ if ($("btn-trash-purge-old")) $("btn-trash-purge-old").addEventListener("click",
   }))) return;
   try {
     const r = await api.purgeOldTrash();
-    toast((r.purged || 0) + " purana profile(s) delete", "success");
+    toast((r.purged || 0) + " old profile(s) deleted", "success");
     renderTrash();
   } catch (e) { toast("Purge failed: " + (e.message || e), "error"); }
 });
@@ -4306,22 +4525,41 @@ async function openPrefs() {
     $("pref-os").value = p.default_os || "windows";
     $("pref-tz-mode").value = p.default_timezone_mode || "ip";
     $("pref-lang-mode").value = p.default_language_mode || "ip";
+    if ($("pref-dns-mode")) $("pref-dns-mode").value = p.default_dns_mode || "auto";
     $("pref-startup-urls").value = (p.default_startup_urls || "").replace(/;/g, "\n");
-  } catch (e) {}
+    const isAdmin = (document.getElementById("user-role") || {}).textContent === "admin";
+    if ($("pref-agent-fields")) $("pref-agent-fields").style.display = isAdmin ? "" : "none";
+    if ($("pref-agent-upload-dirs")) $("pref-agent-upload-dirs").value = p.agent_upload_dirs || "";
+    if ($("pref-agent-upload-exts")) $("pref-agent-upload-exts").value = p.agent_upload_extensions || "";
+    if ($("pref-agent-allow-private")) $("pref-agent-allow-private").checked = p.agent_allow_private === "1";
+  } catch (e) {
+    // M1: never open with stale/default fields — saving would
+    // silently overwrite every stored preference with defaults.
+    toast("Could not load preferences (" + (e.message || e) +
+          ") — not opening, so stored preferences stay untouched.", "error");
+    return;
+  }
   openModal("modal-prefs");
 }
 if ($("form-prefs")) $("form-prefs").addEventListener("submit", async (e) => {
   e.preventDefault();
   const urls = $("pref-startup-urls").value.split("\n").map(s => s.trim()).filter(Boolean).join(";");
   try {
-    await api.savePreferences({
+    const prefs = {
       default_engine: $("pref-engine").value,
       default_os: $("pref-os").value,
       default_timezone_mode: $("pref-tz-mode").value,
       default_language_mode: $("pref-lang-mode").value,
+      default_dns_mode: $("pref-dns-mode") ? $("pref-dns-mode").value : "auto",
       default_startup_urls: urls,
-    });
-    toast("Preferences save ho gayi", "success");
+    };
+    if ((document.getElementById("user-role") || {}).textContent === "admin") {
+      prefs.agent_upload_dirs = $("pref-agent-upload-dirs") ? $("pref-agent-upload-dirs").value : "";
+      prefs.agent_upload_extensions = $("pref-agent-upload-exts") ? $("pref-agent-upload-exts").value : "";
+      prefs.agent_allow_private = $("pref-agent-allow-private") && $("pref-agent-allow-private").checked ? "1" : "0";
+    }
+    await api.savePreferences(prefs);
+    toast("Preferences saved", "success");
     closeModal($("form-prefs"));
   } catch (err) {
     toast("Preferences save failed: " + (err.message || err), "error");
@@ -4329,12 +4567,14 @@ if ($("form-prefs")) $("form-prefs").addEventListener("submit", async (e) => {
 });
 
 async function renderTrash() {
+  const gen = (window.__trashGen = (window.__trashGen || 0) + 1);
   const box = $("trash-list");
   box.innerHTML = '<div class="ps-empty">Loading...</div>';
   try {
     const data = await api.listTrash();
+    if (gen !== window.__trashGen) return;  // L10 stale reply
     const items = data.trash || [];
-    if (!items.length) { box.innerHTML = '<div class="ps-empty">Trash khali hai.</div>'; return; }
+    if (!items.length) { box.innerHTML = '<div class="ps-empty">Trash is empty.</div>'; return; }
     box.innerHTML = items.map(p =>
       '<div class="ps-glist-row"><span class="ps-gname">' + esc(p.name) + '</span>' +
       '<span class="ps-gcount">' + esc(p.engine || "") + '</span>' +
@@ -4344,7 +4584,7 @@ async function renderTrash() {
     box.querySelectorAll("[data-restore]").forEach(b => b.addEventListener("click", async () => {
       try {
         await api.restoreTrash(b.dataset.restore);
-        toast("Restore ho gaya: " + b.dataset.restore, "success");
+        toast("Restored: " + b.dataset.restore, "success");
         renderTrash(); refreshProfiles();
       } catch (e) { toast("Restore failed: " + (e.message || e), "error"); }
     }));
@@ -4356,11 +4596,12 @@ async function renderTrash() {
       }))) return;
       try {
         await api.purgeTrash(b.dataset.purge);
-        toast("Delete ho gaya", "success");
+        toast("Deleted", "success");
         renderTrash();
       } catch (e) { toast("Delete failed: " + (e.message || e), "error"); }
     }));
   } catch (e) {
+    if (gen !== window.__trashGen) return;
     box.innerHTML = '<div class="ps-empty">Error: ' + esc(String(e.message || e)) + "</div>";
   }
 }
@@ -4455,10 +4696,16 @@ document.querySelectorAll("#proxy-tabs .ps-tab").forEach(t => {
 });
 
 async function renderProxiesList() {
+  const gen = (window.__proxiesGen = (window.__proxiesGen || 0) + 1);
   const wrap = $("proxies-list");
   let proxies = [];
   try { proxies = await api.listProxies(); }
-  catch (e) { wrap.innerHTML = `<div class="ps-empty">Failed to load proxies.</div>`; return; }
+  catch (e) {
+    if (gen === window.__proxiesGen)
+      wrap.innerHTML = `<div class="ps-empty">Failed to load proxies.</div>`;
+    return;
+  }
+  if (gen !== window.__proxiesGen) return;  // L10 stale reply
   // Worker D: sticky pool health line + per-row pinned indicators.
   try {
     const s = await req("GET", "/api/proxies/pool-stats");
@@ -4467,9 +4714,11 @@ async function renderProxiesList() {
       `<span style="color:${s.benched ? "#f59e0b" : "inherit"}">${s.benched} benched</span> · ` +
       `${s.pinned} profiles pinned`;
     const pins = await req("GET", "/api/proxies/pins").catch(() => []);
+    if (gen !== window.__proxiesGen) return;  // L10 stale reply
     window._pinMap = {};
     (pins || []).forEach(p => ((window._pinMap[p.proxy_name] = window._pinMap[p.proxy_name] || [])).push(p.profile_name));
   } catch (e) { /* pool stats are informational only */ }
+  if (gen !== window.__proxiesGen) return;  // L10 stale reply
   const pinnedBy = (proxyName) => {
     const ps = (window._pinMap || {})[proxyName] || [];
     return ps.length ? `<span class="ps-tag" title="Pinned to: ${esc(ps.join(", "))}">📌 ${ps.length}</span>` : "";
@@ -4675,17 +4924,38 @@ function syncProfileOptions(exclude) {
     }).join("");
 }
 
+// M7: adopt a live session this page did not start (e.g. after a
+// reload) via the no-id status call, which returns {sessions:[...]}.
+async function adoptSyncSession() {
+  if (state.syncSessionId) return window.__lastSyncStatus || null;
+  try {
+    const data = await api.syncStatus();
+    const sessions = (data && data.sessions) || [];
+    const live = sessions.find(x => x && x.session_id
+      && (x.alive || (x.state && x.state !== "stopped")));
+    if (!live) return null;
+    state.syncSessionId = live.session_id;
+    window.__lastSyncStatus = live;
+    window.__syncSessionCount = sessions.length;
+    return live;
+  } catch { return null; }
+}
 async function openSync() {
   openModal("modal-sync");
   const masterSel = $("sync-master");
   const prevMaster = masterSel.value;
   masterSel.innerHTML = `<option value="">Loading profiles…</option>`;
   await loadPickerProfiles();
+  await adoptSyncSession();
   masterSel.innerHTML = syncProfileOptions(null) || `<option value="">No profiles yet</option>`;
   // Reflect the live session (or previous choice), never reset blind.
+  // The live master is running, so its option is disabled — it must
+  // still be the selected one (disabled-but-selected), or the select
+  // displays some other profile while a session is live.
   const st = window.__lastSyncStatus;
   const want = (state.syncSessionId && st && st.master) || prevMaster;
-  if (want && [...masterSel.options].some(o => o.value === want && !o.disabled))
+  if (want && [...masterSel.options].some(o => o.value === want
+      && (state.syncSessionId || !o.disabled)))
     masterSel.value = want;
   renderSyncFollowers();
   if (state.syncSessionId && st && st.followers) {
@@ -4695,6 +4965,8 @@ async function openSync() {
     });
   }
   masterSel.onchange = renderSyncFollowers;
+  if (state.syncSessionId && window.__lastSyncStatus)
+    renderSyncStatus(window.__lastSyncStatus);
   refreshSyncStatus();
   startSyncPolling();
 }
@@ -4718,8 +4990,11 @@ function renderSyncFollowers() {
     const off = busy || wrongEngine;
     const note = busy ? " (running)"
       : wrongEngine ? ` (${esc(p.engine)} — sync is same-engine only)` : "";
+    const liveFollower = !!(state.syncSessionId
+      && window.__lastSyncStatus && window.__lastSyncStatus.followers
+      && window.__lastSyncStatus.followers[p.name]);
     return `<label class="ps-check${off ? " off" : ""}">
-      <input type="checkbox" value="${esc(p.name)}"${off ? " disabled" : ""}${!off && checkedBefore.has(p.name) ? " checked" : ""}>
+      <input type="checkbox" value="${esc(p.name)}"${off ? " disabled" : ""}${(checkedBefore.has(p.name) || liveFollower) ? " checked" : ""}>
       <span class="ps-check-name">${esc(p.name)} [${esc(p.engine || "camoufox")}]${note}</span>
     </label>`;
   }).join("");
@@ -4730,7 +5005,7 @@ function startSyncPolling() {
   stopSyncPolling();
   _syncPollTimer = setInterval(() => {
     if ($("modal-sync").hidden) { stopSyncPolling(); return; }
-    if (state.syncSessionId) refreshSyncStatus(true);
+    refreshSyncStatus(true);  // also adopts a session started elsewhere
   }, 2500);
 }
 function stopSyncPolling() {
@@ -4773,7 +5048,14 @@ function renderSyncStatus(st, staleNote) {
 }
 
 async function refreshSyncStatus(quiet) {
-  if (!state.syncSessionId) { renderSyncStatus(null); return; }
+  if (!state.syncSessionId) {
+    const adopted = await adoptSyncSession();
+    if (!adopted) { renderSyncStatus(null); return; }
+    renderSyncStatus(adopted, window.__syncSessionCount > 1
+      ? window.__syncSessionCount + " sync sessions are running; showing the first."
+      : null);
+    return;
+  }
   try {
     renderSyncStatus(await api.syncStatus(state.syncSessionId));
   } catch (e) {
@@ -4943,6 +5225,8 @@ function renderRpaRecipes(recipes) {
 
 function renderRpaJobs(jobs) {
   const box = $("rpa-jobs-list");
+  const stale = box.querySelector(".rpa-stale-note");
+  if (stale) stale.remove();
   if (!jobs || !jobs.length) {
     box.innerHTML = `<div class="ps-empty">No jobs yet.</div>`;
     window.__rpaJobsSig = "[]";
@@ -5052,17 +5336,29 @@ function renderRpaJobs(jobs) {
     }));
 }
 
+function renderRpaJobsError(err) {
+  // L5: a failed poll must not leave a stale list looking live.
+  window.__rpaJobsSig = null;
+  const box = $("rpa-jobs-list");
+  if (!box) return;
+  const note = `<div class="ps-empty rpa-stale-note">Jobs refresh failed: ${esc(err.message || err)} — list below may be stale.</div>`;
+  if (box.children.length && !box.querySelector(".rpa-stale-note"))
+    box.insertAdjacentHTML("afterbegin", note);
+  else if (!box.children.length) box.innerHTML = note;
+}
 async function rpaRefreshAll() {
   try { renderRpaRecipes(await api.rpaRecipes()); }
   catch (err) { $("rpa-recipes-list").innerHTML = `<div class="ps-empty">Load failed: ${esc(err.message || err)}</div>`; }
-  try { renderRpaJobs(await api.rpaJobs()); } catch { /* non-fatal */ }
+  try { renderRpaJobs(await api.rpaJobs()); }
+  catch (err) { renderRpaJobsError(err); }
 }
 
 function rpaStartPoll() {
   rpaStopPoll();
   rpa.pollTimer = setInterval(async () => {
     if ($("modal-rpa").hidden) { rpaStopPoll(); return; }
-    try { renderRpaJobs(await api.rpaJobs()); } catch { /* keep polling */ }
+    try { renderRpaJobs(await api.rpaJobs()); }
+    catch (err) { renderRpaJobsError(err); /* keep polling */ }
   }, 3000);
 }
 function rpaStopPoll() {
@@ -5347,7 +5643,7 @@ function totpShow(msg) {
 }
 if ($("totp-save")) $("totp-save").addEventListener("click", async () => {
   const name = $("totp-profile").value.trim();
-  if (!name) { toast("Profile name likho", "error"); return; }
+  if (!name) { toast("Enter a profile name", "error"); return; }
   try {
     await req("PUT", "/api/profiles/" + encodeURIComponent(name) + "/totp",
       JSON.stringify({secret: $("totp-secret").value}));
@@ -5357,7 +5653,7 @@ if ($("totp-save")) $("totp-save").addEventListener("click", async () => {
 });
 if ($("totp-copy")) $("totp-copy").addEventListener("click", async () => {
   const name = $("totp-profile").value.trim();
-  if (!name) { toast("Profile name likho", "error"); return; }
+  if (!name) { toast("Enter a profile name", "error"); return; }
   try {
     const out = await req("POST",
       "/api/profiles/" + encodeURIComponent(name) + "/totp/code", "{}");
@@ -5367,7 +5663,7 @@ if ($("totp-copy")) $("totp-copy").addEventListener("click", async () => {
 });
 if ($("totp-delete")) $("totp-delete").addEventListener("click", async () => {
   const name = $("totp-profile").value.trim();
-  if (!name) { toast("Profile name likho", "error"); return; }
+  if (!name) { toast("Enter a profile name", "error"); return; }
   if (!(await psConfirm({
     title: `Delete the 2FA secret for "${name}"?`,
     body: "You will need the original secret to add it back.",
@@ -5380,7 +5676,7 @@ if ($("totp-delete")) $("totp-delete").addEventListener("click", async () => {
 });
 if ($("comp-dry-run")) $("comp-dry-run").addEventListener("click", async () => {
   const input = $("comp-file");
-  if (!input.files || !input.files[0]) { toast("File chuno pehle", "error"); return; }
+  if (!input.files || !input.files[0]) { toast("Choose a file first", "error"); return; }
   const form = new FormData(); form.append("file", input.files[0]);
   const box = $("comp-result"); box.hidden = false;
   box.innerHTML = '<div class="ps-empty">Parsing…</div>';
@@ -5395,7 +5691,10 @@ if ($("comp-dry-run")) $("comp-dry-run").addEventListener("click", async () => {
         `<div class="ps-group-row"><span>${esc(r.name || "(unnamed)")}</span>` +
         `<span class="ps-tag">${esc(r.action)}</span>` +
         `<span class="dim">${esc((r.problems || []).join("; "))}</span></div>`).join("");
-  } catch (e) { toast(e.message || e, "error"); }
+  } catch (e) {
+    box.innerHTML = `<div class="ps-empty">Parsing failed: ${esc(e.message || e)}</div>`;
+    toast(e.message || e, "error");
+  }
 });
 
 /* ---------------- Boot ---------------- */
@@ -5476,7 +5775,9 @@ Object.assign(api, {
 
 if ($("nav-api")) $("nav-api").addEventListener("click", async () => {
   const me = await requireAuth().catch(() => null);
-  if (me && me.role !== "admin") { toast("API management needs the admin role", "error"); return; }
+  if (!me) { toast("Could not verify your session — check the backend and retry.", "error"); return; }
+  if (me.role !== "admin") { toast("API management needs the admin role", "error"); return; }
+  clearModalSecrets($("modal-api"));  // M5: shown-once key never reappears
   renderApiSnippet();
   renderAiAccess();
   renderAdsPowerCompat();
@@ -5518,7 +5819,7 @@ if ($("adspower-compat-toggle")) $("adspower-compat-toggle").addEventListener("c
 function renderApiSnippet() {
   $("api-snippet").textContent =
 `import requests
-BASE = "http://127.0.0.1:8765/api/v1"
+BASE = "${window.location.origin}/api/v1"
 H = {"Authorization": "Bearer <PASTE_KEY_HERE>"}
 # list profiles
 print(requests.get(f"{BASE}/profiles", headers=H).json())

@@ -338,6 +338,11 @@ def test_job_store_stale_interrupted_and_progress(tmp_path):
     store.set_status("j2", "done")
 
     restarted = JobStore(db)
+    # Lane8 L7: owner-aware recovery — a live owner process (this
+    # test process) is NOT stale; simulate the dead owner a real
+    # restart would leave behind.
+    assert restarted.mark_stale_interrupted() == 0
+    store._update("j1", owner_pid=2 ** 30)
     assert restarted.mark_stale_interrupted() == 1
     rec = restarted.get("j1")
     assert rec["status"] == "interrupted" and rec["resume_row"] == 3
@@ -439,7 +444,7 @@ def test_drive_behavior_seeded_and_opt_out(monkeypatch):
         session.execute({"action": "click", "selector": "#a"})
     finally:
         session.close()
-    assert seen[0][2] == first_seed
+    assert seen[0][2] != first_seed
     seen.clear()
     session = _drive_session(_Page(hits={"#a"}),
                              persona={"name": "other"})

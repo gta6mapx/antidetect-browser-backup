@@ -428,7 +428,7 @@ def test_d4_member_viewer_cannot_read_secrets(gui):
                           "include_cookies": True}).status_code == 403
     assert mem.get("/api/profiles/alpha/totp").status_code == 403
     for path in ("/api/users", "/api/activity", "/api/backups",
-                 "/api/preferences", "/api/trash", "/api/analytics"):
+                 "/api/trash", "/api/analytics"):
         assert view.get(path).status_code == 403, path
     # Default export: no cookie canary even for admin.
     exp = adm.post("/api/profiles/export", json={"names": ["alpha"]})

@@ -133,12 +133,16 @@ never written to disk; `.admin_seed` is a marker only.
 ### Agent guard (D3) — decision point
 Authorized drive agents keep FULL access including `eval` (operator
 rule). What changed: agent navigation to loopback/private/link-local/
-metadata hosts is blocked by default, including via eval/click
-redirects (landed-URL check parks the page on `about:blank`), so an
-agent cannot be steered into the dashboard's own origin or the LAN.
-Set `ANTIDETECT_AGENT_ALLOW_PRIVATE=1` only if a legitimate agent
-workflow must browse private-network pages. DNS rebinding via a
-public hostname is not solved at this layer.
+metadata hosts is blocked by default; synchronous eval/click
+navigation is caught by the landed-URL check (parks the page on
+`about:blank`). Honest residual: async eval effects (fetch/iframe/
+timer navigation to a private host) fire before any landed check
+can see them — request-level interception is future work, so a
+drive key must still be treated as full account access. Set
+`ANTIDETECT_AGENT_ALLOW_PRIVATE=1` (or the admin Preferences
+toggle) only if a legitimate agent workflow must browse
+private-network pages. DNS rebinding via a public hostname is not
+solved at this layer.
 
 ### Cookie payload, clone, backup honesty
 `cookie_json` is a pending session: it applies at first launch and
@@ -157,7 +161,10 @@ gated, and Origin-checked — but while it is ON, any local process
 or any web page that can reach loopback has full profile control
 with no credential: that is the AdsPower ecosystem contract, not a
 bug we can patch without breaking compat tools. Keep it off except
-while a compat tool is actively driving profiles. Dashboard API
+while a compat tool is actively driving profiles. Header-adding
+tunnels/proxies are refused; a raw TCP tunnel adds no headers and
+is indistinguishable from a local tool, so never expose the
+dashboard that way while the facade is on. Dashboard API
 mutations are cookie-authenticated with SameSite=lax plus an
 Origin==Host check (Phase 5); there is no per-form CSRF token —
 the Origin check plus SameSite is the documented mitigation for

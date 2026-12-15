@@ -32,6 +32,7 @@ import re
 from src.fingerprint.client_hints import (
     derive_languages,
     derive_user_agent_data,
+    parse_bool,
     persona_os,
 )
 
@@ -127,6 +128,20 @@ def _normalize_renderer(persona, renderer):
     and an ANGLE string drawn for another OS is re-based.
     """
     renderer = str(renderer).strip()
+    _os0 = persona_os(persona)
+    _impossible = (
+        (_os0 == "macos" and any(t in renderer for t in
+                                 ("NVIDIA", "Adreno", "Direct3D",
+                                  "GeForce", "Radeon RX")))
+        or (_os0 in ("windows", "linux") and "Apple" in renderer)
+        or (_os0 == "linux" and ("Direct3D" in renderer
+                                 or "Metal" in renderer))
+        or (_os0 == "windows" and "Metal" in renderer))
+    if _impossible:
+        # Presented identity must be OS-possible even when the
+        # stored persona is not (repair persists the same fix).
+        pool = _renderer_pool(_os0)
+        return pool[_seed_int(persona, "webgl") % len(pool)][1]
     if renderer.endswith(", or similar"):
         renderer = renderer[: -len(", or similar")].strip()
     os_name = persona_os(persona)
@@ -235,7 +250,7 @@ def _noise(persona, key, default):
     making the toggles real: explicit False/True now takes effect.
     """
     value = persona.get(key)
-    return default if value is None else bool(value)
+    return parse_bool(value, default)
 
 
 def _battery(persona):
@@ -249,9 +264,15 @@ def _battery(persona):
     if level is None:
         level = (1.0, 1.0, 1.0, 0.98, 0.95, 0.92, 0.89)[
             _seed_int(persona, "battery") % 7]
-    level = max(0.0, min(1.0, float(level)))
+    try:
+        level = float(level)
+    except (TypeError, ValueError):
+        level = 1.0
+    if isinstance(persona.get("battery_level"), bool):
+        level = 1.0
+    level = max(0.0, min(1.0, level))
     charging = persona.get("battery_charging")
-    charging = True if charging is None else bool(charging)
+    charging = parse_bool(charging, True)
     if charging:
         charging_time = 0 if level >= 1.0 else 600 + (
             _seed_int(persona, "battery-charge") % 3000)
@@ -265,6 +286,60 @@ def _battery(persona):
         "chargingTime": charging_time,
         "dischargingTime": discharging_time,
     }
+
+
+def _presented_fonts(persona, os_name):
+    """Persona fonts minus cross-OS markers (F5/F14)."""
+    fonts = [str(f) for f in (persona.get("fonts") or [])]
+    apple = {"Helvetica", "Geneva", "San Francisco", "SF Pro",
+             "SF Pro Text", "New York", "Menlo", "Lucida Grande",
+             "Apple Chancery"}
+    windows = {"Calibri", "Segoe UI", "Agency FB", "Cambria",
+               "Candara", "Consolas", "Constantia", "Corbel"}
+    drop = apple if os_name == "windows" else \
+        windows if os_name == "macos" else \
+        {"Segoe UI", "Calibri", "San Francisco", "SF Pro", "Geneva"}
+    return [f for f in fonts if f not in drop]
+
+
+def context_identity_kwargs(persona):
+    """Playwright context kwargs for presented geometry (F17).
+
+    Engine wiring: merge into build_context_kwargs so DPR/screen
+    are native (matchMedia/visualViewport/layout agree with the
+    JS devicePixelRatio) instead of JS-only.
+    """
+    cfg = build_config(persona)
+    return {
+        "device_scale_factor": cfg["devicePixelRatio"],
+        "screen": {"width": cfg["screenWidth"],
+                   "height": cfg["screenHeight"]},
+        "viewport": {"width": cfg["viewportWidth"],
+                     "height": cfg["viewportHeight"]},
+    }
+
+
+def randomized_persona_fields(persona, fresh):
+    """Fields a random_fingerprint launch must rotate (F21).
+
+    Includes DPR/languages/battery/DNT/noise toggles the old
+    fresh-keys list missed (stale DPR vs fresh screen). Engine
+    wiring: apply over a copy, gate the result, surface failure
+    in health instead of silently launching stored identity.
+    """
+    fields = {}
+    for key in ("user_agent", "platform", "screen", "viewport",
+                "webgl_vendor", "webgl_renderer",
+                "hardware_concurrency", "device_memory",
+                "color_depth", "canvas_seed", "fonts",
+                "touch_points", "device_pixel_ratio"):
+        if fresh.get(key) is not None:
+            fields[key] = fresh[key]
+    fields["languages"] = []
+    fields["battery_level"] = None
+    fields["battery_charging"] = None
+    fields["do_not_track"] = parse_bool(persona.get("do_not_track"))
+    return fields
 
 
 _PLATFORM_FOR_OS = {"windows": "Win32", "macos": "MacIntel",
@@ -300,8 +375,33 @@ def build_config(persona):
     is_chrome = "Chrome/" in user_agent
     languages = derive_languages(fp)
     dpr = fp.get("device_pixel_ratio")
-    if dpr is None:
+    if dpr is None or isinstance(dpr, bool):
         dpr = _DPR_BY_SCREEN.get((os_name, width, height), 1)
+    try:
+        dpr = float(dpr)
+    except (TypeError, ValueError):
+        dpr = 1
+    _allowed_dpr = (1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 3)
+    dpr = min(_allowed_dpr, key=lambda a: abs(a - dpr)) \
+        if 0.5 <= dpr <= 3 else 1
+    if float(dpr).is_integer():
+        dpr = int(dpr)
+    color_depth = fp.get("color_depth")
+    if color_depth not in (24, 30):
+        color_depth = 24
+    if color_depth == 30 and os_name != "macos":
+        color_depth = 24
+    if os_name == "macos" and dpr == 2 and color_depth == 24:
+        color_depth = 30  # retina mac presents 30 (F17)
+    cores = fp.get("hardware_concurrency")
+    if isinstance(cores, bool):
+        cores = 8
+    elif not isinstance(cores, int):
+        try:
+            cores = int(cores)
+        except (TypeError, ValueError):
+            cores = 8
+    cores = max(2, min(32, cores))
     # Display language (E4 wiring): effective copies carry
     # _display_locale (None = Real, leave host Intl alone); a raw
     # persona derives it from display_lang_mode the same way.
@@ -343,9 +443,9 @@ def build_config(persona):
         "language": languages[0],
         "languages": languages,
         "displayLocale": display_locale,
-        "hardwareConcurrency": int(fp.get("hardware_concurrency") or 8),
+        "hardwareConcurrency": cores,
         "deviceMemory": _device_memory(fp),
-        "doNotTrack": bool(fp.get("do_not_track")),
+        "doNotTrack": parse_bool(fp.get("do_not_track")),
         "screenWidth": width,
         "screenHeight": height,
         "availWidth": width,
@@ -353,8 +453,8 @@ def build_config(persona):
         "availTop": _AVAIL_HEIGHT_TRIM.get(os_name, 0)
                     if os_name == "macos" else 0,
         "availLeft": 0,
-        "colorDepth": int(fp.get("color_depth") or 24),
-        "pixelDepth": int(fp.get("color_depth") or 24),
+        "colorDepth": color_depth,
+        "pixelDepth": color_depth,
         "devicePixelRatio": dpr,
         # Architecture derives from the PRESENTED renderer (M1).
         "userAgentData": derive_user_agent_data(
@@ -385,7 +485,7 @@ def build_config(persona):
         # Persona font list for FontFaceSet.check (A4): the check
         # surface presents the persona list; glyph rendering remains
         # host fonts (labelled in the dashboard).
-        "fonts": [str(f) for f in (fp.get("fonts") or [])],
+        "fonts": _presented_fonts(fp, os_name),
         "noiseCanvas": _noise(fp, "noise_canvas", True),
         "noiseWebgl": _noise(fp, "noise_webgl", False),
         "noiseAudio": _noise(fp, "noise_audio", False),
@@ -439,26 +539,63 @@ def build_worker_prelude(persona, config=None):
         "displayLocale": cfg["displayLocale"],
         "fonts": cfg["fonts"],
         "userAgentData": cfg["userAgentData"],
+        "webglVendor": cfg["webglVendor"],
+        "webglRenderer": cfg["webglRenderer"],
+        "noiseCanvas": cfg["noiseCanvas"],
+        "canvasSeedInt": cfg["canvasSeedInt"],
+        "identityHash": hashlib.sha256(
+            (cfg["userAgent"] + "|" + cfg["webglRenderer"] + "|"
+             + ",".join(cfg["languages"]) + "|"
+             + str(cfg["canvasSeedInt"])).encode()).hexdigest()[:16],
         "workerUrl": WORKER_URL_PLACEHOLDER,
     }
     return (
         "(function(){'use strict';"
-        "if(self[Symbol.for('ad.identity')])return;"
-        "try{Object.defineProperty(self,Symbol.for('ad.identity'),"
-        "{value:1});}catch(e){}"
         "var cfg=" + json.dumps(values) + ";"
+        "try{var _syms=Object.getOwnPropertySymbols(self);"
+        "for(var _i=0;_i<_syms.length;_i++){"
+        "if(String(_syms[_i].description||'').indexOf('ad.identity')===0"
+        "&&self[_syms[_i]]===cfg.identityHash)return;}"
+        "Object.defineProperty(self,Symbol('ad.identity'),"
+        "{value:cfg.identityHash});}catch(e){}"
         # Native-shaped toString for our getters/functions.
         "var nativeFns=new WeakSet();"
+        # Proxy, not a plain function (F13): native toString has
+        # no prototype own property and descriptor keys length,name.
         "try{var origToString=Function.prototype.toString;"
-        "var wrappedToString=function(){"
-        "if(nativeFns.has(this)){"
-        "return 'function '+(this.name||'')+'() { [native code] }';}"
-        "return origToString.call(this);};"
-        "nativeFns.add(wrappedToString);"
+        "var toStringProxy=new Proxy(origToString,{"
+        "apply:function(target,ctx){"
+        "if(nativeFns.has(ctx)){"
+        "return 'function '+(ctx.name||'')+'() { [native code] }';}"
+        "return origToString.call(ctx);},"
+        "setPrototypeOf:function(target,newProto){"
+        "var node=newProto;var seen=new Set();"
+        "while(node){if(node===target||seen.has(node)){"
+        "throw new TypeError('Cyclic __proto__ value');}"
+        "seen.add(node);node=Object.getPrototypeOf(node);}"
+        "return Reflect.setPrototypeOf(target,newProto);}});"
         "Object.defineProperty(Function.prototype,'toString',"
-        "{value:wrappedToString,writable:true,configurable:true});"
+        "{value:toStringProxy,writable:true,configurable:true});"
         "}catch(e){}"
-        "function getter(v,name){var g=function(){return v;};"
+        "function getter(v,name,orig){"
+        "var check=function(ctx){"
+        "if(ctx!==navigator&&!(typeof WorkerNavigator!=='undefined'"
+        "&&ctx instanceof WorkerNavigator)"
+        "&&!(typeof NavigatorUAData!=='undefined'"
+        "&&ctx instanceof NavigatorUAData)"
+        "&&!(navigator.userAgentData&&ctx===navigator.userAgentData)"
+        "&&!(self.location&&ctx===self.location)){"
+        "throw new TypeError('Illegal invocation');}};"
+        "if(orig){var proxy;proxy=new Proxy(orig,{"
+        "apply:function(target,ctx){check(ctx);return v;},"
+        "setPrototypeOf:function(target,newProto){"
+        "var node=newProto;var seen=new Set();"
+        "while(node){if(node===target||node===proxy||seen.has(node)){"
+        "throw new TypeError('Cyclic __proto__ value');}"
+        "seen.add(node);node=Object.getPrototypeOf(node);}"
+        "return Reflect.setPrototypeOf(target,newProto);}});"
+        "nativeFns.add(proxy);return proxy;}"
+        "var g=function(){check(this);return v;};"
         "try{Object.defineProperty(g,'name',"
         "{value:name?('get '+name):''});}catch(e){}"
         "nativeFns.add(g);return g;}"
@@ -473,7 +610,9 @@ def build_worker_prelude(persona, config=None):
         "if(cfg.doNotTrack&&'doNotTrack' in navigator){"
         "nav.doNotTrack=cfg.doNotTrack;}"
         "Object.keys(nav).forEach(function(k){"
-        "try{Object.defineProperty(proto,k,{get:getter(nav[k],k),"
+        "try{var d=Object.getOwnPropertyDescriptor(proto,k);"
+        "Object.defineProperty(proto,k,"
+        "{get:getter(nav[k],k,d&&d.get),"
         "enumerable:true,configurable:true});}catch(e){}});"
         "}catch(e){}"
         # Client Hints: brands/mobile/platform + high-entropy pin.
@@ -484,8 +623,9 @@ def build_worker_prelude(persona, config=None):
         "return Object.freeze({brand:b.brand,version:b.version});}));"
         "[['brands',brands],['mobile',uad.mobile],"
         "['platform',uad.platform]].forEach(function(pair){"
-        "try{Object.defineProperty(uproto,pair[0],"
-        "{get:getter(pair[1],pair[0]),enumerable:true,"
+        "try{var d=Object.getOwnPropertyDescriptor(uproto,pair[0]);"
+        "Object.defineProperty(uproto,pair[0],"
+        "{get:getter(pair[1],pair[0],d&&d.get),enumerable:true,"
         "configurable:true});"
         "}catch(e){}});"
         "var origGHEV=uproto.getHighEntropyValues;"
@@ -503,42 +643,99 @@ def build_worker_prelude(persona, config=None):
         "Object.defineProperty(uproto,'getHighEntropyValues',"
         "{value:ghev,writable:true,configurable:true});"
         "}}catch(e){}"
-        # Intl: default locale for every constructor + resolved
-        # locale/timezone pins.
-        "try{if(cfg.displayLocale){"
+        # Intl: pin ONLY omitted locale/timezone (F16: explicit
+        # Intl.DateTimeFormat('fr-FR',{timeZone:'UTC'}) must keep
+        # fr-FR/UTC in resolvedOptions and formatting).
+        "try{var intlFlags=new WeakMap();"
         "['DateTimeFormat','NumberFormat','Collator','PluralRules',"
         "'RelativeTimeFormat','ListFormat','DisplayNames',"
         "'Segmenter'].forEach(function(name){"
         "var Orig=Intl[name];if(!Orig)return;"
         "var Wrapped=function(locales,options){"
-        "if(locales===undefined||locales===null){"
+        "var defaultedLocale=(locales===undefined||locales===null);"
+        "if(defaultedLocale&&cfg.displayLocale){"
         "locales=cfg.displayLocale;}"
-        "return new Orig(locales,options);};"
+        "var inst=new Orig(locales,options);"
+        "intlFlags.set(inst,{locale:defaultedLocale,"
+        "tz:!(options&&options.timeZone)});"
+        "return inst;};"
         "Wrapped.prototype=Orig.prototype;"
         "if(Orig.supportedLocalesOf){"
         "Wrapped.supportedLocalesOf="
         "Orig.supportedLocalesOf.bind(Orig);}"
         "nativeFns.add(Wrapped);"
         "try{Object.defineProperty(Intl,name,"
-        "{value:Wrapped,writable:true,configurable:true});}"
-        "catch(e){}});}}catch(e){}"
-        "try{['DateTimeFormat','NumberFormat'].forEach(function(n){"
+        "{value:Wrapped,writable:true,configurable:true});"
+        "}catch(e){}});"
+        "['DateTimeFormat','NumberFormat'].forEach(function(n){"
         "var orig=Intl[n].prototype.resolvedOptions;"
         "var ro=function(){var o=orig.call(this);"
-        "if(cfg.displayLocale){o.locale=cfg.displayLocale;}"
-        "if(n==='DateTimeFormat'&&cfg.timezone){"
+        "var f=intlFlags.get(this);"
+        "if(f&&f.locale&&cfg.displayLocale){"
+        "o.locale=cfg.displayLocale;}"
+        "if(f&&f.tz&&n==='DateTimeFormat'&&cfg.timezone){"
         "o.timeZone=cfg.timezone;}"
         "return o;};nativeFns.add(ro);"
         "Object.defineProperty(Intl[n].prototype,'resolvedOptions',"
-        "{value:ro,writable:true,configurable:true});});}catch(e){}"
+        "{value:ro,writable:true,configurable:true});});"
+        "}catch(e){}"
+        # Worker WebGL (F12): OffscreenCanvas contexts leaked host
+        # SwiftShader while main tab was spoofed. Pin unmasked
+        # vendor/renderer + caps on both WebGL prototypes.
+        "try{if(cfg.webglRenderer){"
+        "[self.WebGLRenderingContext,self.WebGL2RenderingContext]"
+        ".forEach(function(Ctor){"
+        "if(!Ctor||!Ctor.prototype.getParameter)return;"
+        "var origGP=Ctor.prototype.getParameter;"
+        "var gp=function(param){"
+        "if(!(this instanceof Ctor)){"
+        "throw new TypeError('Illegal invocation');}"
+        "if(param===37445)return cfg.webglVendor;"
+        "if(param===37446)return cfg.webglRenderer;"
+        "if(param===0x0D33||param===0x851C||param===0x84E8){"
+        "var nat=origGP.call(this,param);"
+        "return Math.max(nat||0,16384);}"
+        "if(param===0x0D3A)return new Int32Array([16384,16384]);"
+        "return origGP.call(this,param);};"
+        "nativeFns.add(gp);"
+        "Object.defineProperty(Ctor.prototype,'getParameter',"
+        "{value:gp,writable:true,configurable:true});});"
+        "}}catch(e){}"
+        # Worker canvas noise parity scheme (matches identity.js).
+        "try{if(cfg.noiseCanvas&&self.OffscreenCanvasRenderingContext2D){"
+        "var seed=cfg.canvasSeedInt>>>0;"
+        "var proto2=self.OffscreenCanvasRenderingContext2D.prototype;"
+        "var origGID=proto2.getImageData;"
+        "var gid=function(){"
+        "var img=origGID.apply(this,arguments);"
+        "try{var sx=Math.max(0,Math.floor(arguments[0]||0));"
+        "var sy=Math.max(0,Math.floor(arguments[1]||0));"
+        "var fw=this.canvas?this.canvas.width:img.width;"
+        "var data=img.data;"
+        "for(var y=0;y<img.height;y++){"
+        "for(var x=0;x<img.width;x++){"
+        "var pp=(sy+y)*fw+(sx+x);"
+        "var h=(Math.imul(pp+1,2654435761)^seed)>>>0;"
+        "if(h%997>=3)continue;"
+        "var i=(y*img.width+x)*4+((h>>>8)%3);"
+        "var want=(h>>>16)&1;"
+        "if((data[i]&1)!==want){"
+        "data[i]+=data[i]<255?1:-1;}}}}catch(e){}"
+        "return img;};"
+        "nativeFns.add(gid);"
+        "Object.defineProperty(proto2,'getImageData',"
+        "{value:gid,writable:true,configurable:true});"
+        "}}catch(e){}"
         # Blob-wrap path only: present the original URL and resolve
         # relative importScripts against it. On the CDP path
         # workerUrl stays the placeholder and this is inert.
         "try{if(cfg.workerUrl&&cfg.workerUrl.indexOf('__AD_')!==0){"
         "var wurl=cfg.workerUrl;"
         "try{var lproto=Object.getPrototypeOf(self.location);"
+        "var hd=Object.getOwnPropertyDescriptor(lproto,'href');"
         "Object.defineProperty(lproto,'href',"
-        "{get:getter(wurl),enumerable:true,configurable:true});"
+        "{get:getter(wurl,'href',hd&&hd.get),enumerable:true,"
+        "configurable:true});"
         "var u=new URL(wurl);"
         "[['origin',u.origin],['protocol',u.protocol],"
         "['host',u.host],['hostname',u.hostname],['port',u.port],"

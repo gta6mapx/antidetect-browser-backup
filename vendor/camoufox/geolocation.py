@@ -213,9 +213,11 @@ def download_mmdb(
                                 raise ValueError("No .mmdb file found in archive")
                             write_atomic(mmdb_path, mmdb_files[0].read_bytes())
                     else:
+                        # Lane4 F14: atomic replace — truncating the
+                        # live MMDB in place let a concurrent launch
+                        # read a partial DB and re-download inline.
                         tmp.seek(0)
-                        with open(mmdb_path, 'wb') as dst:
-                            shutil.copyfileobj(tmp, dst)
+                        write_atomic(mmdb_path, tmp.read())
                 # The mtime is when we last checked, which needs_update() throttles on
                 os.utime(mmdb_path)
                 break

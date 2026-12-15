@@ -256,6 +256,25 @@ def repair_and_persist(persona, engine=None):
     changed-fields dict.
     """
     changed = repair_persona_coherence(persona, engine)
+    # Lane3 wiring: stored-persona identity repair (WebGL pair,
+    # touch, fonts, color_depth, DPR, device_memory, canvas_seed).
+    try:
+        from src.fingerprints.repair import repair_identity_fields
+        identity = repair_identity_fields(
+            dict(persona, engine=engine or persona.get("engine")))
+        for key, value in identity.items():
+            if persona.get(key) != value:
+                persona[key] = value
+                changed[key] = value
+    except Exception as exc:
+        _log.warning("[UA] identity repair failed for %r: %s",
+                     persona.get("name"), exc)
+    try:
+        from src.fingerprint.client_hints import ensure_canvas_seed
+        if ensure_canvas_seed(persona):
+            changed["canvas_seed"] = persona["canvas_seed"]
+    except Exception:
+        pass
     if not changed:
         return changed
     name = persona.get("name") if isinstance(persona, dict) else None
@@ -520,6 +539,12 @@ MODE_FIELD_SCOPES = {
     "display_locale": "applied on Chromium when display language "
                       "is Custom (Intl/display locale); Camoufox UI "
                       "language follows the language locale",
+    "dns_mode": "applied: auto/doh resolves hostnames via a "
+                "country-matched DoH provider through the proxy "
+                "inside the local relay (upstream resolver never "
+                "sees visited hostnames; fail-closed); proxy keeps "
+                "the proxy provider's resolver; no proxy = no "
+                "interception",
     "random_fingerprint": "applied: a fresh fingerprint is drawn "
                           "in memory on each launch (stored profile, "
                           "cookies and logins untouched); the "
@@ -579,44 +604,22 @@ def _generate_persona(name, os_name, proxy, overrides, generator="high_entropy",
             return persona
         except Exception:
             pass  # fall through to the safe fallback below
-    fb = _FALLBACK_FINGERPRINTS[os_name]
-    # UA templated from the installed binary (never the stale
-    # placeholder in _FALLBACK_FINGERPRINTS), touch forced 0.
+    # Lane3 wiring: fallback_persona() carries engine + engine-form
+    # WebGL pair (the inline dict carried a Chrome-form pair for
+    # Camoufox and no engine key). UA re-templated from installed
+    # binary so the fallback never hard-blocks on version.
+    from src.fingerprints.generator import fallback_persona
+    persona = fallback_persona(name, os=os_name, engine=engine)
     if engine == "patchright":
         from src.fingerprints.generator import chrome_user_agent
-        user_agent = chrome_user_agent(os_name)
+        persona["user_agent"] = chrome_user_agent(os_name)
     else:
         from src.fingerprints.generator import firefox_user_agent
-        user_agent = firefox_user_agent(os_name)
-    # Engine-format GPU for the fallback (Phase 2 / A5): Chrome
-    # presents ANGLE strings; the table above is Firefox-format.
-    if engine == "patchright":
-        from src.fingerprints.generator import _WEBGL_POOLS_CHROMIUM
-        fb_vendor, fb_renderer = _WEBGL_POOLS_CHROMIUM[os_name][0]
-    else:
-        fb_vendor, fb_renderer = fb["webgl_vendor"], fb["webgl_renderer"]
-    persona = {
-        "name": name,
-        "os": os_name,
-        "user_agent": user_agent,
-        "platform": fb["platform"],
-        "viewport": _viewport_for(fb["screen"]["width"],
-                                  fb["screen"]["height"]),
-        "screen": {"width": fb["screen"]["width"],
-                   "height": fb["screen"]["height"]},
-        "timezone": _DEFAULT_TIMEZONES[os_name],
-        "locale": "en-US",
-        "geolocation": None,
-        "webgl_vendor": fb_vendor,
-        "webgl_renderer": fb_renderer,
-        "fonts": list(fb["fonts"]),
-        "hardware_concurrency": fb["hardware_concurrency"],
-        "device_memory": fb["device_memory"],
-        "touch_points": 0,
-        "color_depth": 24,
-        "proxy": proxy,
-        "canvas_seed": secrets.token_hex(8),
-    }
+        persona["user_agent"] = firefox_user_agent(os_name)
+    persona["proxy"] = proxy
+    persona["geolocation"] = None
+    persona["locale"] = "en-US"
+    persona["timezone"] = _DEFAULT_TIMEZONES[os_name]
     persona.update(overrides)
     return persona
 
@@ -882,6 +885,31 @@ class ProfileManager:
         return (os.path.dirname(os.path.abspath(self.db_path))
                 == os.path.abspath(_paths.data_dir()))
 
+    def _assert_not_locked(self, name, action,
+                           allow_own_rollback=False):
+        """Refuse ``action`` while a non-stale lock holds ``name``.
+
+        L6-01: permanent delete checked the lock (L10) but soft
+        delete + trash-recreate purge did not, so trash+recreate
+        rmtree'd a RUNNING profile's live session + TOTP. Every
+        destructive/trashing path goes through here now.
+        """
+        if not self._owns_profile_dirs():
+            return
+        try:
+            from src.profiles.locks import lock_is_stale, read_lock
+            info = read_lock(name)
+        except Exception:
+            info = None
+        if info and not lock_is_stale(info):
+            if allow_own_rollback and info.get("pid") == os.getpid() \
+                    and str(info.get("owner") or "").startswith(
+                        ("restore", "backup", "mutation")):
+                return
+            raise ValueError(
+                "profile '%s' is in use (%s); stop it before %s"
+                % (name, info.get("owner") or "locked", action))
+
     def _purge_profile_data(self, name):
         """Remove ONE profile's on-disk + name-keyed data (Phase 1/C1).
 
@@ -960,6 +988,9 @@ class ProfileManager:
                     "'%s' (names differing only by case share one "
                     "session dir on Windows)" % (name, row["name"]))
         if trashed_exact:
+            # L6-01: never purge a trashed name a live browser
+            # still holds (trash+recreate bypassed the L10 check).
+            self._assert_not_locked(name, "recreating the name")
             # Free the name completely: row + dir + tags + TOTP.
             self._purge_profile_data(name)
             with self._connect() as conn:
@@ -1148,6 +1179,11 @@ class ProfileManager:
                 overrides[key] = _validate_column_value(key, overrides[key])
         persona = _generate_persona(name, os, proxy, overrides,
                                     generator=generator, engine=engine)
+        try:
+            from src.fingerprint.client_hints import ensure_canvas_seed
+            ensure_canvas_seed(persona)
+        except Exception:
+            pass
         _coerce_ua_coherence(persona, engine)
         _coerce_webgl_coherence(persona, engine)
         persona["client_tag"] = client_tag
@@ -1275,23 +1311,8 @@ class ProfileManager:
             # L10: never rmtree a running profile's dir under the
             # browser, whoever calls. Our own restore/backup lock
             # (rollback path, same process) is the only exception.
-            if self._owns_profile_dirs():
-                try:
-                    from src.profiles.locks import (
-                        lock_is_stale, read_lock)
-                    info = read_lock(name)
-                except Exception:
-                    info = None
-                if info and not lock_is_stale(info):
-                    own_rollback = (
-                        info.get("pid") == os.getpid()
-                        and str(info.get("owner") or "").startswith(
-                            ("restore", "backup")))
-                    if not own_rollback:
-                        raise ValueError(
-                            "profile '%s' is in use (%s); stop it "
-                            "before permanent delete"
-                            % (name, info.get("owner") or "locked"))
+            self._assert_not_locked(
+                name, "permanent delete", allow_own_rollback=True)
             with self._connect() as conn:
                 exists = conn.execute(
                     "SELECT 1 FROM profiles WHERE name = ?",
@@ -1303,6 +1324,9 @@ class ProfileManager:
                 cursor = conn.execute(
                     "DELETE FROM profiles WHERE name = ?", (name,))
             return cursor.rowcount > 0
+        # L6-01: trashing a running profile armed the recreate
+        # purge under its live session. Refuse while locked.
+        self._assert_not_locked(name, "deleting it")
         with self._connect() as conn:
             cursor = conn.execute(
                 "UPDATE profiles SET deleted_at = ?"
@@ -1344,6 +1368,10 @@ class ProfileManager:
         purge let a recreated name inherit all three.
         """
         import time
+        if older_than_days is None or older_than_days < 0:
+            # L6-23: a negative window put the cutoff in the
+            # future and purged ALL trash, incl. just-trashed.
+            raise ValueError("older_than_days must be >= 0")
         cutoff = time.time() - older_than_days * 86400
         with self._connect() as conn:
             names = [r["name"] for r in conn.execute(
@@ -1533,18 +1561,26 @@ class ProfileManager:
                 blob_row = conn.execute(
                     "SELECT fingerprint_json FROM profiles "
                     "WHERE name = ?", (name,)).fetchone()
-                blob = {}
+                blob = None
                 try:
                     blob = json.loads(blob_row["fingerprint_json"]) \
-                        if blob_row else {}
+                        if blob_row else None
                 except ValueError:
-                    blob = {}
+                    blob = None
                 if isinstance(blob, dict):
                     blob["name"] = new_name
-                conn.execute(
-                    "UPDATE profiles SET name = ?, "
-                    "fingerprint_json = ? WHERE name = ?",
-                    (new_name, json.dumps(blob), name))
+                    conn.execute(
+                        "UPDATE profiles SET name = ?, "
+                        "fingerprint_json = ? WHERE name = ?",
+                        (new_name, json.dumps(blob), name))
+                else:
+                    # L6-04: unreadable blob — move only the PK
+                    # (which overlays name on read); the raw blob
+                    # bytes stay untouched for later recovery,
+                    # never replaced by {"name": new}.
+                    conn.execute(
+                        "UPDATE profiles SET name = ? WHERE name = ?",
+                        (new_name, name))
                 conn.execute(
                     "UPDATE profile_tags SET profile_name = ? "
                     "WHERE profile_name = ?", (new_name, name))
@@ -1720,6 +1756,13 @@ class ProfileManager:
         if not name or not name.strip():
             raise ValueError("group name must be a non-empty string")
         name = name.strip()
+        # L6-24: case-variant groups ('grp'/'Grp') split
+        # assignment/filtering; profile names already casefold.
+        with self._connect() as conn:
+            for row in conn.execute("SELECT name FROM groups"):
+                if row["name"].casefold() == name.casefold():
+                    raise ValueError(
+                        "group '%s' already exists" % row["name"])
         try:
             with self._connect() as conn:
                 conn.execute(
@@ -1774,11 +1817,15 @@ class ProfileManager:
         """Assign a profile to a group (None to ungroup)."""
         if group_name is not None:
             with self._connect() as conn:
-                exists = conn.execute(
-                    "SELECT 1 FROM groups WHERE name = ?", (group_name,)
-                ).fetchone()
-            if not exists:
+                rows = conn.execute(
+                    "SELECT name FROM groups").fetchall()
+            canonical = next(
+                (r["name"] for r in rows
+                 if r["name"].casefold() == str(group_name).casefold()),
+                None)
+            if canonical is None:
                 raise ValueError("group '%s' not found" % group_name)
+            group_name = canonical
         _persona = self.get(profile_name)
         if _persona.get("deleted_at") is not None:
             raise ValueError(

@@ -24,13 +24,37 @@ _EXTRACT_JS = """
 () => {
   const out = {inputs: [], selects: [], textareas: [], buttons: [],
                links: [], editables: []};
-  function selectorFor(el) {
-    if (el.id) return '#' + CSS.escape(el.id);
+  function attrVal(v) {
+    // Escape for a double-quoted CSS attribute value (lane8 L5:
+    // quotes in name/aria/testid broke the generated selector).
+    return String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  }
+  function unique(sel, root) {
+    try { return root.querySelectorAll(sel).length === 1; }
+    catch (e) { return false; }
+  }
+  function selectorFor(el, root) {
+    root = root || document;
+    if (el.id) {
+      const sel = '#' + CSS.escape(el.id);
+      if (unique(sel, root)) return sel;
+    }
     const testid = el.getAttribute('data-testid');
-    if (testid) return '[data-testid="' + testid + '"]';
-    if (el.name) return el.tagName.toLowerCase() + '[name="' + el.name + '"]';
+    if (testid) {
+      const sel = '[data-testid="' + attrVal(testid) + '"]';
+      if (unique(sel, root)) return sel;
+    }
+    if (el.name) {
+      const sel = el.tagName.toLowerCase()
+                  + '[name="' + attrVal(el.name) + '"]';
+      if (unique(sel, root)) return sel;
+    }
     const aria = el.getAttribute('aria-label');
-    if (aria) return el.tagName.toLowerCase() + '[aria-label="' + aria + '"]';
+    if (aria) {
+      const sel = el.tagName.toLowerCase()
+                  + '[aria-label="' + attrVal(aria) + '"]';
+      if (unique(sel, root)) return sel;
+    }
     const parts = [];
     let node = el;
     while (node && node.nodeType === 1 && parts.length < 5) {
@@ -52,52 +76,52 @@ _EXTRACT_JS = """
     const style = getComputedStyle(el);
     return style.visibility !== 'hidden' && style.display !== 'none';
   }
-  function base(el) {
+  function base(el, root) {
     return {
       name: el.getAttribute('name'),
       id: el.getAttribute('id'),
       class: el.getAttribute('class'),
-      selector: selectorFor(el),
+      selector: selectorFor(el, root),
       visible: visible(el),
     };
   }
   function walk(root) {
     root.querySelectorAll('input').forEach(el => {
-      const item = Object.assign(base(el), {
+      const item = Object.assign(base(el, root), {
         type: el.getAttribute('type') || 'text',
         placeholder: el.getAttribute('placeholder'),
         value_present: Boolean(el.value),
       });
       out.inputs.push(item);
       if ((el.getAttribute('type') || '').toLowerCase() === 'submit') {
-        out.buttons.push(Object.assign(base(el), {
+        out.buttons.push(Object.assign(base(el, root), {
           text: (el.value || '').trim(), type: 'submit'}));
       }
     });
     root.querySelectorAll('select').forEach(el => {
-      out.selects.push(Object.assign(base(el), {
+      out.selects.push(Object.assign(base(el, root), {
         options: Array.from(el.options).map(o => ({
           value: o.value, text: o.textContent.trim()})),
       }));
     });
     root.querySelectorAll('textarea').forEach(el => {
-      out.textareas.push(Object.assign(base(el), {
+      out.textareas.push(Object.assign(base(el, root), {
         placeholder: el.getAttribute('placeholder'),
         value_present: Boolean(el.value)}));
     });
     root.querySelectorAll('button').forEach(el => {
-      out.buttons.push(Object.assign(base(el), {
+      out.buttons.push(Object.assign(base(el, root), {
         text: (el.textContent || '').trim(),
         type: el.getAttribute('type')}));
     });
     root.querySelectorAll('a[href]').forEach(el => {
-      out.links.push(Object.assign(base(el), {
+      out.links.push(Object.assign(base(el, root), {
         text: (el.textContent || '').trim(),
         href: el.getAttribute('href')}));
     });
     root.querySelectorAll('[contenteditable="true"], [contenteditable=""]')
       .forEach(el => {
-        out.editables.push(Object.assign(base(el), {
+        out.editables.push(Object.assign(base(el, root), {
           text_present: Boolean((el.textContent || '').trim())}));
       });
     root.querySelectorAll('*').forEach(el => {
@@ -113,11 +137,18 @@ _KEYS = ("inputs", "selects", "textareas", "buttons", "links",
          "editables")
 
 
+def _css_escape_ident(value):
+    import re as _re
+    return _re.sub(r"([^a-zA-Z0-9_-])", r"\\\1", str(value))
+
+
 def _selector_from_attrs(tag, attrs):
     if attrs.get("id"):
-        return "#%s" % attrs["id"]
+        return "#%s" % _css_escape_ident(attrs["id"])
     if attrs.get("name"):
-        return '%s[name="%s"]' % (tag, attrs["name"])
+        return '%s[name="%s"]' % (
+            tag, str(attrs["name"]).replace("\\", "\\\\")
+            .replace('"', '\\"'))
     return tag
 
 
@@ -248,7 +279,7 @@ def inspect_page(page):
                           if fr != page.main_frame]
             except Exception:
                 frames = []
-            for frame in frames:
+            for frame_idx, frame in enumerate(frames):
                 try:
                     sub = frame.evaluate(_EXTRACT_JS)
                 except Exception:
@@ -262,6 +293,11 @@ def inspect_page(page):
                             item["frame_url"] = frame.url
                         except Exception:
                             item["frame_url"] = ""
+                        # Selector is frame-local; the RPA engine
+                        # resolves it across frames (resolve_frame),
+                        # but say so explicitly (lane8 L5).
+                        item["in_frame"] = True
+                        item["frame_index"] = frame_idx
                         result[key].append(item)
     except Exception:
         result = None
@@ -303,7 +339,6 @@ def inspect_url(profile_name, url, login_steps=None, headless=True,
     an inspection of the wrong page (F7/M8).
     """
     from src.profiles.manager import ProfileManager
-    from src.browser.launcher import launch_profile
 
     try:
         persona = ProfileManager(db_path).get(profile_name)
@@ -316,7 +351,13 @@ def inspect_url(profile_name, url, login_steps=None, headless=True,
         engine=persona.get("engine") or "camoufox")
     launched = None
     try:
-        launched = launch_profile(persona, headless=headless)
+        # Persona's own engine (lane8 L5: Patchright profiles used
+        # to inspect through Camoufox).
+        from src.engines import get_engine
+        launched = get_engine(
+            persona.get("engine") or "camoufox").launch_profile(
+                dict(persona, _profile_lock=profile_lock),
+                headless=headless)
         page = launched.page
         if login_steps:
             from src.rpa import engine
@@ -325,21 +366,37 @@ def inspect_url(profile_name, url, login_steps=None, headless=True,
                                            "inspect")
             except Exception as exc:
                 raise RuntimeError("login steps failed: %s" % exc)
-        if inspection_steps:
-            run_inspection_steps(page, inspection_steps)
-        page.goto(url)
+        # Navigate FIRST, then inspection steps reach the element
+        # (they used to run before goto, which navigated away).
+        try:
+            resp = page.goto(url)
+        except Exception as exc:
+            raise RuntimeError("inspection navigation failed: %s" % exc)
+        status = getattr(resp, "status", None)
+        if isinstance(status, int) and status >= 400:
+            raise RuntimeError(
+                "inspection navigation to %s returned HTTP %s"
+                % (url, status))
         try:
             page.wait_for_load_state("networkidle", timeout=15000)
         except Exception:
             pass
+        if str(getattr(page, "url", "")).strip().lower() in (
+                "", "about:blank") and str(url).strip().lower() \
+                != "about:blank":
+            raise RuntimeError(
+                "inspection page is blank after navigating to %s"
+                % url)
+        if inspection_steps:
+            run_inspection_steps(page, inspection_steps)
         return inspect_page(page)
     finally:
         if launched is not None:
+            from src.profiles.lifecycle import close_and_confirm
+            close_and_confirm(launched, lock=profile_lock,
+                              label="inspector '%s'" % profile_name)
+        else:
             try:
-                launched.close()
+                profile_lock.release()
             except Exception:
                 pass
-        try:
-            profile_lock.release()
-        except Exception:
-            pass

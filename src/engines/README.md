@@ -46,7 +46,7 @@ Dispatch with :func:`src.engines.get_engine` — never hard-code an engine.
   Chromium (mirroring the Firefox UA auto-match), with platform values
   (`Win32` / `MacIntel` / `Linux x86_64`) consistent with the OS.
 - `src.fingerprints.validator.validate(profile)` dispatches on
-  `profile["engine"]`: the 23 Firefox checks for camoufox profiles, a
+  `profile["engine"]`: the 27 Firefox checks for camoufox profiles, a
   Chromium-appropriate subset (Chrome UA + installed-major match,
   platform↔OS, generic webdriver-false) for patchright profiles.
 

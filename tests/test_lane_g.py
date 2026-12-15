@@ -430,7 +430,7 @@ def test_drive_check_fingerprint_action():
     try:
         r = session.execute({"action": "check_fingerprint"})
         assert r["ok"] and r["status"] == "ok"
-        assert r["probe_tab"] == "background"
+        assert r["probe_tab"] == "background-https"
         assert {i["check"] for i in r["items"]} >= {
             "webrtc", "touch", "timezone", "user_agent"}
     finally:

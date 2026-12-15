@@ -36,7 +36,6 @@ import src._vendor  # noqa: F401  (must stay first: keeps vendored deps importab
 
 import json
 import os
-import time
 
 from src.cookies.manager import SESSION_COOKIE_TTL_SECONDS  # noqa: F401
 from src.cookies.manager import apply_storage_state
@@ -49,35 +48,14 @@ from src.profiles.manager import ProfileManager
 #: here for existing importers.)
 
 
-def _playwright_cookies(cookies):
-    """Prepare storage-state cookies for ``context.add_cookies``.
-
-    Returns ``(ready, made_persistent)``. Cookies lacking both a domain
-    and a URL are dropped (Playwright would reject them). Session
-    cookies get a 30-day expiry — see the module docstring.
-    """
-    ready, made_persistent = [], 0
-    deadline = int(time.time()) + SESSION_COOKIE_TTL_SECONDS
-    for cookie in cookies:
-        c = dict(cookie)
-        if not c.get("domain") and not c.get("url"):
-            continue
-        expires = c.get("expires")
-        if expires is None or (isinstance(expires, (int, float))
-                               and expires <= 0):
-            c["expires"] = deadline
-            made_persistent += 1
-        ready.append(c)
-    return ready, made_persistent
-
-
 def _set_startup_urls(profile_manager, name, urls):
     """Persist ``startup_urls`` through the manager (M8: direct SQL
     bypassed validation and trash rules)."""
     profile_manager.update(name, startup_urls=list(urls))
 
 
-def _apply_storage_state(context, storage_state, engine_name="patchright"):
+def _apply_storage_state(context, storage_state, engine_name="patchright",
+                         profile_name=None):
     """Apply cookies + localStorage (+ IndexedDB) to an open context.
 
     Delegates to the cookie lane's
@@ -92,7 +70,7 @@ def _apply_storage_state(context, storage_state, engine_name="patchright"):
     return apply_storage_state(
         context, storage_state.get("cookies") or [],
         storage_state.get("origins") or [], engine_name=engine_name,
-        clear=False, allow_navigation=True)
+        clear=False, allow_navigation=True, profile_name=profile_name)
 
 
 def _apply_to_persona(pkg, pm, persona, headless=True) -> dict:
@@ -106,9 +84,9 @@ def _apply_to_persona(pkg, pm, persona, headless=True) -> dict:
             "profile '%s' is in trash; restore it before applying "
             "a session" % persona["name"])
     tab_urls = [t["url"] for t in pkg["tabs"]]
-    if tab_urls:
-        _set_startup_urls(pm, persona["name"], tab_urls)
-        persona["startup_urls"] = tab_urls
+    # L6-12: startup_urls are recorded only AFTER a successful
+    # apply — overwriting them before lock/launch meant a failed
+    # apply-to-existing kept the new tabs and lost the old ones.
     engine_name = persona.get("engine") or "patchright"
     engine = get_engine(engine_name)
     # Session launches hold the profile lock (C10).
@@ -117,16 +95,23 @@ def _apply_to_persona(pkg, pm, persona, headless=True) -> dict:
         lock = acquire_profile_lock(persona["name"], owner="migrate")
     except ProfileLockedError as exc:
         raise ValueError(str(exc))
+    launched = None
     try:
-        launched = engine.launch_profile(persona, headless=headless)
-        try:
-            summary = _apply_storage_state(launched.browser,
-                                           pkg["storage_state"],
-                                           engine_name=engine_name)
-        finally:
-            launched.close()
+        launched = engine.launch_profile(
+            dict(persona, _profile_lock=lock), headless=headless)
+        summary = _apply_storage_state(
+            launched.browser, pkg["storage_state"],
+            engine_name=engine_name, profile_name=persona["name"])
     finally:
-        lock.release()
+        if launched is not None:
+            from src.profiles.lifecycle import close_and_confirm
+            close_and_confirm(launched, lock=lock,
+                              label="migrate '%s'" % persona["name"])
+        else:
+            lock.release()
+    if tab_urls:
+        _set_startup_urls(pm, persona["name"], tab_urls)
+        persona["startup_urls"] = tab_urls
     notes = []
     if not pkg["storage_state"].get("origins"):
         notes.append(

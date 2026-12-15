@@ -150,6 +150,27 @@ def _origin_parts(url: str):
     return prefix, (parsed.hostname or "").lower()
 
 
+def _diurnal_visit_sec(rng, earliest_sec, latest_sec):
+    """A visit time with a human day shape (lane8 L3: uniform over
+    14 days put a third of visits in the small hours)."""
+    import datetime as _dt
+    for _ in range(20):
+        # Recent days weighted heavier than two weeks ago.
+        day_offset = int(rng.triangular(0, 14, 2))
+        hour = rng.choices(
+            range(24),
+            weights=[1, 1, 1, 1, 1, 2, 4, 8, 12, 12, 11, 11,
+                     12, 11, 11, 11, 12, 13, 14, 14, 13, 11, 7, 3])[0]
+        base = _dt.datetime.fromtimestamp(latest_sec)
+        cand = (base - _dt.timedelta(days=day_offset)).replace(
+            hour=hour, minute=rng.randint(0, 59),
+            second=rng.randint(0, 59), microsecond=0)
+        ts = cand.timestamp()
+        if earliest_sec <= ts <= latest_sec:
+            return ts
+    return rng.uniform(earliest_sec, latest_sec)
+
+
 def seed_firefox_history(
     profile_dir: str | Path,
     entries_count: int = 30,
@@ -158,29 +179,30 @@ def seed_firefox_history(
 ) -> int:
     """Create or populate a Firefox ``places.sqlite`` inside ``profile_dir``.
 
-    Spreads realistic visits across the previous 14 days. Firefox's real
-    profile layout keeps ``places.sqlite`` at the root of the profile dir,
-    which is exactly our Camoufox ``user_data_dir``
-    (``~/.antidetect-browser/profiles/<name>/``).
+    Spreads visits across the previous 14 days with a diurnal shape,
+    typed-flag/visit-type consistency, cross-site ``from_visit``
+    chains and session breaks, and frecency derived from the visits
+    themselves (lane8 L3). ``entries_count <= 0`` seeds nothing.
 
-    Args:
-        profile_dir: Profile directory to write ``places.sqlite`` into.
-        entries_count: How many distinct URLs to seed (5–``len(HIGH_TRUST_SITES)``).
-        niche: Category to weight selection toward (sites whose
-            category matches are chosen first, then the rest).
-        seed: Optional seed for reproducible seeding in tests.
+    Note: a fresh DB gets only the tables written here and
+    ``user_version`` is left untouched — claiming a full Firefox
+    schema version with a partial schema would be worse. First-launch
+    migration behaviour on a fresh profile remains unproven.
 
     Returns:
-        Number of distinct URLs seeded (0 on failure).
+        Number of distinct URLs seeded (0 on failure — including
+        mkdir/connect failures, which used to raise).
     """
+    if entries_count is None or int(entries_count) <= 0:
+        return 0
     rng = random.Random(seed)
     profile_dir = Path(profile_dir)
-    profile_dir.mkdir(parents=True, exist_ok=True)
-    db_path = profile_dir / "places.sqlite"
-
-    conn = sqlite3.connect(str(db_path))
-    cursor = conn.cursor()
+    conn = None
     try:
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        db_path = profile_dir / "places.sqlite"
+        conn = sqlite3.connect(str(db_path))
+        cursor = conn.cursor()
         cursor.execute(
             """
             CREATE TABLE IF NOT EXISTS moz_places(
@@ -215,6 +237,16 @@ def seed_firefox_history(
             )
             """
         )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS moz_inputhistory(
+                place_id INTEGER NOT NULL,
+                input LONGVARCHAR NOT NULL,
+                use_count INTEGER,
+                PRIMARY KEY (place_id, input)
+            )
+            """
+        )
         cursor.execute("CREATE INDEX IF NOT EXISTS moz_places_url_hashindex ON moz_places (url_hash)")
         cursor.execute("CREATE INDEX IF NOT EXISTS moz_places_reversedhostindex ON moz_places (rev_host)")
         cursor.execute("CREATE INDEX IF NOT EXISTS moz_historyvisits_placedateindex ON moz_historyvisits (place_id, visit_date)")
@@ -242,7 +274,7 @@ def seed_firefox_history(
         place_cols = {r[1] for r in cursor.execute(
             "PRAGMA table_info(moz_places)")}
 
-        sample_size = min(max(5, entries_count), len(HIGH_TRUST_SITES))
+        sample_size = min(int(entries_count), len(HIGH_TRUST_SITES))
         if niche:
             preferred = [site for site in HIGH_TRUST_SITES
                          if site[2] == str(niche).lower()]
@@ -255,30 +287,46 @@ def seed_firefox_history(
             chosen_sites = rng.sample(HIGH_TRUST_SITES, sample_size)
 
         now_sec = time.time()
-        # Latest seeded visit is at least an hour in the past; the whole
-        # visit chain is generated inside [now-14d, now-1h] (F7/H6: the
-        # old anchor+forward-spread routinely landed in the future).
         latest_sec = now_sec - 3600
         earliest_sec = now_sec - 14 * 86400
-        seeded = 0
         used_guids = {r[0] for r in cursor.execute(
             "SELECT guid FROM moz_places WHERE guid IS NOT NULL")}
 
+        # Plan every visit first so chains/sessions can cross sites
+        # in chronological order, like a real browsing session.
+        import math as _math
+        plans = []   # per-site dicts
+        all_visits = []  # (sec, plan_idx, visit_idx)
         for site_url, site_title, _category in chosen_sites:
             visit_count = rng.randint(1, 4)
-            typed = rng.choice([0, 1])
-            # Sorted unique visit times, all in the past.
+            typed = 1 if rng.random() < 0.45 else 0
             visit_secs = sorted(
-                rng.uniform(earliest_sec, latest_sec)
+                _diurnal_visit_sec(rng, earliest_sec, latest_sec)
                 for _ in range(visit_count))
             for i in range(1, len(visit_secs)):
                 if visit_secs[i] <= visit_secs[i - 1]:
-                    visit_secs[i] = min(latest_sec,
-                                         visit_secs[i - 1] + rng.uniform(60, 7200))
-            last_visit_sec = visit_secs[-1]
-            frecency = rng.randint(500, 9000)
+                    visit_secs[i] = min(
+                        latest_sec, visit_secs[i - 1]
+                        + rng.uniform(60, 7200))
+            age_days = max(0.0, (now_sec - visit_secs[-1]) / 86400)
+            frecency = int(
+                (visit_count * 700 + (600 if typed else 0))
+                * _math.exp(-age_days / 12.0)) + rng.randint(0, 120)
+            plan = {"url": site_url, "title": site_title,
+                    "typed": typed, "visit_secs": visit_secs,
+                    "frecency": max(1, frecency)}
+            plans.append(plan)
+            for vi, sec in enumerate(visit_secs):
+                all_visits.append((sec, len(plans) - 1, vi))
+        all_visits.sort()
 
-            # moz_origins row (Firefox joins places -> origins).
+        seeded = 0
+        for plan in plans:
+            site_url, site_title = plan["url"], plan["title"]
+            visit_count = len(plan["visit_secs"])
+            typed, frecency = plan["typed"], plan["frecency"]
+            last_visit_sec = plan["visit_secs"][-1]
+
             origin_id = None
             if "origin_id" in place_cols:
                 prefix, host = _origin_parts(site_url)
@@ -304,13 +352,15 @@ def seed_firefox_history(
                         origin_id = cursor.lastrowid
 
             cursor.execute(
-                "SELECT id, visit_count, last_visit_date"
+                "SELECT id, visit_count, last_visit_date, typed"
                 " FROM moz_places WHERE url = ?", (site_url,))
             row = cursor.fetchone()
             if row:
                 place_id = row[0]
                 new_vc = row[1] + visit_count
                 existing_last = row[2] or 0
+                typed = max(typed, row[3] or 0)
+                plan["typed"] = typed
             else:
                 guid = _guid(rng)
                 while guid in used_guids:
@@ -333,51 +383,71 @@ def seed_firefox_history(
                 place_id = cursor.lastrowid
                 new_vc = visit_count
                 existing_last = 0
+            plan["place_id"] = place_id
 
-            last_visit_id = 0
-            session = rng.randint(1, 1 << 30)
-            for visit_idx, visit_sec in enumerate(visit_secs):
-                if visit_idx > 0:
-                    from_visit_id = last_visit_id if rng.random() < 0.6 else 0
-                    visit_type = rng.choice(_FOLLOWUP_VISIT_TYPES)
-                else:
-                    from_visit_id = 0
-                    visit_type = VISIT_TYPED if typed else rng.choice(
-                        _FIRST_VISIT_TYPES)
-                cursor.execute(
-                    """
-                    INSERT INTO moz_historyvisits
-                        (from_visit, place_id, visit_date, visit_type, session)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (from_visit_id, place_id,
-                     _prtime_microsec(visit_sec), visit_type, session),
-                )
-                last_visit_id = cursor.lastrowid
-
-            # last_visit_date is the LATEST visit (never the anchor, and
-            # never moves backwards on re-seed); title/frecency refresh
-            # too instead of keeping stale values (F7/L5).
             new_last = max(existing_last,
                            _prtime_microsec(last_visit_sec))
             cursor.execute(
                 "UPDATE moz_places SET visit_count = ?,"
                 " last_visit_date = ?, title = ?, frecency = ?,"
-                " url_hash = ? WHERE id = ?",
-                (new_vc, new_last, site_title, frecency,
+                " typed = ?, url_hash = ? WHERE id = ?",
+                (new_vc, new_last, site_title, frecency, typed,
                  _url_hash(site_url), place_id),
             )
+            if typed:
+                host = (urlparse(site_url).hostname or "")
+                if host:
+                    cursor.execute(
+                        "INSERT INTO moz_inputhistory"
+                        " (place_id, input, use_count) VALUES (?, ?, 1)"
+                        " ON CONFLICT(place_id, input) DO UPDATE SET"
+                        " use_count = use_count + 1",
+                        (place_id, host))
             seeded += 1
+
+        # Insert visits chronologically: from_visit chains to the
+        # previous visit (any site) within a session; a >30min gap
+        # starts a new session with no chain.
+        session = rng.randint(1, 1 << 30)
+        prev_visit_id, prev_sec = 0, None
+        for sec, plan_idx, visit_idx in all_visits:
+            plan = plans[plan_idx]
+            if prev_sec is None or sec - prev_sec > 1800:
+                session = rng.randint(1, 1 << 30)
+                from_visit_id = 0
+            else:
+                from_visit_id = prev_visit_id \
+                    if rng.random() < 0.65 else 0
+            if visit_idx == 0:
+                visit_type = VISIT_TYPED if plan["typed"] else rng.choice(
+                    (VISIT_LINK, VISIT_LINK, VISIT_FRAMED_LINK))
+            else:
+                visit_type = rng.choice(_FOLLOWUP_VISIT_TYPES)
+            cursor.execute(
+                "INSERT INTO moz_historyvisits"
+                " (from_visit, place_id, visit_date, visit_type, session)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (from_visit_id, plan["place_id"],
+                 _prtime_microsec(sec), visit_type, session),
+            )
+            prev_visit_id = cursor.lastrowid
+            prev_sec = sec
 
         conn.commit()
         logger.info("seeded %d history URLs into %s", seeded, db_path)
         return seeded
     except Exception as exc:
-        logger.exception("failed to seed Firefox history for %s: %s", profile_dir, exc)
-        conn.rollback()
+        logger.exception("failed to seed Firefox history for %s: %s",
+                         profile_dir, exc)
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
         return 0
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 def seed_profile_history(

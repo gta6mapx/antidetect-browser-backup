@@ -211,6 +211,13 @@ def _plan_row(index, raw, mapping, existing_names):
                      "password": fields.get("proxy_pass") or None}
     tags = [t.strip() for t in re.split(r"[,;|]", fields.get("tags", ""))
             if t.strip()]
+    # L6-17: validate tags in the PLAN, before apply registers a
+    # proxy / creates a group for a row that cannot create.
+    try:
+        from src.profiles.manager import ProfileManager as _PM
+        _PM._normalize_tags(tags)
+    except ValueError as exc:
+        problems.append(str(exc))
     urls = [u.strip() for u in re.split(r"[\s;|]+",
                                         fields.get("startup_urls", ""))
             if u.strip()]
@@ -342,6 +349,8 @@ def apply_plan(data, filename="", profile_manager=None,
             elif str(value).strip() != "":
                 fields[field] = str(value).strip()
         proxy = None
+        _proxy_created = None
+        _group_created = None
         if row["proxy"]:
             proxy = {"host": row["proxy"]["host"],
                      "port": row["proxy"]["port"],
@@ -379,6 +388,7 @@ def apply_plan(data, filename="", profile_manager=None,
                         username=proxy.get("username"),
                         password=proxy.get("password"),
                         ptype=proxy.get("type") or "http")
+                    _proxy_created = attempt
                 except Exception as exc:
                     reg_error = str(exc)
                 break
@@ -402,6 +412,7 @@ def apply_plan(data, filename="", profile_manager=None,
         if row.get("group_name"):
             try:
                 pm.create_group(row["group_name"])
+                _group_created = row["group_name"]
             except ValueError:
                 pass
         try:
@@ -410,6 +421,18 @@ def apply_plan(data, filename="", profile_manager=None,
                       tags=row.get("tags") or None, **overrides)
             created.append(row["name"])
         except Exception as exc:
+            # L6-17: roll back THIS row's proxy/group orphans.
+            if _proxy_created:
+                try:
+                    pxm.delete(_proxy_created)
+                except Exception:
+                    pass
+            if _group_created:
+                try:
+                    if not pm.list_by_group(_group_created):
+                        pm.delete_group(_group_created)
+                except Exception:
+                    pass
             errors.append({"name": row["name"], "error": str(exc)})
     return {"created": created, "skipped": skipped,
             "errors": errors, "plan_summary": plan["summary"]}

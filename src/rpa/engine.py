@@ -52,6 +52,100 @@ PENDING_ACTION_TIMEOUT_S = 300  # 5 minutes, same as upstream's polling loop
 
 _lock = threading.Lock()
 
+# ──────────────────────────────────────────────────────────────
+#  Lane8 honesty helpers: strict booleans, URL schemes, error classes
+# ──────────────────────────────────────────────────────────────
+
+def _as_bool(value, default=False, name="value"):
+    """Coerce a config boolean strictly (lane8 M7).
+
+    Direct/engine/CLI dicts bypass pydantic, so ``"false"`` used to be
+    truthy: ``checked:"false"`` checked the box and
+    ``promote_repairs:"false"`` auto-promoted repairs.
+    """
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in ("true", "yes", "1", "on"):
+            return True
+        if v in ("false", "no", "0", "off", ""):
+            return False
+    raise ValueError("%s must be a boolean, got %r" % (name, value))
+
+
+def _is_optional(cfg) -> bool:
+    return _as_bool(cfg.get("optional"), False, "optional") or \
+        _as_bool(cfg.get("allow_empty"), False, "allow_empty")
+
+
+def _validate_goto_url(url, what="goto"):
+    """Scheme-allowlist navigation (lane8 M7): http/https/about:blank
+    or a relative path. file:/javascript:/data:/about:config refused."""
+    import urllib.parse
+    u = str(url or "").strip()
+    if not u:
+        raise ValueError("%s needs a url" % what)
+    if u.lower() == "about:blank":
+        return u
+    scheme = urllib.parse.urlparse(u).scheme.lower()
+    if scheme and scheme not in ("http", "https"):
+        raise ValueError(
+            "%s url scheme %r refused (http/https/about:blank only): %r"
+            % (what, scheme, u))
+    return u
+
+
+_UNKNOWN_OUTCOME_MARKERS = (
+    "execution context was destroyed", "target closed",
+    "frame was detached", "page closed", "browser has been closed",
+    "waiting for navigation", "navigation timeout",
+    "net::err_aborted",  # download/navigation raced the click
+)
+_NOT_FOUND_MARKERS = (
+    "waiting for locator", "waiting for selector", "no element",
+    "not found", "not visible", "element is not visible",
+    "strict mode violation", "timeout", "timed out", "missing",
+    "no such element", "unable to find", "could not find",
+    "element not found", "not attached",
+)
+
+
+def _error_class(exc) -> str:
+    """Classify an action error for heal-retry safety (lane8 M10).
+
+    "unknown_outcome": the action may have dispatched (submit clicked,
+    then navigation/context died) — retrying can double-submit.
+    "not_found": element missing/hidden — safe to heal-retry.
+    "other": neither (validation, truncation, ...) — no heal retry.
+    """
+    msg = str(exc).lower()
+    if any(m in msg for m in _UNKNOWN_OUTCOME_MARKERS):
+        return "unknown_outcome"
+    if any(m in msg for m in _NOT_FOUND_MARKERS):
+        return "not_found"
+    return "other"
+
+
+def _verify_value(el, expected, what):
+    """Read back a filled value; mismatch (maxlength truncation,
+    readonly swallow) is a failure (lane8 H5). Unknown readback
+    (fake locators without input_value) does not block."""
+    try:
+        actual = el.input_value(timeout=2000)
+    except Exception:
+        return
+    if actual is not None and str(actual) != str(expected):
+        raise FieldError(
+            "%s value readback mismatch: expected %r, field holds %r "
+            "(truncated or swallowed)" % (what, expected, actual))
+
+
+
 
 
 def _heal_selector(page, primary, fallbacks, heal_hints, job_id,
@@ -92,7 +186,7 @@ def _heal_selector(page, primary, fallbacks, heal_hints, job_id,
         "old_selector": primary, "new_selector": selector,
         "strategy": patch.strategy, "reason": patch.reason,
     }
-    if promote_repairs:
+    if _as_bool(promote_repairs, False, "promote_repairs"):
         _record_repair_patch(job_id, patch_dict)
         if job_id:
             # Promotion into the stored recipe happens after the run
@@ -149,8 +243,7 @@ def _execute_activity_step(page, step: Dict, job_id: str):
         return False, page
     try:
         if stype == "goto":
-            if not step.get("url"):
-                raise ValueError("goto step needs a url")
+            _validate_goto_url(step.get("url"), "goto step")
             resp = page.goto(step["url"])
             status = getattr(resp, "status", None)
             if isinstance(status, int) and status >= 400:
@@ -158,7 +251,7 @@ def _execute_activity_step(page, step: Dict, job_id: str):
                                    % (step["url"], status))
             page.wait_for_load_state("networkidle", timeout=15000)
         elif stype == "click":
-            if step.get("humanize"):
+            if _as_bool(step.get("humanize"), False, "humanize"):
                 from src.behavior.human import ghost_click
                 if not ghost_click(page, sel):
                     raise RuntimeError("humanized click failed for %r" % sel)
@@ -167,7 +260,8 @@ def _execute_activity_step(page, step: Dict, job_id: str):
         elif stype == "fill":
             if step.get("value") is None:
                 raise ValueError('fill step needs a value ("" clears)')
-            if step.get("humanize") and step.get("value"):
+            if _as_bool(step.get("humanize"), False, "humanize") \
+                    and step.get("value"):
                 from src.behavior.human import human_type
                 page.locator(sel).first.fill("", timeout=8000)
                 if not human_type(page, sel, str(step["value"])):
@@ -175,14 +269,32 @@ def _execute_activity_step(page, step: Dict, job_id: str):
             else:
                 page.locator(sel).first.fill(step.get("value", ""),
                                              timeout=8000)
+            _verify_value(page.locator(sel).first, step.get("value", ""),
+                          "fill %r" % sel)
         elif stype == "get_text":
-            txt = page.locator(sel).first.inner_text(timeout=8000)
+            loc = page.locator(sel).first
+            try:
+                tag = loc.evaluate(
+                    "el => (el.tagName || '').toLowerCase()")
+            except Exception:
+                tag = None
+            if tag in ("input", "textarea", "select"):
+                txt = loc.input_value(timeout=8000)
+            else:
+                txt = loc.inner_text(timeout=8000)
             _record_output(job_id, step, "get_text", txt)
-            log(job_id, f"    → Got text ({len(txt)} chars)")
+            if not str(txt or "").strip() and not _is_optional(step):
+                raise ValueError(
+                    "get_text %r returned empty text (set optional/"
+                    "allow_empty if empty is expected)" % sel)
+            log(job_id, f"    → Got text ({len(txt or '')} chars)")
         elif stype == "wait_for":
+            _t = int(step.get("timeout", 8000))
+            if not (100 <= _t <= 120000):
+                raise ValueError("wait_for timeout must be "
+                                 "100..120000 ms, got %r" % _t)
             page.locator(sel).first.wait_for(
-                state="visible",
-                timeout=int(step.get("timeout", 8000)))
+                state="visible", timeout=_t)
         elif stype == "screenshot":
             if not str(step.get("path") or "").strip():
                 raise ValueError("screenshot step needs a path")
@@ -196,7 +308,10 @@ def _execute_activity_step(page, step: Dict, job_id: str):
             _os.makedirs(_dir, exist_ok=True)
             _base = _os.path.basename(str(step["path"])) or "rpa_shot.png"
             _stem, _ext = _os.path.splitext(_base)
-            _name = "%s_%s_%d%s" % (job_id or "job", _stem,
+            import re as _re2
+            _safe_job = _re2.sub(r"[^A-Za-z0-9_-]+", "_",
+                                 str(job_id or "job")) or "job"
+            _name = "%s_%s_%d%s" % (_safe_job, _stem,
                                     _time.time_ns(), _ext or ".png")
             _path = _os.path.join(_dir, _name)
             page.screenshot(path=_path)
@@ -205,19 +320,27 @@ def _execute_activity_step(page, step: Dict, job_id: str):
         elif stype == "evaluate":
             if not str(step.get("script") or "").strip():
                 raise ValueError("evaluate step needs a script")
-            page.evaluate(step["script"])
+            _result = page.evaluate(step["script"])
+            try:
+                json.dumps(_result)
+                _recorded = _result
+            except (TypeError, ValueError):
+                _recorded = repr(_result)[:500]
+            _record_output(job_id, step, "evaluate", _recorded)
         elif stype == "select":
             if step.get("value") is None:
                 raise ValueError("select step needs a value")
             try:
-                page.locator(sel).first.select_option(
+                _chosen = page.locator(sel).first.select_option(
                     value=step["value"], timeout=8000)
             except Exception:
-                page.locator(sel).first.select_option(
+                _chosen = page.locator(sel).first.select_option(
                     label=step["value"], timeout=8000)
+            if _chosen is not None and len(_chosen) == 0:
+                raise ValueError("select %r chose nothing" % sel)
         elif stype == "check":
             loc = page.locator(sel).first
-            if step.get("checked", True):
+            if _as_bool(step.get("checked"), True, "checked"):
                 loc.check(timeout=8000)
             else:
                 loc.uncheck(timeout=8000)
@@ -240,6 +363,7 @@ def _execute_activity_step(page, step: Dict, job_id: str):
                     _timer[0].cancel()
                 try:
                     dialog.accept() if _a == "accept" else dialog.dismiss()
+                    _record_output(job_id, step, "dialog_handled", _a)
                 except Exception:
                     pass
             page.once("dialog", _handle)
@@ -252,14 +376,24 @@ def _execute_activity_step(page, step: Dict, job_id: str):
             _timer[0] = threading.Timer(max(1.0, _expiry), _expire)
             _timer[0].daemon = True
             _timer[0].start()
-            log(job_id, f"    → Next dialog will be: {_action} "
-                        f"(handler expires in {_expiry:.0f}s)")
+            # Honest reporting (lane8 M7): the step ARMS a handler;
+            # no dialog has been handled yet.
+            _record_output(job_id, step, "dialog_handler_armed",
+                           _action)
+            log(job_id, f"    → Dialog handler armed: next dialog "
+                        f"will be {_action} (expires in "
+                        f"{_expiry:.0f}s; not yet handled)")
         elif stype == "get_attribute":
             if not str(step.get("attribute") or "").strip():
                 raise ValueError("get_attribute step needs an attribute")
             val = page.locator(sel).first.get_attribute(
                 step["attribute"], timeout=8000)
             _record_output(job_id, step, "get_attribute", val)
+            if val is None and not _is_optional(step):
+                raise ValueError(
+                    "attribute %r missing on %r (set optional/"
+                    "allow_empty if absence is expected)"
+                    % (step["attribute"], sel))
             log(job_id, f"    → Attribute {step['attribute']!r} recorded")
         elif stype == "scroll":
             page.locator(sel).first.scroll_into_view_if_needed(timeout=8000)
@@ -272,11 +406,18 @@ def _execute_activity_step(page, step: Dict, job_id: str):
         log(job_id, f"    ✓ [{stype}] {sel or step.get('url', '')}")
         return True, page
     except Exception as e:
-        if sel and not step.get("_healed") and (
+        # Lane8 M10: heal-retry only when the element was not found.
+        # A post-dispatch failure (navigation/context died after the
+        # click) has unknown outcome — retrying can double-submit.
+        if sel and not step.get("_healed") and \
+                _error_class(e) == "not_found" and (
                 step.get("fallbacks") or step.get("heal_hints")):
             healed = _heal_selector(
                 page, sel, step.get("fallbacks"), step.get("heal_hints"),
-                job_id, promote_repairs=bool(step.get("promote_repairs")),
+                job_id,
+                promote_repairs=_as_bool(
+                    step.get("promote_repairs"), False,
+                    "promote_repairs"),
                 step_id=step.get("step_id") or step.get("id") or "",
                 target="activity")
             if healed:
@@ -352,6 +493,12 @@ def append_log(job_id: str, msg: str):
         if len(lines) > MAX_LOG_LINES:
             del lines[:len(lines) - MAX_LOG_LINES]
         cb = _log_callbacks.get(job_id)
+    store = _store_for(job_id)
+    if store is not None:
+        try:
+            store.append_log(job_id, msg)
+        except Exception:
+            pass
     if cb is not None:
         try:
             cb(msg)
@@ -386,10 +533,16 @@ def _store_write(job_id, fn, what):
                        % (what, exc))
 
 
-def _prune_finished():
-    """Evict oldest finished jobs beyond MAX_RETAINED_JOBS (F7/M6)."""
+def _prune_finished(protect=None):
+    """Evict oldest finished jobs beyond MAX_RETAINED_JOBS (F7/M6).
+
+    ``protect`` is the job that just became terminal: lane8 L7, it
+    could be evicted immediately (oldest insertion) and its summary
+    lost before the manager ever read it.
+    """
     with _lock:
-        finished = [j for j, st in _status.items() if st in _TERMINAL]
+        finished = [j for j, st in _status.items()
+                    if st in _TERMINAL and j != protect]
         excess = len(_status) - MAX_RETAINED_JOBS
         for job_id in finished[:max(0, excess)]:
             _logs.pop(job_id, None)
@@ -410,7 +563,7 @@ def set_status(job_id: str, status: str):
     _store_write(job_id, lambda st: st.set_status(job_id, status),
                  "set_status")
     if status in _TERMINAL:
-        _prune_finished()
+        _prune_finished(protect=job_id)
 
 
 def get_status(job_id: str) -> str:
@@ -461,7 +614,18 @@ def get_pending_action(job_id: str) -> Optional[Dict]:
 def get_action_response(job_id: str):
     with _lock:
         entry = _pending.get(job_id)
-        return entry.get("answer") if entry else None
+        answer = entry.get("answer") if entry else None
+    if answer is not None:
+        return answer
+    # Lane8 L6: cross-process answer (CLI `rpa answer` in another
+    # process writes pending_answer to the store).
+    store = _store_for(job_id)
+    if store is not None:
+        try:
+            return store.get_pending_answer(job_id)
+        except Exception:
+            return None
+    return None
 
 
 def answer_action(job_id: str, answer: str) -> bool:
@@ -471,10 +635,15 @@ def answer_action(job_id: str, answer: str) -> bool:
     """
     with _lock:
         entry = _pending.get(job_id)
-        if entry is None:
-            return False
-        entry["answer"] = answer
-        return True
+        if entry is not None:
+            entry["answer"] = answer
+    store = _store_for(job_id)
+    if store is not None:
+        try:
+            store.set_pending_answer(job_id, answer)
+        except Exception:
+            pass
+    return entry is not None or store is not None
 
 
 def clear_action(job_id: str):
@@ -521,14 +690,20 @@ def get_outputs(job_id: str) -> List[Dict]:
         return list(_outputs.get(job_id, []))
 
 
-def reset_job_state(job_id: str):
-    """Clear any stale registry state for a job id before a fresh run."""
+def reset_job_state(job_id: str, preserve_stop: bool = False):
+    """Clear any stale registry state for a job id before a fresh run.
+
+    ``preserve_stop`` (lane8 M5): run_job passes True so a stop
+    requested while the profile was still launching — before engine
+    entry — is honoured instead of silently discarded.
+    """
     with _lock:
         _logs.pop(job_id, None)
         _status.pop(job_id, None)
         _summaries.pop(job_id, None)
         _pending.pop(job_id, None)
-        _stop_flags.discard(job_id)
+        if not preserve_stop:
+            _stop_flags.discard(job_id)
         _repair_patches.pop(job_id, None)
         _outputs.pop(job_id, None)
         _log_callbacks.pop(job_id, None)
@@ -538,7 +713,9 @@ def reset_job_state(job_id: str):
 # DEVIATION from upstream: temp uploads live under our rpa home dir,
 # not the repo-local storage/ (no Docker bind-mount here).
 TEMP_ATTACHMENTS_DIR = _rpa_home() / "temp_attachments"
-TEMP_ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
+# Lane8 L7: no mkdir at import time; created on first use
+# (_safe_temp_dest). Importing the engine must not touch the disk
+# beyond paths resolution.
 
 try:
     import openpyxl
@@ -570,7 +747,11 @@ def load_data_file(path: str) -> List[Dict[str, str]]:
     """Load CSV/XLSX rows as dicts. Malformed shapes fail loudly (F7/M9):
     duplicate headers, extra CSV columns. Short rows pad with ""."""
     p = Path(path)
-    if p.suffix.lower() in (".xlsx", ".xls"):
+    if p.suffix.lower() == ".xls":
+        raise ValueError(
+            ".xls is not supported (openpyxl reads .xlsx only); "
+            "convert the file to .xlsx or .csv")
+    if p.suffix.lower() == ".xlsx":
         if not HAS_OPENPYXL:
             raise RuntimeError("openpyxl not installed — cannot read Excel files")
         wb = openpyxl.load_workbook(p, read_only=True, data_only=True)
@@ -587,13 +768,20 @@ def load_data_file(path: str) -> List[Dict[str, str]]:
         for row in rows[1:]:
             if row is None or all(v is None for v in row):
                 continue
+            if len(row) > len(headers) and any(
+                    v is not None and str(v) != ""
+                    for v in row[len(headers):]):
+                raise ValueError(
+                    "data file row has more columns than the header: "
+                    "%r" % (row[len(headers):],))
             result.append({
                 headers[i]: (str(row[i]) if i < len(row)
                              and row[i] is not None else "")
                 for i in range(len(headers))
             })
         return result
-    with open(p, newline="", encoding="utf-8") as f:
+    # utf-8-sig: a BOM must not corrupt the first header (lane8 L7).
+    with open(p, newline="", encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)
         _check_headers(list(reader.fieldnames or []))
         result = []
@@ -627,7 +815,12 @@ def resolve_value(mapping: Dict, row: Dict[str, str]) -> str:
         return ""
     elif source == "csv_column":
         col = mapping.get("csv_column", "")
-        if col not in row and row:
+        if col not in row:
+            if _is_optional(mapping):
+                return ""
+            # Even for an empty row (no-data run / login): resolving
+            # to "" silently skipped the field and submitted a blank
+            # form as success (lane8 H1).
             raise FieldError(
                 "data file has no column %r (columns: %s)"
                 % (col, sorted(row)))
@@ -652,6 +845,11 @@ def human_delay(ms: int, jitter_pct: float = 0.2):
     Lognormal factor (sigma 0.45, clamped 0.3–3x) gives occasional
     short and long pauses like a person between actions.
     """
+    try:
+        ms = float(ms)
+    except (TypeError, ValueError):
+        return
+    ms = max(0.0, min(ms, 60000.0))  # lane8 L9: unbounded direct dicts
     if ms <= 0:
         return
     import math
@@ -824,8 +1022,12 @@ def _safe_temp_dest(job_id, filename: str) -> Path:
     name = _re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._") \
         or "attachment"
     name = name[:120]
+    TEMP_ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
+    import re as _re3
+    _safe_job = _re3.sub(r"[^A-Za-z0-9_-]+", "_",
+                         str(job_id or "job")) or "job"
     dest = (TEMP_ATTACHMENTS_DIR
-            / ("%s_%s_%s" % (job_id or "job", _uuid.uuid4().hex[:8], name)))
+            / ("%s_%s_%s" % (_safe_job, _uuid.uuid4().hex[:8], name)))
     if dest.resolve().parent != TEMP_ATTACHMENTS_DIR.resolve():
         raise FieldError("file_upload temp path escapes attachments dir")
     return dest
@@ -911,15 +1113,33 @@ def _ask_operator(job_id, action: Dict, timeout_s=PENDING_ACTION_TIMEOUT_S):
     return resp
 
 
+_FIELD_TYPES = frozenset({
+    "text", "password", "email", "tel", "number", "textarea", "select",
+    "radio", "checkbox", "click", "human_input", "split_fill",
+    "file_upload",
+})
+
+
 def fill_field(page, field_cfg: Dict, row: Dict[str, str], delay: Dict, job_id: str = None, temp_files: list = None, step_id: str = "", promote_repairs: bool = False):
     selector   = field_cfg.get("selector", "")
     field_type = field_cfg.get("field_type", "text")
+    # Validate type BEFORE empty-value handling (lane8 M8: unknown
+    # type + empty value used to skip to success).
+    if field_type not in _FIELD_TYPES:
+        raise FieldError("unknown field_type %r" % field_type)
     value      = resolve_value(field_cfg, row)
     char_delay = delay.get("char_delay_ms", 0)
     action_to  = delay.get("action_timeout_ms", 8000)
 
     # ── human_input ──
     if field_type == "human_input":
+        if not selector and not _as_bool(
+                field_cfg.get("discard_answer"), False,
+                "discard_answer"):
+            # Asking then discarding the answer is fake success (M8).
+            raise FieldError(
+                "human_input field needs a selector (or explicit "
+                "discard_answer=true)")
         question = field_cfg.get("human_input_question",
                                  "Please provide the required input:")
         log(job_id, f"    → [Human Input] Waiting for operator: {question}")
@@ -931,12 +1151,15 @@ def fill_field(page, field_cfg: Dict, row: Dict[str, str], delay: Dict, job_id: 
                     f"Filling '{selector}'...")
         ulog(job_id, "answer", question=question,
              answer_length=len(resp))
+        if not resp and not _is_optional(field_cfg):
+            raise FieldError("human_input answer was empty")
         if selector:
             frame, el = resolve_frame(page, selector, action_to)
             el.wait_for(state="visible", timeout=action_to)
             el.click(timeout=action_to)
             el.fill("", timeout=action_to)
             el.fill(resp, timeout=action_to)
+            _verify_value(el, resp, "human_input %r" % selector)
         return
 
     # ── split_fill ──
@@ -959,8 +1182,25 @@ def fill_field(page, field_cfg: Dict, row: Dict[str, str], delay: Dict, job_id: 
         boxes = field_cfg.get("split_boxes", [])
         if not boxes:
             raise FieldError("split_fill field has no split_boxes")
-        if not source_value and not field_cfg.get("optional"):
+        if not source_value:
+            if _is_optional(field_cfg):
+                return
             raise FieldError("split_fill value is empty")
+        _total_len = 0
+        for _box in boxes:
+            try:
+                _bl = int(_box.get("length", 1))
+            except (TypeError, ValueError):
+                raise FieldError("split_fill box length must be an "
+                                 "integer, got %r" % _box.get("length"))
+            if _bl <= 0:
+                raise FieldError("split_fill box length must be > 0")
+            _total_len += _bl
+        if len(source_value) != _total_len:
+            # Silent truncation/padding corrupts codes (lane8 M8).
+            raise FieldError(
+                "split_fill value length %d does not match total "
+                "box length %d" % (len(source_value), _total_len))
         pos = 0
         errors = []
         for box in boxes:
@@ -977,6 +1217,8 @@ def fill_field(page, field_cfg: Dict, row: Dict[str, str], delay: Dict, job_id: 
                 el.click(timeout=action_to)
                 el.fill("", timeout=action_to)
                 el.fill(chunk, timeout=action_to)
+                _verify_value(el, chunk,
+                              "split_fill box %r" % box_sel)
                 human_delay(delay.get("between_fields_ms", 100))
             except Exception as e:
                 errors.append("split_fill box %r: %s" % (box_sel, e))
@@ -992,7 +1234,7 @@ def fill_field(page, field_cfg: Dict, row: Dict[str, str], delay: Dict, job_id: 
         import mimetypes
         file_path = value.strip()
         if not file_path:
-            if field_cfg.get("optional") or field_cfg.get("allow_empty"):
+            if _is_optional(field_cfg):
                 if job_id:
                     log(job_id, "    → file_upload: empty value, "
                                 "optional field skipped")
@@ -1036,7 +1278,7 @@ def fill_field(page, field_cfg: Dict, row: Dict[str, str], delay: Dict, job_id: 
             dest = _safe_temp_dest(job_id, "download")
             url_filename = _download_bounded(
                 url_str, dest, max_bytes,
-                allow_private=bool(field_cfg.get("allow_private_url")))
+                allow_private=_as_bool(field_cfg.get("allow_private_url"), False, "allow_private_url"))
             # Rename to the suggested (sanitised, confined) name so the
             # MIME check and upload see the real extension.
             named = _safe_temp_dest(job_id, url_filename)
@@ -1106,13 +1348,32 @@ def fill_field(page, field_cfg: Dict, row: Dict[str, str], delay: Dict, job_id: 
                     _temp_file_to_cleanup.unlink(missing_ok=True)
         return
 
+    if field_cfg.get("source") == "human_input" \
+            and field_type not in ("human_input", "split_fill"):
+        # Lane8 M8: source human_input + field_type text never asked
+        # and empty-skipped to success. Ask, then fill the answer.
+        question = field_cfg.get("human_input_question",
+                                 "Please provide the required input:")
+        log(job_id, f"    → [Human Input] Waiting for operator: {question}")
+        ulog(job_id, "ask", question=question)
+        value = _ask_operator(job_id, {
+            "type": "human_input", "question": question,
+            "input_type": "text", "options": []})
+        ulog(job_id, "answer", question=question,
+             answer_length=len(value))
+
     if not value and field_type not in ("checkbox", "click", "radio"):
-        # Empty data value: skip loudly and record it, never silently
-        # (F7/M9). A missing/renamed column already raised above;
-        # file_upload empty fails in its own branch.
+        # Empty data value (lane8 H1): fail unless the field is
+        # explicitly optional/allow_empty. Skipping + submitting a
+        # blank form as row success was the fake-success class.
+        if not _is_optional(field_cfg):
+            raise FieldError(
+                "%s field %r has an empty value (blank data cell or "
+                "literal); set optional/allow_empty if blank is "
+                "intended" % (field_type, selector))
         if job_id:
-            log(job_id, "    → %s %r: empty value, field skipped"
-                        % (field_type, selector))
+            log(job_id, "    → %s %r: empty value, optional field "
+                        "skipped" % (field_type, selector))
             _record_output(job_id, {"step_id": step_id,
                                     "selector": selector},
                            "skipped_empty_field", field_type)
@@ -1133,36 +1394,79 @@ def fill_field(page, field_cfg: Dict, row: Dict[str, str], delay: Dict, job_id: 
                     el.type(ch, delay=max(1, int(char_delay * factor)))
             else:
                 el.fill(value, timeout=action_to)
+            _verify_value(el, value, "%s %r" % (field_type, selector))
 
         elif field_type == "select":
             frame, el = resolve_frame(page, selector, action_to)
             el.wait_for(state="visible", timeout=action_to)
             try:
-                el.select_option(value=value, timeout=action_to)
+                _chosen = el.select_option(value=value,
+                                           timeout=action_to)
             except Exception:
-                # Label fallback; if that also fails the FieldError
-                # below fails the step (wrong dropdown value used to
-                # count as success, F7/H1).
-                el.select_option(label=value, timeout=action_to)
+                _chosen = el.select_option(label=value,
+                                           timeout=action_to)
+            if _chosen is not None and len(_chosen) == 0:
+                raise FieldError("select %r chose nothing" % selector)
 
         elif field_type == "radio":
             radio_sel = selector
-            if value:
-                name_match = field_cfg.get("radio_name", "")
-                if name_match:
-                    radio_sel = f'input[type="radio"][name="{name_match}"][value="{value}"]'
+            name_match = field_cfg.get("radio_name", "")
+            if not value and name_match:
+                if _is_optional(field_cfg):
+                    return
+                raise FieldError(
+                    "radio field %r has an empty value" % selector)
+            if value and name_match:
+                # JSON-string escaping: a quote in name/value used to
+                # break or inject into the selector (lane8 M8).
+                radio_sel = ('input[type="radio"][name=%s][value=%s]'
+                             % (json.dumps(str(name_match)),
+                                json.dumps(str(value))))
             frame, el = resolve_frame(page, radio_sel, action_to)
             el.first.click(timeout=action_to)
+            try:
+                if el.first.is_checked() is False:
+                    raise FieldError(
+                        "radio %r did not become checked" % radio_sel)
+            except FieldError:
+                raise
+            except Exception:
+                pass
 
         elif field_type == "checkbox":
+            if not value:
+                # Blank cell: leave the box as-is (lane8 M8: it used
+                # to uncheck a pre-checked box). Explicit no/false/0
+                # still unchecks; value_map can map "" explicitly.
+                if job_id:
+                    log(job_id, "    → checkbox %r: blank value, "
+                                "left unchanged" % selector)
+                return
+            _v = value.strip().lower()
+            if _v in ("yes", "true", "1", "on", "checked"):
+                should_check = True
+            elif _v in ("no", "false", "0", "off", "unchecked"):
+                should_check = False
+            else:
+                raise FieldError(
+                    "checkbox %r value %r is not yes/no" % (selector,
+                                                            value))
             frame, el = resolve_frame(page, selector, action_to)
-            should_check = value.lower() in ("yes", "true", "1", "on", "checked")
             if should_check:
                 if not el.is_checked():
                     el.check(timeout=action_to, force=True)
             else:
                 if el.is_checked():
                     el.uncheck(timeout=action_to, force=True)
+            try:
+                if bool(el.is_checked()) is not should_check:
+                    raise FieldError(
+                        "checkbox %r did not reach checked=%s"
+                        % (selector, should_check))
+            except FieldError:
+                raise
+            except Exception:
+                pass
 
         elif field_type == "click":
             frame, el = resolve_frame(page, selector, action_to)
@@ -1175,13 +1479,15 @@ def fill_field(page, field_cfg: Dict, row: Dict[str, str], delay: Dict, job_id: 
         # Self-healing hook: one retry with a fallback/repaired selector
         # (field_mapping may carry its own fallbacks/heal_hints) before
         # the FieldError reaches the step's on_error policy.
-        if selector and not field_cfg.get("_healed") and (
+        if selector and not field_cfg.get("_healed") and \
+                _error_class(e) == "not_found" and (
                 field_cfg.get("fallbacks") or field_cfg.get("heal_hints")):
             healed = _heal_selector(
                 page, selector, field_cfg.get("fallbacks"),
                 field_cfg.get("heal_hints"), job_id,
-                promote_repairs=bool(field_cfg.get(
-                    "promote_repairs", promote_repairs)),
+                promote_repairs=_as_bool(field_cfg.get(
+                    "promote_repairs", promote_repairs), False,
+                    "promote_repairs"),
                 step_id=step_id, target="field")
             if healed:
                 retry_cfg = dict(field_cfg, selector=healed, _healed=True)
@@ -1213,6 +1519,7 @@ def execute_login_steps(page, login_steps: List[Dict], delay: Dict, job_id: str)
             raise FieldError("stop requested during login")
         url = step.get("url", "")
         if url:
+            _validate_goto_url(url, "login step")
             log(job_id, f"    → Navigating to {url}")
             resp = page.goto(url)
             status = getattr(resp, "status", None)
@@ -1289,7 +1596,12 @@ def _execute_legacy_step(page, step, row, delay, job_id, temp_files):
     page_to = delay.get("page_load_timeout_ms", 15000)
     action_to = delay.get("action_timeout_ms", 8000)
     on_error = step.get("on_error", "fail") or "fail"
-    dismiss_dialogs = step.get("dismiss_dialogs", False)
+    try:
+        dismiss_dialogs = _as_bool(step.get("dismiss_dialogs"), False,
+                                   "dismiss_dialogs")
+    except ValueError as exc:
+        log(job_id, "    ✗ [%s] %s" % (label, exc))
+        return False, page
     dialog_action = step.get("dialog_action", "accept") or "accept"
 
     if on_error not in ("fail", "retry", "ask"):
@@ -1315,9 +1627,12 @@ def _execute_legacy_step(page, step, row, delay, job_id, temp_files):
                     "submit/captcha/wait)" % label)
         return False, page
 
-    if step.get("skip_if_no_data", False):
+    if _as_bool(step.get("skip_if_no_data"), False, "skip_if_no_data"):
         try:
-            has_data = any(
+            # Empty row (no-data run): nothing to fill -> skip is the
+            # author's explicit intent. A present row missing the
+            # column is a config error and still raises (H1).
+            has_data = bool(row) and any(
                 resolve_value(fm, row)
                 for fm in step.get("field_mappings", [])
                 if fm.get("source") == "csv_column")
@@ -1329,6 +1644,11 @@ def _execute_legacy_step(page, step, row, delay, job_id, temp_files):
             return True, page
 
     if url:
+        try:
+            _validate_goto_url(url, "step")
+        except ValueError as exc:
+            log(job_id, "    ✗ [%s] %s" % (label, exc))
+            return False, page
         log(job_id, f"    → [{label}] Navigating to {url}")
         ulog(job_id, "navigate", label=label, url=url)
         try:
@@ -1361,11 +1681,10 @@ def _execute_legacy_step(page, step, row, delay, job_id, temp_files):
                      max_retries=max_retries)
             return False
         if on_error == "retry":
-            if not human_input_mappings and not has_captcha:
-                log(job_id, f"    ✗ [{label}] on_error=retry but no "
-                            "human_input fields or captcha to re-ask "
-                            "— failing row.")
-                return False
+            # Lane8 M10: retry was a dead policy for normal flows.
+            # It now retries any step; the attempt loop re-navigates
+            # to the step URL first so fields refill from a clean
+            # page instead of a half-submitted one.
             return True
         # ask
         log(job_id, f"    → [{label}] Asking operator: retry or fail?")
@@ -1384,12 +1703,7 @@ def _execute_legacy_step(page, step, row, delay, job_id, temp_files):
         if resp.strip().lower() != "retry":
             log(job_id, f"    ✗ [{label}] Operator chose to fail row.")
             return False
-        if human_input_mappings or has_captcha:
-            return True
-        log(job_id, f"    ✗ [{label}] Operator chose retry but no "
-                    "human_input fields or captcha to re-ask — "
-                    "failing row.")
-        return False
+        return True
 
     for attempt in range(max_retries + 1):
         if is_stop_requested(job_id):
@@ -1400,6 +1714,15 @@ def _execute_legacy_step(page, step, row, delay, job_id, temp_files):
                         f"of {max_retries})...")
             ulog(job_id, "retrying", label=label, attempt=attempt,
                  max_retries=max_retries)
+            if url:
+                try:
+                    page.goto(url)
+                    page.wait_for_load_state("networkidle",
+                                             timeout=page_to)
+                except Exception as exc:
+                    log(job_id, "    ✗ [%s] retry re-navigation "
+                                "failed: %s" % (label, exc))
+                    return False, page
 
         field_errors = []
         for fm in step.get("field_mappings", []):
@@ -1407,8 +1730,9 @@ def _execute_legacy_step(page, step, row, delay, job_id, temp_files):
                 fill_field(page, fm, row, delay, job_id,
                            temp_files=temp_files,
                            step_id=step.get("step_id", ""),
-                           promote_repairs=bool(
-                               step.get("promote_repairs")))
+                           promote_repairs=_as_bool(
+                               step.get("promote_repairs"), False,
+                               "promote_repairs"))
                 human_delay(delay.get("between_fields_ms", 100))
             except FieldError as exc:
                 field_errors.append(str(exc))
@@ -1553,7 +1877,8 @@ def _submit(page, step, delay, job_id, label, dismiss_dialogs,
     if dismiss_dialogs:
         page.on("dialog", _handle_dialog)
     try:
-        if step.get("opens_new_tab"):
+        if _as_bool(step.get("opens_new_tab"), False,
+                    "opens_new_tab"):
             log(job_id, f"    → [{label}] Clicking (expects new tab)...")
             ulog(job_id, "click", label=label, selector=submit_sel,
                  context="new tab")
@@ -1568,16 +1893,27 @@ def _submit(page, step, delay, job_id, label, dismiss_dialogs,
         try:
             page.locator(submit_sel).first.click(timeout=action_to)
             clicked = True
-        except Exception:
-            pass
+        except Exception as exc:
+            if _error_class(exc) == "unknown_outcome":
+                # Click may have dispatched and submitted; trying
+                # iframes/healed selectors risks a double submit.
+                return False, page, (
+                    "submit click outcome unknown (action may have "
+                    "dispatched): %s" % exc)
         if not clicked:
             for fr in _frames(page):
                 try:
+                    if fr.locator(submit_sel).count() == 0:
+                        continue
                     fr.locator(submit_sel).first.click(timeout=2000)
                     clicked = True
                     log(job_id, f"    → [{label}] Clicked inside iframe")
                     break
-                except Exception:
+                except Exception as exc:
+                    if _error_class(exc) == "unknown_outcome":
+                        return False, page, (
+                            "iframe submit click outcome unknown: %s"
+                            % exc)
                     continue
         if clicked:
             log(job_id, f"    → [{label}] Clicked '{submit_sel}'")
@@ -1587,7 +1923,8 @@ def _submit(page, step, delay, job_id, label, dismiss_dialogs,
         healed = _heal_selector(
             page, submit_sel, _target_fallbacks(step, "submit"),
             _target_hints(step, "submit"), job_id,
-            promote_repairs=bool(step.get("promote_repairs")),
+            promote_repairs=_as_bool(step.get("promote_repairs"),
+                                     False, "promote_repairs"),
             step_id=step.get("step_id", ""), target="submit")
         if healed:
             try:
@@ -1623,6 +1960,8 @@ def _wait_selector(page, step, wait_sel, page_to, job_id):
         pass
     for fr in _frames(page):
         try:
+            if fr.locator(wait_sel).count() == 0:
+                continue
             fr.wait_for_selector(wait_sel, timeout=2000)
             return True
         except Exception:
@@ -1630,7 +1969,8 @@ def _wait_selector(page, step, wait_sel, page_to, job_id):
     healed = _heal_selector(
         page, wait_sel, _target_fallbacks(step, "wait"),
         _target_hints(step, "wait"), job_id,
-        promote_repairs=bool(step.get("promote_repairs")),
+        promote_repairs=_as_bool(step.get("promote_repairs"), False,
+                                 "promote_repairs"),
         step_id=step.get("step_id", ""), target="wait")
     if healed:
         try:
@@ -1669,7 +2009,9 @@ def run_job(job_id: str, recipe: Dict, data_path: Optional[str] = None,
     """
     from playwright.sync_api import sync_playwright
 
-    reset_job_state(job_id)
+    # Lane8 M5: a stop requested during profile launch (before this
+    # entry) must survive the reset.
+    reset_job_state(job_id, preserve_stop=True)
     register_job_store(job_id, job_store)
     if log_cb is not None:
         with _lock:
@@ -1679,11 +2021,69 @@ def run_job(job_id: str, recipe: Dict, data_path: Optional[str] = None,
     RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
 
     set_status(job_id, "running")
-    delay = recipe.get("delay", {})
+    delay = recipe.get("delay", {}) or {}
+    # Validate shape BEFORE launching/login side effects (lane8 M9:
+    # login-only recipes used to log in, then error "no flow steps").
+    _flow = recipe.get("flow") or []
+    if not _flow:
+        set_summary(job_id, {"success": 0, "failed": 0,
+                             "failed_ids": [],
+                             "error": "recipe has no flow steps"})
+        set_status(job_id, "error")
+        with _lock:
+            _stop_flags.discard(job_id)
+            _log_callbacks.pop(job_id, None)
+        return
+    if recipe.get("base_url"):
+        try:
+            _validate_goto_url(recipe["base_url"], "base_url")
+        except ValueError as exc:
+            set_summary(job_id, {"success": 0, "failed": 0,
+                                 "failed_ids": [], "error": str(exc)})
+            set_status(job_id, "error")
+            with _lock:
+                _stop_flags.discard(job_id)
+            return
+    if is_stop_requested(job_id):
+        # Stop landed before/during launch: honour it, run nothing.
+        log(job_id, "  🛑 Stop requested before job start.")
+        set_summary(job_id, {"success": 0, "failed": 0,
+                             "failed_ids": [], "stopped": True})
+        set_status(job_id, "stopped")
+        with _lock:
+            _stop_flags.discard(job_id)
+            _log_callbacks.pop(job_id, None)
+        return
 
     owns_browser = page is None
     _pw = _browser = _context = None
     recorded_pages = []
+    # Lane8 H3: snapshot pre-existing tabs; cleanup closes only tabs
+    # that appeared during the job, never the user's existing tabs.
+    _preexisting_pages = []
+    if page is not None:
+        try:
+            _preexisting_pages = list(page.context.pages)
+        except Exception:
+            _preexisting_pages = [page]
+    _tabs_cleaned = [False]
+
+    def _close_job_tabs(active=None):
+        if owns_browser or _tabs_cleaned[0]:
+            return
+        _tabs_cleaned[0] = True
+        try:
+            ctx_pages = list((active or page).context.pages)
+        except Exception:
+            return
+        for extra in ctx_pages:
+            if extra is page or any(extra is p
+                                    for p in _preexisting_pages):
+                continue
+            try:
+                extra.close()
+            except Exception:
+                pass
 
     def _teardown_owned():
         # Only called on the fallback path (we launched it, we close it).
@@ -1800,12 +2200,7 @@ def run_job(job_id: str, recipe: Dict, data_path: Optional[str] = None,
                     set_status(job_id, "error")
                     return
 
-            flow = recipe.get("flow", [])
-            if not flow:
-                set_summary(job_id, {"error": "recipe has no flow steps",
-                                     **stats})
-                set_status(job_id, "error")
-                return
+            flow = _flow
 
             active_page = page
             for i, row in enumerate(batch, start=start_idx + 1):
@@ -1894,19 +2289,7 @@ def run_job(job_id: str, recipe: Dict, data_path: Optional[str] = None,
                     except Exception as e:
                         log(job_id, f"  ⚠ Could not process video for tab {tab_idx + 1}: {e}")
 
-            if not owns_browser:
-                # Close tabs opened during the job; never the caller's
-                # original page (F7/M7).
-                try:
-                    ctx_pages = list(active_page.context.pages)
-                except Exception:
-                    ctx_pages = []
-                for extra in ctx_pages:
-                    if extra is not original_page:
-                        try:
-                            extra.close()
-                        except Exception:
-                            pass
+            _close_job_tabs(active_page)
 
             stats["outputs"] = get_outputs(job_id)
             stats["rows_completed"] = rows_completed
@@ -1924,10 +2307,22 @@ def run_job(job_id: str, recipe: Dict, data_path: Optional[str] = None,
             ulog(job_id, "summary", success=stats["success"], failed=stats["failed"],
                  failed_ids=stats.get("failed_ids", []))
 
+            if stats["failed"] and not stopped:
+                stats["completed_with_failures"] = True
+                stats["error"] = ("%d of %d row(s) failed"
+                                  % (stats["failed"],
+                                     stats["success"]
+                                     + stats["failed"]))
             set_summary(job_id, stats)
-            # A job that completed every row is done even if stop was
-            # requested at the very end; stopped only when rows remain.
-            set_status(job_id, "stopped" if stopped else "done")
+            # Lane8 H2: done only when nothing failed. All/any-failed
+            # jobs are "error" (also making them resume-eligible);
+            # stopped only when stop cut the run short.
+            if stopped:
+                set_status(job_id, "stopped")
+            elif stats["failed"]:
+                set_status(job_id, "error")
+            else:
+                set_status(job_id, "done")
 
         except Exception as e:
             log(job_id, f"\n💥 Fatal error: {e}")
@@ -1936,6 +2331,7 @@ def run_job(job_id: str, recipe: Dict, data_path: Optional[str] = None,
             set_status(job_id, "error")
             set_summary(job_id, {"error": str(e)})
     finally:
+        _close_job_tabs()
         if owns_browser:
             _teardown_owned()
         with _lock:

@@ -46,6 +46,17 @@ def clone_profile(manager, source_name, new_name, proxy=None,
     if source.get("deleted_at") is not None:
         raise ValueError(
             "source profile '%s' is in trash" % source_name)
+    # L6-05: cloning over a trashed name purged the trash first;
+    # a later clone failure then left nothing at all. Refuse like
+    # every importer (H4) — trash stays recoverable.
+    try:
+        _target = manager.get(new_name)
+    except KeyError:
+        _target = None
+    if _target is not None and _target.get("deleted_at") is not None:
+        raise ValueError(
+            "profile '%s' is in trash; restore or permanently "
+            "delete it before cloning over the name" % new_name)
     overrides = {k: source[k] for k in CLONE_FIELDS
                  if source.get(k) is not None}
     _ua_override = None
@@ -61,11 +72,21 @@ def clone_profile(manager, source_name, new_name, proxy=None,
             raise ValueError(
                 "extra_overrides may not set %s; use the named "
                 "clone_profile parameters" % ", ".join(bad))
+        # L6-24: identity/session fields used to be silently
+        # dropped — the caller believed e.g. remark applied.
+        # Refuse loudly like the named params above.
+        _dropped = sorted(set(extra_overrides) & {
+            "canvas_seed", "cookie_json", "cookies",
+            "platform_acct", "remark", "startup_urls"})
+        if _dropped:
+            raise ValueError(
+                "extra_overrides may not set %s; a clone never "
+                "copies identity/session fields"
+                % ", ".join(_dropped))
         for key, value in extra_overrides.items():
             if key == "user_agent":
                 _ua_override = value  # applied after identity reset
-            elif key not in ("canvas_seed", "cookie_json", "cookies",
-                             "platform_acct", "remark", "startup_urls"):
+            else:
                 overrides[key] = value
     persona = manager.create(
         new_name,

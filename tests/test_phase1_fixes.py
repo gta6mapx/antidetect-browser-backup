@@ -205,8 +205,20 @@ def _wait_forwarding(relay, echo_port, timeout=15):
     raise AssertionError("relay never forwarded again: %r" % (last,))
 
 
+@pytest.fixture()
+def _allow_loopback_target(monkeypatch):
+    # Lane5 target guard blocks private targets by design; the
+    # echo fixture is loopback, so exempt exactly 127.0.0.1 here.
+    import src.proxy.dns_doh as doh
+    real = doh.is_blocked_target
+    monkeypatch.setattr(
+        doh, "is_blocked_target",
+        lambda host: False if str(host) == "127.0.0.1"
+        else real(host))
+
+
 def test_b1_supervisor_rebinds_same_port_after_loop_death(
-        auth_upstream_and_echo):
+        auth_upstream_and_echo, _allow_loopback_target):
     from src.proxy.relay import LocalProxyRelay, RelayDeathWatchdog
     upstream_port, echo_port = auth_upstream_and_echo
     relay = LocalProxyRelay(
@@ -227,7 +239,8 @@ def test_b1_supervisor_rebinds_same_port_after_loop_death(
         relay.stop()
 
 
-def test_b1_attempts_reset_after_healthy_serve(auth_upstream_and_echo):
+def test_b1_attempts_reset_after_healthy_serve(
+        auth_upstream_and_echo, _allow_loopback_target):
     from src.proxy.relay import LocalProxyRelay
     upstream_port, echo_port = auth_upstream_and_echo
     relay = LocalProxyRelay(
@@ -249,7 +262,7 @@ def test_b1_attempts_reset_after_healthy_serve(auth_upstream_and_echo):
 
 
 def test_b1_rapid_deaths_declare_dead_and_watchdog_confirms(
-        auth_upstream_and_echo):
+        auth_upstream_and_echo, _allow_loopback_target):
     from src.proxy.relay import LocalProxyRelay, RelayDeathWatchdog
     upstream_port, echo_port = auth_upstream_and_echo
     relay = LocalProxyRelay(
@@ -361,8 +374,12 @@ def test_d2_preferences_allowlist_and_admin_only_adspower(gui):
             "SELECT value FROM settings WHERE key='adspower_api_key'"
         ).fetchone()[0]
     assert stored.startswith("enc:") and "canary-ads-key" not in stored
-    # Viewer GET denied outright (D8); member/admin: defaults only.
-    assert viewer.get("/api/preferences").status_code == 403
+    # Viewer GET: allowlisted defaults only, never the key
+    # (lane1/7 decision supersedes D8 deny-outright).
+    vresp = viewer.get("/api/preferences")
+    assert vresp.status_code == 200
+    assert "adspower_api_key" not in vresp.text
+    assert "canary-ads-key" not in vresp.text
     for tc in (member, admin):
         prefs = tc.get("/api/preferences").json()["preferences"]
         assert prefs.get("default_engine") == "patchright"

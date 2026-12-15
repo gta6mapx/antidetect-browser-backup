@@ -153,7 +153,7 @@ def _validate_persona(persona):
 
     :func:`src.fingerprints.validator.validate` dispatches on
     ``persona['engine']`` (Chromium checks for patchright profiles, the
-    23 Firefox checks otherwise).
+    27 Firefox checks otherwise).
 
     Returns None when the validator module is unavailable (caller decides
     how to report that) instead of failing.
@@ -325,20 +325,48 @@ def cmd_profile_launch(args):
             engine=persona.get("engine") or "camoufox")
     except ProfileLockedError as exc:
         _fail(str(exc))
+    browser = None
     try:
+        # F16: retry only on a signature TypeError BEFORE launch —
+        # a TypeError raised inside launch (browser already open)
+        # must never double-launch on the same dir.
+        import inspect as _inspect
         try:
-            browser = launch_profile(persona, headless=args.headless)
-        except TypeError:
-            try:
+            _params = _inspect.signature(launch_profile).parameters
+            _accepts_headless = "headless" in _params or any(
+                p.kind == _inspect.Parameter.VAR_KEYWORD
+                for p in _params.values())
+        except (TypeError, ValueError):
+            _accepts_headless = True
+        persona = dict(persona, _profile_lock=profile_lock)
+        try:
+            if _accepts_headless:
+                browser = launch_profile(
+                    persona, headless=args.headless)
+            else:
                 browser = launch_profile(persona)
-            except Exception as exc:
-                _fail("launch failed: %s" % exc)
         except Exception as exc:
             _fail("launch failed: %s" % exc)
         print("launched, press Ctrl+C")
         try:
             while True:
                 time.sleep(1)
+                # F16: detect window-close/kill like drive does.
+                _tree = getattr(browser, "_process_tree", None)
+                if _tree is not None and not _tree.uncertain \
+                        and _tree.is_dead():
+                    print("browser window closed")
+                    break
+                _ctx = getattr(browser, "browser", None)
+                try:
+                    _pages = list(_ctx.pages) if _ctx else []
+                except Exception:
+                    _pages = []
+                    print("browser closed externally")
+                    break
+                if _ctx is not None and not _pages:
+                    print("browser window closed")
+                    break
                 if getattr(browser, "relay_dead_reason", None):
                     print(browser.relay_dead_reason)
                     break
@@ -352,22 +380,17 @@ def cmd_profile_launch(args):
         except KeyboardInterrupt:
             print("\nclosing...")
         finally:
-            try:
-                browser.close()
-            except Exception:
-                pass
-            # Exit proof before lock release (same rule as GUI):
-            # if the browser tree survives close, finish it and
-            # only then free the profile dir.
-            try:
-                from src.profiles.lifecycle import capture_process_tree
-                tree = capture_process_tree(browser)
-                if tree is not None and not tree.is_dead():
-                    tree.finish(grace_s=5.0)
-            except Exception:
-                pass
+            if browser is not None:
+                from src.profiles.lifecycle import close_and_confirm
+                if not close_and_confirm(
+                        browser, lock=profile_lock,
+                        label="cli profile '%s'" % args.name):
+                    print("browser exit unconfirmed; profile lock "
+                          "retained until it is proven dead")
+                    profile_lock = None
     finally:
-        profile_lock.release()
+        if profile_lock is not None:
+            profile_lock.release()
 
 
 # --------------------------------------------------------------------------- #
@@ -961,9 +984,12 @@ def cmd_rpa_run(args):
     try:
         while True:
             st = mgr.job_status(job_id)
-            for line in st["log_tail"][seen:]:
+            # Lane8 L6: stream from absolute offset (log_tail caps
+            # at 100 and the old seen-index stalled/replayed).
+            lines, total = mgr.job_logs(job_id, seen)
+            for line in lines:
                 print(line)
-            seen = len(st["log_tail"])
+            seen = total
             pa = st.get("pending_action")
             if pa:
                 q = pa.get("question") or pa.get("type") or "input required"

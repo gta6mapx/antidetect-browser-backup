@@ -82,7 +82,22 @@ def test_proxy(host, port, timeout=5, ptype="http"):
 MAX_CANDIDATES = 200
 
 
-def fetch_and_test(max_proxies=20, workers=10, timeout=5, checker=None):
+def _direct_ip(timeout=5):
+    """This machine's direct exit IP (no proxy env), or None."""
+    try:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}))
+        req = urllib.request.Request(
+            "https://api.ipify.org",
+            headers={"User-Agent": "antidetect-browser/1.0"})
+        with opener.open(req, timeout=timeout) as resp:
+            return resp.read().decode().strip() or None
+    except Exception:
+        return None
+
+
+def fetch_and_test(max_proxies=20, workers=10, timeout=5, checker=None,
+                   direct_ip_fn=None):
     """Fetch free proxies and return only PROTOCOL-VERIFIED ones.
 
     Phase 3 / B6: candidates used to be bare-TCP-tested and handed
@@ -112,11 +127,34 @@ def fetch_and_test(max_proxies=20, workers=10, timeout=5, checker=None):
             return None
         if not result.get("ok"):
             return None
+        if result.get("transparent_xff"):
+            return None  # forwards the real IP in XFF
+        if direct and result.get("exit_ip") == direct:
+            return None  # bypassed / transparent: exit == direct
         return {**p, "latency_ms": result.get("latency_ms"),
                 "exit_ip": result.get("exit_ip"),
                 "verified": True,
-                "verification": "proxy protocol + exit IP"}
+                "transparency_checked": transparency_checked,
+                "verification": "proxy protocol + exit IP"
+                + (" + transparency" if transparency_checked
+                   else " (transparency NOT checked)")}
 
+    # Lane5 LOW-16 transparency: on the real path, compare the
+    # exit IP against this machine's direct IP and drop XFF-
+    # transparent proxies before they can be stored/assigned.
+    # Injected-checker tests skip the direct lookup and are
+    # labelled transparency_checked=False honestly.
+    direct = None
+    transparency_checked = False
+    if direct_ip_fn is not None:
+        try:
+            direct = direct_ip_fn()
+            transparency_checked = direct is not None
+        except Exception:
+            direct = None
+    elif checker is None:
+        direct = _direct_ip()
+        transparency_checked = direct is not None
     verified = []
     # M12: max_proxies must bound RUNTIME. The old break inside a
     # ``with ThreadPoolExecutor`` still waited for every queued

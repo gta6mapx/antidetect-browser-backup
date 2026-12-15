@@ -1,10 +1,7 @@
 # Direct dependencies (improvement #18). Edit THIS file, then regenerate
-# the pinned requirements.txt with:
-#   pip-compile --generate-hashes requirements.in -o requirements.txt
-# (pip-tools, BSD). Hashes could not be generated in the offline build
-# environment, so requirements.txt currently pins exact versions
-# without hashes; the first online regeneration should add them and
-# pc/update.bat can then install with --require-hashes.
+# the pinned requirements.txt lock (direct + transitive, Python
+# 3.12-3.14) - see the header of requirements.txt for how the current
+# lock was made and the still-pending --generate-hashes step.
 # Vendored browser/fingerprint code lives in vendor/ (no pip install
 # needed for those); the vendored camoufox package needs these deps.
 apify-fingerprint-datapoints
@@ -40,3 +37,4 @@ pydantic
 rookie-cookies>=0.5.0
 proxy-scraper-cli>=1.28.0
 psutil>=5.9
+typing_extensions

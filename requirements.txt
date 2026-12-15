@@ -1,19 +1,27 @@
-# Pinned direct dependencies (improvement #18) — exact versions from
-# the reference venv, generated from requirements.in. DO NOT EDIT by
-# hand: edit requirements.in and regenerate with
+# Pinned dependencies (improvement #18 + lane9 F9) - DO NOT EDIT by
+# hand: edit requirements.in, then regenerate this lock.
+#
+# Direct pins below are the tested reference versions. Transitive
+# pins were resolved 2026-12-15 with pip's resolver for
+# win_amd64/cp312, cp313 AND cp314 - all three resolutions were
+# identical (71 packages), so one lock serves Python 3.12-3.14.
+# Before this, 38 transitive deps floated at latest: any upstream
+# breaking/requires-python release would have broken setup/update
+# on the PC with no code change here. openpyxl is now pinned too,
+# and typing_extensions is a direct pin (vendored camoufox imports
+# it; it was previously satisfied only transitively).
+#
+# Hashes are still absent: generating the full --hash set needs
+# PyPI access for every wheel of every pin, and egress was down
+# when this lock was made. First online regeneration should run
 #   pip-compile --generate-hashes requirements.in -o requirements.txt
-# NOTE: hashes are absent because the build environment was offline
-# (pip-compile/pip download unavailable); versions are pinned so an
-# upstream breaking release cannot land untested. The first online
-# regeneration must add --hash lines; pc/update.bat should then use
-# --require-hashes. Transitive dependencies are resolved by pip
-# until that hashed lockfile exists.
-# openpyxl is the only unpinned entry (not present in the reference
-# venv to pin from); it is bounded <4. Pin it at the first online
-# regeneration. geoip2/python-ghost-cursor/starlette/anyio are direct
-# imports of src/ and were missing here (silent feature loss on a
-# fresh PC install) - pinned from the reference venv 2026-12-13.
-apify-fingerprint-datapoints==0.15.0
+# (pip-tools) and pc/*.bat should then add --require-hashes.
+# python-ghost-cursor/bezier must NEVER return here: bezier does
+# not support Python 3.14 and broke dashboard startup (2026-12-13);
+# ghost_click falls back to the built-in bezier path.
+
+# --- direct dependencies (see requirements.in) ---
+apify_fingerprint_datapoints==0.15.0
 cryptography==50.0.2
 language-tags==1.3.1
 numpy==2.5.3
@@ -41,12 +49,48 @@ mcp==1.30.0
 zstandard==0.25.0
 indexed_zstd==1.7.1
 click==8.5.0
+openpyxl==3.1.5
 pydantic==2.13.5
 rookie-cookies==0.6.0
 proxy-scraper-cli==1.28.0
 psutil==7.2.2
-openpyxl>=3.1,<4
+typing_extensions==4.16.0
 
-# python-ghost-cursor REMOVED 2026-12-13: its bezier dependency
-# does not support Python 3.14 (Husnain PC) and broke dashboard
-# startup. ghost_click falls back to built-in bezier path.
+# --- transitive dependencies (locked 2026-12-15) ---
+aiohappyeyeballs==2.7.1
+aiohttp==3.14.5
+aiosignal==1.4.0
+annotated-doc==0.0.7
+annotated-types==0.8.0
+attrs==26.1.0
+certifi==2026.11.20
+cffi==2.1.1
+charset-normalizer==3.5.3
+et_xmlfile==2.0.0
+frozenlist==1.8.0
+greenlet==3.5.6
+h11==0.16.0
+httpcore==1.0.9
+httpx-sse==0.4.3
+idna==3.22
+jsonschema==4.26.0
+jsonschema-specifications==2025.9.1
+markdown-it-py==4.3.0
+mdurl==0.1.2
+multidict==7.2.1
+opentelemetry-api==1.46.1
+propcache==0.5.4
+pycparser==3.12
+pydantic_core==2.46.5
+pydantic-settings==2.16.4
+pyee==13.0.1
+Pygments==2.21.0
+PyJWT==2.15.1
+python-dotenv==1.2.4
+referencing==0.37.0
+rpds-py==2026.9.1
+sse-starlette==3.8.0
+typing-inspection==0.4.5
+ua-parser-builtins==202610
+urllib3==2.8.0
+yarl==1.25.1

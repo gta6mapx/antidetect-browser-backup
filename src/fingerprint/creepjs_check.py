@@ -268,12 +268,34 @@ def fetch_creepjs_results(
             )
             ctx_kwargs: Dict[str, Any] = {}
             if persona:
+                # Full engine context (F13): locale/headers/touch/
+                # DPR/geolocation, not UA/tz/viewport only.
+                from src.fingerprint.client_hints import (
+                    derive_headers, derive_languages)
+                from src.fingerprint.spoofer import (
+                    context_identity_kwargs)
                 if persona.get("user_agent"):
                     ctx_kwargs["user_agent"] = persona["user_agent"]
                 if persona.get("timezone"):
                     ctx_kwargs["timezone_id"] = persona["timezone"]
-                if persona.get("viewport"):
-                    ctx_kwargs["viewport"] = persona["viewport"]
+                try:
+                    ctx_kwargs.update(
+                        context_identity_kwargs(persona))
+                except Exception:
+                    if persona.get("viewport"):
+                        ctx_kwargs["viewport"] = persona["viewport"]
+                ctx_kwargs["locale"] = derive_languages(persona)[0]
+                ctx_kwargs["extra_http_headers"] = derive_headers(
+                    persona)
+                ctx_kwargs["has_touch"] = False
+                ctx_kwargs["is_mobile"] = False
+                geo = persona.get("geolocation")
+                if isinstance(geo, dict) and geo.get(
+                        "latitude") is not None:
+                    ctx_kwargs["geolocation"] = {
+                        "latitude": geo["latitude"],
+                        "longitude": geo["longitude"]}
+                    ctx_kwargs["permissions"] = ["geolocation"]
             elif user_agent:
                 ctx_kwargs["user_agent"] = user_agent
             context = browser.new_context(**ctx_kwargs)
@@ -307,6 +329,9 @@ def fetch_creepjs_results(
             data["driver"] = via
             data["url"] = url
             data["scope"] = "persona" if persona else "vanilla"
+            if errors:
+                # Driver fallback must not be silent (F13).
+                data["driver_errors"] = list(errors)
             return data
         except CreepJSCheckError as e:
             errors.append(str(e))

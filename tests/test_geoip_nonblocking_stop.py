@@ -90,6 +90,7 @@ def test_stop_during_launch_before_browser_finalizes(monkeypatch):
     released = []
     entry = {
         "status": "starting",
+        "phase": "queued",  # F1: proven pre-browser
         "launched": None,
         "process_tree": None,
         "cancel": threading.Event(),

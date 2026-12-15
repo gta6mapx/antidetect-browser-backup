@@ -419,7 +419,8 @@ def test_new_identity_wipes_data_keeps_profile(env):
     assert not (pdir / "cookies.sqlite").exists()
     # Extensions survive; wiped data is in the trash folder.
     assert (pdir / "extensions" / "ext1" / "manifest.json").exists()
-    assert os.path.isdir(r["data"]["trash_path"])
+    assert "trash_path" not in r["data"]
+    assert os.path.isdir(os.path.join(env["tmp"], "adspower-new-identity-trash", r["data"]["trash_name"]))
     after = env["manager"].get("alpha")
     assert after["group_name"] == "G1"
     assert after.get("cookie_json") is None

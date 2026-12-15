@@ -1,3 +1,5 @@
-# Agent access — MCP server dependencies (kept separate from the app:
-# the dashboard itself does not need these).
-mcp<2
+# Agent access - MCP server dependencies (kept separate from the app:
+# the dashboard itself does not need these). Pinned to the same
+# mcp version as requirements.txt so a standalone install cannot
+# drift from the tested one (lane9 F9).
+mcp==1.30.0

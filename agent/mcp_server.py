@@ -129,8 +129,12 @@ def _call(method, path, body=None, timeout=120):
     req.add_header("Authorization", "Bearer " + KEY)
     if data is not None:
         req.add_header("Content-Type", "application/json")
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None
+    _opener = urllib.request.build_opener(_NoRedirect)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _opener.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
         raw = exc.read().decode("utf-8", "replace")

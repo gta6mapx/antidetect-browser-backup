@@ -125,6 +125,27 @@ def load_saved_tabs(user_data_dir) -> list:
     return normalize_startup_urls(tabs)[:MAX_TABS]
 
 
+def _load_saved_tabs_uncapped(user_data_dir) -> list:
+    """All saved tabs without the MAX_TABS cap (F22 accounting)."""
+    path = tabs_file_path(user_data_dir)
+    if not path:
+        return []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return []
+    tabs = data.get("tabs") if isinstance(data, dict) else data
+    # normalize caps at MAX_TABS; bypass by chunking.
+    items = tabs if isinstance(tabs, list) else [tabs]
+    out = []
+    for i in range(0, len(items), MAX_TABS):
+        for url in normalize_startup_urls(items[i:i + MAX_TABS]):
+            if url not in out:
+                out.append(url)
+    return out
+
+
 def collect_tab_urls(pages) -> list:
     """Collect persistable URLs from an iterable of pages.
 
@@ -195,11 +216,44 @@ def save_tabs(user_data_dir, urls, allow_empty=False) -> bool:
 
 # URLs that restore failed/timed out on, per profile dir (M3): a close
 # snapshot must not erase a tab that never got restored this launch.
-_PENDING_RESTORE = {}
+# F22: keyed by dir identity (path + inode/ctime) with an expiry —
+# a deleted+recreated profile at the same path must not resurrect
+# the old profile's pending tabs, and entries never live forever.
+_PENDING_RESTORE = {}  # key -> (expires_at, [urls])
+_PENDING_TTL_S = 3600.0
 
 
 def _pending_key(user_data_dir):
-    return os.path.abspath(user_data_dir) if user_data_dir else None
+    if not user_data_dir:
+        return None
+    ident = ""
+    try:
+        st = os.stat(user_data_dir)
+        ident = "%s:%s" % (st.st_ino, int(st.st_ctime))
+    except OSError:
+        pass
+    return (os.path.abspath(user_data_dir), ident)
+
+
+def _pending_get(key):
+    entry = _PENDING_RESTORE.get(key)
+    if entry is None:
+        return []
+    expires, urls = entry
+    if time.time() > expires:
+        _PENDING_RESTORE.pop(key, None)
+        return []
+    return list(urls)
+
+
+def _pending_set(key, urls):
+    if key is None:
+        return
+    if urls:
+        _PENDING_RESTORE[key] = (time.time() + _PENDING_TTL_S,
+                                 list(urls))
+    else:
+        _PENDING_RESTORE.pop(key, None)
 
 
 def snapshot_tabs(context_or_pages, user_data_dir) -> bool:
@@ -227,10 +281,17 @@ def snapshot_tabs(context_or_pages, user_data_dir) -> bool:
             except Exception:
                 continue
         urls = collect_tab_urls(pages)
-        pending = _PENDING_RESTORE.pop(_pending_key(user_data_dir), [])
+        key = _pending_key(user_data_dir)
+        pending = _pending_get(key)
+        leftover = []
         for url in pending:
-            if url not in urls and len(urls) < MAX_TABS:
+            if url in urls:
+                continue
+            if len(urls) < MAX_TABS:
                 urls.append(url)
+            else:
+                leftover.append(url)  # F22: stays pending, not dropped
+        _pending_set(key, leftover)
         if not urls and pages and readable_live == 0:
             # Dying browser: never erase saved tabs (M4).
             return save_tabs(user_data_dir, [], allow_empty=False)
@@ -264,19 +325,22 @@ def open_startup_and_saved_tabs(context, initial_page, startup_urls,
     """
     try:
         startup = normalize_startup_urls(startup_urls)
-        saved = (load_saved_tabs(user_data_dir)
+        saved = (_load_saved_tabs_uncapped(user_data_dir)
                  if user_data_dir and restore_tabs is not False else [])
-        urls = (startup + [u for u in saved if u not in startup])[:MAX_TABS]
+        combined = startup + [u for u in saved if u not in startup]
+        urls = combined[:MAX_TABS]
+        # F22: saved tabs truncated by the cap are pending, never
+        # silently dropped (next snapshot used to erase them).
+        failed = [u for u in combined[MAX_TABS:] if u in saved]
         if not urls:
             return initial_page
-        failed = []
 
         def _record_pending():
             if failed and user_data_dir:
                 key = _pending_key(user_data_dir)
                 merged = list(dict.fromkeys(
-                    _PENDING_RESTORE.get(key, []) + failed))
-                _PENDING_RESTORE[key] = merged[:MAX_TABS]
+                    _pending_get(key) + failed))
+                _pending_set(key, merged)
         deadline = time.monotonic() + RESTORE_BUDGET_S
 
         try:

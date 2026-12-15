@@ -46,18 +46,52 @@ _GREASE_VERSION = "8"
 _GREASE_FULL_VERSION = "8.0.0.0"
 
 
+def parse_bool(value, default=False):
+    """Strict persona boolean (lane3 F8).
+
+    Only True / 1 / "true" / "1" / "yes" are true; the string
+    "false" (imported personas) must not invert noise/DNT/battery
+    toggles via Python truthiness. None -> ``default``.
+    """
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value == 1
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes", "on")
+    return default
+
+
+def ensure_canvas_seed(persona: dict) -> bool:
+    """Mint+persist-in-place a canvas_seed when missing (F9).
+
+    Returns True when a seed was minted (caller persists). Manager
+    wiring: call in repair_and_persist / create so seedless
+    imported personas stop drifting with exit geo.
+    """
+    if isinstance(persona.get("canvas_seed"), str) \
+            and persona["canvas_seed"]:
+        return False
+    import secrets
+    persona["canvas_seed"] = secrets.token_hex(8)
+    return True
+
+
 def _seed_material(persona: dict) -> str:
     """Stable seed material; never the profile name (L1: a rename must
     not change presented identity). canvas_seed is the pinned source;
-    the fallback hashes device fields a rename does not touch."""
+    the fallback hashes DEVICE fields only — never locale/timezone
+    (lane3 F9: an ip-mode exit change redrew GPU/battery/hints for
+    seedless personas)."""
     if persona.get("canvas_seed"):
         return str(persona["canvas_seed"])
     screen = persona.get("screen") or {}
     return "|".join(str(x or "") for x in (
         persona.get("user_agent"), persona.get("os"),
         persona.get("platform"), screen.get("width"),
-        screen.get("height"), persona.get("webgl_renderer"),
-        persona.get("locale"), persona.get("timezone")))
+        screen.get("height"), persona.get("webgl_renderer")))
 
 
 def _seed_int(persona: dict, salt: str) -> int:
@@ -80,12 +114,40 @@ def persona_os(persona: dict) -> str:
     return "linux"
 
 
+def _installed_chromium_full(major):
+    """Installed Chromium full build for ``major``, or None (F7).
+
+    Real Chrome's UA is reduced (153.0.0.0) but fullVersionList /
+    uaFullVersion carry the real build (153.0.8010.x); presenting
+    the reduced form there is a fabricated-version tell. Only used
+    when the installed major matches the persona UA major.
+    """
+    full = None
+    try:
+        from src.engines.patchright_engine import (
+            installed_chromium_version)
+        installed = installed_chromium_version()
+        if installed and str(installed[0]) == str(major) \
+                and installed[1] and "." in str(installed[1]):
+            candidate = str(installed[1]).strip()
+            parts = candidate.split(".")
+            if len(parts) >= 3 and parts[0] == str(major) \
+                    and any(p not in ("0", "") for p in parts[1:]):
+                while len(parts) < 4:
+                    parts.append("0")
+                full = ".".join(parts[:4])
+    except Exception:
+        full = None
+    return full
+
+
 def chrome_version(persona: dict):
     """``(major_str, full_str)`` from the persona UA, or None.
 
     None for non-Chrome UAs (Firefox personas have no Client Hints).
-    A bare ``Chrome/153`` UA is padded to ``153.0.0.0`` for the
-    full-version fields, matching Chrome's reduced-UA behaviour.
+    A reduced ``Chrome/153.0.0.0`` UA keeps the reduced UA string
+    but the full-version fields use the installed binary's real
+    build when majors match (lane3 F7).
     """
     match = _CHROME_RE.search(str(persona.get("user_agent") or ""))
     if not match:
@@ -94,7 +156,12 @@ def chrome_version(persona: dict):
     parts = full.split(".")
     while len(parts) < 4:
         parts.append("0")
-    return parts[0], ".".join(parts[:4])
+    full = ".".join(parts[:4])
+    if full == "%s.0.0.0" % parts[0]:
+        installed_full = _installed_chromium_full(parts[0])
+        if installed_full:
+            full = installed_full
+    return parts[0], full
 
 
 def derive_user_agent_data(persona: dict, presented_renderer=None):
@@ -205,6 +272,8 @@ def effective_locale(persona: dict) -> str:
                 derived = None
             if derived:
                 return derived
+            if len(str(country)) == 2 and str(country).isalpha():
+                return "en-%s" % str(country).upper()
             # Resolver already derived eff["locale"] from this
             # country; trust it over a timezone re-derivation.
             if persona.get("locale"):
@@ -303,6 +372,6 @@ def derive_headers(persona: dict) -> dict:
             for entry in data["brands"])
         headers["sec-ch-ua-mobile"] = "?0"
         headers["sec-ch-ua-platform"] = '"%s"' % data["platform"]
-    if persona.get("do_not_track"):
+    if parse_bool(persona.get("do_not_track")):
         headers["DNT"] = "1"
     return headers

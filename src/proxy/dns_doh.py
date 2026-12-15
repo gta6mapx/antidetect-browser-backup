@@ -1,0 +1,926 @@
+"""Country-matched DNS-over-HTTPS resolution inside the local relay.
+
+Why this exists (whoer DNS Singapore, Dec 14 2026): with a SOCKS5
+proxy the browser hands hostnames to the proxy and the *proxy
+provider's* resolver answers — Decodo's resolver egresses via Google
+in Singapore, so whoer showed DNS=Singapore for a Frankfurt exit.
+Browser-native DoH cannot fix that: verified on the VM with CONNECT
+capture that (a) Camoufox/Firefox TRR prefs never produce a DoH
+connection through the proxy (hostname still goes to SOCKS), and
+(b) Chromium disables Secure DNS when a proxy is configured
+(hostname goes to SOCKS). The resolver choice therefore has to be
+made by our own relay: it intercepts the CONNECT hostname, resolves
+it via a chosen DoH provider *through the upstream proxy* (so the
+provider sees the proxy exit, and a country-pinned provider answers
+from that country), then CONNECTs upstream to the resulting IP.
+
+Fail-closed: if DoH resolution fails the connection fails — the
+hostname is never handed to the upstream resolver as a fallback
+(that fallback is exactly the Singapore leak). The one hostname the
+upstream resolver still sees is the DoH provider's own, which reveals
+nothing about visited sites.
+
+Adversarial re-test (Dec 15 2026) hardened this module:
+* resolutions run in parallel (per-host in-flight dedupe + a
+  concurrency cap) with a keep-alive connection pool to the DoH
+  provider — the first version serialized every hostname behind one
+  lock and one fresh TCP+TLS dial, so a page with 20 hosts on a slow
+  net took 20x the DoH latency;
+* a total time budget per query (slow-drip responses cannot hold a
+  slot forever);
+* custom endpoints are validated (https only, http only for
+  loopback dev) — an invalid stored URL falls back to the
+  country provider with a loud log instead of bricking the profile;
+* loopback / private / intranet targets are BLOCKED in the relay
+  (fail-closed, one policy for ``localhost``, ``127.0.0.1`` and
+  ``::1`` alike — a proxied profile must never reach this machine's
+  or the proxy provider's local services, and intranet names never
+  leak to the DoH provider);
+* all A/AAAA answers are returned so the relay can fall through to
+  the next IP when the first refuses;
+* negative caching + a bounded cache.
+
+Persona contract (flat persona):
+  dns_mode: "auto" (default) | "doh" | "proxy"
+    auto  -> doh when the profile has a proxy, untouched otherwise
+    doh   -> always DoH-through-proxy (needs a proxy; without one
+             there is no tunnel to carry it, so it stays off and
+             the launch log says so)
+    proxy -> legacy behaviour: upstream resolver answers
+  dns_doh_url: optional custom https DoH endpoint override.
+
+SOCKS4 exception (lane5 HIGH-1): base SOCKS4 has no hostname field,
+so ``proxy`` mode would resolve every hostname LOCALLY (the exact
+leak DoH exists to prevent) and pproxy would send ``user:pass`` as
+the SOCKS4 userid. For socks4 upstreams DoH interception is therefore
+forced regardless of mode (``forced_doh_reason`` in the plan), and
+the relay sends the username only as userid. There is no silent
+local-DNS path.
+"""
+
+import asyncio
+import base64
+import ipaddress
+import logging
+import secrets
+import ssl
+import struct
+import time
+from urllib.parse import urlsplit
+
+_log = logging.getLogger(__name__)
+
+#: Country-pinned DoH providers (free, no account, reputable).
+#: DE: Digitalcourage e.V. (German non-profit, no-logging policy,
+#: servers in Germany) — whoer DNS should read Germany.
+_COUNTRY_PROVIDERS = {
+    "DE": ("Digitalcourage (DE)", "https://dns3.digitalcourage.de/dns-query"),
+    "AT": ("Digitalcourage (DE)", "https://dns3.digitalcourage.de/dns-query"),
+    "CH": ("Quad9 (CH)", "https://dns.quad9.net/dns-query"),
+    "SE": ("Mullvad (SE)", "https://dns.mullvad.net/dns-query"),
+}
+#: Default: Quad9 anycast — queried through the proxy exit, so the
+#: answering node is USUALLY near the exit country, but anycast is
+#: not country-pinned: the answering node may egress in a neighbour
+#: country (lane5 HIGH-3). Plans label this honestly
+#: (``country_guaranteed=False``) instead of claiming a match.
+_DEFAULT_PROVIDER = ("Quad9 (anycast via proxy exit, "
+                     "NOT country-guaranteed)",
+                     "https://dns.quad9.net/dns-query")
+
+DNS_MODES = ("auto", "doh", "proxy")
+
+_MAX_CACHE = 1024
+_NEGATIVE_TTL_S = 10.0
+_MAX_PARALLEL = 16
+_MAX_POOL = 8
+
+
+def validate_doh_url(url):
+    """Return an error string, or None when ``url`` is a usable DoH
+    endpoint. https only (http would send DNS in plaintext through
+    the proxy), except http on loopback for local dev/test servers.
+    No credentials in the URL (they would end up in logs)."""
+    if not isinstance(url, str) or not url.strip():
+        return "dns_doh_url must be a non-empty https URL"
+    parts = urlsplit(url.strip())
+    if parts.scheme.lower() not in ("https", "http"):
+        return "dns_doh_url must start with https://"
+    if not parts.hostname:
+        return "dns_doh_url has no host"
+    if parts.username or parts.password:
+        return "dns_doh_url must not contain credentials"
+    try:
+        port = parts.port
+    except ValueError:
+        return "dns_doh_url has an invalid port"
+    if port is not None and not (1 <= port <= 65535):
+        return "dns_doh_url has an invalid port"
+    if parts.scheme.lower() == "http":
+        host = parts.hostname.lower()
+        loopback = host in ("localhost",) or host.endswith(".localhost")
+        if not loopback:
+            try:
+                loopback = ipaddress.ip_address(host).is_loopback
+            except ValueError:
+                loopback = False
+        if not loopback:
+            return ("dns_doh_url must use https:// "
+                    "(http would send DNS in plaintext)")
+    return None
+
+
+def is_local_host(host):
+    """True for localhost and *.localhost names."""
+    h = str(host or "").strip().lower().rstrip(".")
+    return h == "localhost" or h.endswith(".localhost")
+
+
+#: Intranet suffixes that must never leak to a DoH provider or the
+#: upstream resolver, and must never be dialed through the proxy
+#: into the provider's LAN (lane5 MED-9).
+_INTRANET_SUFFIXES = (".local", ".lan", ".internal", ".home",
+                      ".corp", ".intranet", ".localdomain")
+
+
+def is_blocked_target(host):
+    """True when a relay target must be refused fail-closed.
+
+    One policy for every loopback spelling (lane5 HIGH-2):
+    ``localhost``/``*.localhost``, loopback/private/reserved/
+    link-local/multicast IP literals, intranet suffixes and
+    single-label names (``printer``) are all blocked — never dialed
+    directly (local-service reachability from profile content),
+    never sent to DoH/upstream DNS (intranet-name leak), never
+    CONNECTed into the proxy provider's LAN. Public hostnames and
+    global IP literals pass.
+    """
+    h = str(host or "").strip().lower().rstrip(".")
+    if not h:
+        return True
+    if is_local_host(h) or h.endswith(_INTRANET_SUFFIXES):
+        return True
+    try:
+        return not ipaddress.ip_address(h).is_global
+    except ValueError:
+        pass
+    return "." not in h  # single-label intranet name
+
+
+def _is_global_ip(ip):
+    try:
+        return ipaddress.ip_address(str(ip)).is_global
+    except ValueError:
+        return False
+
+
+def http_status_code(status_line):
+    """Parse the numeric status from an HTTP status line, or None.
+
+    Lane5 MED-4: substring checks (``b" 200" in status``) accepted
+    ``407 Proxy Authentication Required 200`` as an open tunnel.
+    Only the status-code token counts.
+    """
+    if isinstance(status_line, bytes):
+        status_line = status_line.decode("latin1", "replace")
+    parts = str(status_line or "").strip().split()
+    if len(parts) < 2 or not parts[0].upper().startswith("HTTP/"):
+        return None
+    try:
+        return int(parts[1])
+    except ValueError:
+        return None
+
+
+def locale_region(locale):
+    """ISO-2 region from a BCP47 locale, or None (lane5 HIGH-3).
+
+    ``de-DE-u-co-phonebk`` -> DE (extension subtags after the ``u``
+    singleton are not the region); ``es-419`` -> None (419 is a
+    UN M.49 area, not a country); ``zh-Hant-TW`` -> TW (script
+    skipped). The old rsplit("-") parse missed all three shapes.
+    """
+    parts = str(locale or "").strip().replace("_", "-").split("-")
+    if len(parts) < 2 or not parts[0].isalpha():
+        return None
+    for sub in parts[1:]:
+        if len(sub) == 1:
+            break  # extension/private-use singleton: region is past
+        if len(sub) == 4 and sub.isalpha():
+            continue  # script subtag
+        if len(sub) == 2 and sub.isalpha():
+            return sub.upper()
+        if len(sub) == 3 and sub.isdigit():
+            return None  # area code, not a country
+        # variant subtags: keep scanning
+    return None
+
+
+def persona_country(persona):
+    """Best-known persona/proxy country (ISO-2) or None.
+
+    Order: effective exit country (set by launch persona
+    resolution), timezone country, locale region. ``timezone_mode=
+    real`` presents the HOST zone, so the stored timezone must not
+    pick the DNS country (lane5 HIGH-3).
+    """
+    return persona_country_source(persona)[0]
+
+
+def persona_country_source(persona):
+    """(country, source) where source is exit|timezone|locale|None."""
+    if not isinstance(persona, dict):
+        return None, None
+    country = str(persona.get("_effective_country") or "").strip().upper()
+    if len(country) == 2 and country.isalpha():
+        return country, "exit"
+    tz_mode = str(persona.get("timezone_mode") or "ip").strip().lower()
+    if tz_mode != "real":
+        try:
+            from src.proxy.geosync import country_from_timezone
+            country = country_from_timezone(persona.get("timezone"))
+            if country:
+                return country, "timezone"
+        except Exception:
+            pass
+    region = locale_region(persona.get("locale"))
+    if region:
+        return region, "locale"
+    return None, None
+
+
+def dns_plan(persona, default_mode=None):
+    """Resolve the DNS plan for a persona launch.
+
+    Returns dict {mode, effective_mode, doh_url, provider, country,
+    country_source, country_guaranteed, active, warnings, ...}
+    where ``active`` means relay DoH interception should run. Pure.
+    An invalid custom endpoint never bricks the profile: it falls
+    back to the country provider and ``custom_invalid`` carries the
+    reason for the launch log. SOCKS4 forces DoH (HIGH-1: proxy
+    mode would resolve locally). Anycast/custom providers are
+    labelled ``country_guaranteed=False`` (HIGH-3).
+    """
+    persona = persona if isinstance(persona, dict) else {}
+    mode = str(persona.get("dns_mode") or default_mode or "auto").lower()
+    if mode not in DNS_MODES:
+        mode = "auto"
+    country, country_source = persona_country_source(persona)
+    custom = str(persona.get("dns_doh_url") or "").strip()
+    custom_invalid = None
+    pinned = country in _COUNTRY_PROVIDERS
+    if custom:
+        custom_invalid = validate_doh_url(custom)
+        if custom_invalid:
+            provider, url = _COUNTRY_PROVIDERS.get(
+                country, _DEFAULT_PROVIDER)
+            provider = provider + " (custom dns_doh_url invalid: %s)" \
+                % custom_invalid
+            guaranteed = pinned
+        else:
+            provider, url = "custom (country not guaranteed)", custom
+            guaranteed = False
+    else:
+        provider, url = _COUNTRY_PROVIDERS.get(country, _DEFAULT_PROVIDER)
+        guaranteed = pinned
+    proxy = persona.get("proxy") if isinstance(
+        persona.get("proxy"), dict) else {}
+    has_proxy = bool(proxy)
+    ptype = str(proxy.get("type") or "").strip().lower()
+    warnings = []
+    forced = None
+    effective_mode = mode
+    if has_proxy and ptype.startswith("socks4") and mode == "proxy":
+        # HIGH-1 fail-closed: SOCKS4 cannot carry a hostname, so
+        # proxy mode = local resolution of every visited name.
+        effective_mode = "doh"
+        forced = ("socks4 + dns_mode=proxy would resolve hostnames "
+                  "locally (SOCKS4 has no hostname field); DoH "
+                  "interception forced")
+        warnings.append(forced)
+    active = has_proxy and effective_mode in ("auto", "doh")
+    if mode == "doh" and not has_proxy:
+        warnings.append(
+            "dns_mode=doh but profile has no proxy: DoH inactive, "
+            "system DNS applies (no tunnel to carry DoH)")
+    if active and not guaranteed:
+        warnings.append(
+            "DNS provider is not country-pinned for %s; answering "
+            "node country is not guaranteed" % (country or "unknown"))
+    if active and country_source != "exit":
+        warnings.append(
+            "DNS country from %s, not verified against the actual "
+            "proxy exit" % (country_source or "no source"))
+    return {"mode": mode, "effective_mode": effective_mode,
+            "doh_url": url, "provider": provider,
+            "country": country, "country_source": country_source,
+            "country_guaranteed": guaranteed, "active": active,
+            "has_proxy": has_proxy, "custom_invalid": custom_invalid,
+            "forced_doh_reason": forced, "warnings": warnings}
+
+
+def _stored_default_dns_mode():
+    """Operator ``default_dns_mode`` preference, or None (MED-5).
+
+    Read-only sqlite peek at the profiles DB settings table; never
+    creates the DB/file as a launch side effect.
+    """
+    try:
+        import os
+        import sqlite3
+        from src import paths as _paths
+        db = _paths.profiles_db()
+        if not os.path.exists(db):
+            return None
+        conn = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
+        try:
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key = ?",
+                ("default_dns_mode",)).fetchone()
+        finally:
+            conn.close()
+        value = str(row[0]).strip().lower() if row and row[0] else None
+        return value if value in DNS_MODES else None
+    except Exception:
+        return None
+
+
+def launch_dns_plan(persona, default_mode=None, exit_resolver=None):
+    """DNS plan for a real launch (lane5 HIGH-3 + MED-5).
+
+    Threads the operator ``default_dns_mode`` setting (previously
+    dead: saved but never passed to any launch site) and, when ip
+    modes are in play and no effective country is set yet, resolves
+    the ACTUAL exit geo first (cached ``resolve_exit_geo``, same as
+    Patchright) so Camoufox no longer picks the DNS provider from a
+    stale stored timezone while its geoip presents the exit's
+    timezone/locale. Resolution failure keeps the stored-persona
+    plan with an explicit unverified warning — never silent.
+    """
+    persona = persona if isinstance(persona, dict) else {}
+    if default_mode is None and not persona.get("dns_mode"):
+        default_mode = _stored_default_dns_mode()
+    plan = dns_plan(persona, default_mode=default_mode)
+    if not plan["active"] or persona.get("_effective_country"):
+        return plan
+    tz_mode = str(persona.get("timezone_mode") or "ip").lower()
+    lang_mode = str(persona.get("language_mode") or "ip").lower()
+    if tz_mode != "ip" and lang_mode != "ip":
+        return plan  # custom/real identity: stored values present
+    try:
+        if exit_resolver is not None:
+            geo = exit_resolver(persona)
+        else:
+            from src.fingerprint.effective import resolve_exit_geo
+            geo = resolve_exit_geo(persona)
+    except Exception:
+        geo = None
+    country = str((geo or {}).get("country") or "").strip().upper()
+    if len(country) == 2 and country.isalpha():
+        resolved = dict(persona, _effective_country=country)
+        return dns_plan(resolved, default_mode=default_mode)
+    plan = dict(plan)
+    plan["warnings"] = list(plan["warnings"]) + [
+        "proxy exit country could not be verified before launch; "
+        "DNS provider chosen from stored persona"]
+    return plan
+
+
+def _build_query(host, qtype):
+    txid = secrets.randbelow(0x10000)
+    header = struct.pack(">HHHHHH", txid, 0x0100, 1, 0, 0, 0)
+    qname = b"".join(bytes([len(part)]) + part.encode("idna")
+                     for part in host.rstrip(".").split(".")) + b"\x00"
+    return txid, header + qname + struct.pack(">HH", qtype, 1)
+
+
+def _decode_name(data, offset):
+    """Decode a (possibly compressed) DNS name -> (name, next_off).
+
+    Loop/bounds-safe: compression pointers must point backwards
+    into the message and are followed at most 16 times.
+    """
+    labels, next_off, jumps = [], None, 0
+    while True:
+        if offset >= len(data):
+            raise OSError("DoH response name out of bounds")
+        length = data[offset]
+        if length == 0:
+            if next_off is None:
+                next_off = offset + 1
+            break
+        if length & 0xC0 == 0xC0:
+            if offset + 2 > len(data):
+                raise OSError("DoH response name out of bounds")
+            pointer = ((length & 0x3F) << 8) | data[offset + 1]
+            if next_off is None:
+                next_off = offset + 2
+            jumps += 1
+            if jumps > 16 or pointer >= len(data):
+                raise OSError("DoH response name pointer loop")
+            offset = pointer
+            continue
+        if length & 0xC0:
+            raise OSError("DoH response bad name label")
+        offset += 1
+        if offset + length > len(data):
+            raise OSError("DoH response name out of bounds")
+        raw_label = data[offset:offset + length]
+        try:
+            labels.append(raw_label.decode("idna"))
+        except (UnicodeError, ValueError):
+            labels.append(raw_label.decode("ascii", "replace"))
+        offset += length
+    return ".".join(labels).lower().rstrip("."), next_off
+
+
+def _parse_answers(data, qtype, txid=None, qname=None):
+    """Extract A/AAAA answers + min TTL from a DNS wire response.
+
+    Lane5 MED-11 validation: QR must be set, TC clear (truncated
+    answers are an error, never partial truth), opcode 0, the
+    question must echo qname/qtype/qclass, answer owners must be
+    the qname or in its CNAME chain, and rdlen must match the
+    qtype exactly (an A answer with 16-byte rdata is refused, not
+    reinterpreted as IPv6). SERVFAIL is an error; NXDOMAIN is a
+    real empty answer.
+    """
+    if len(data) < 12:
+        raise OSError("DoH response too short")
+    rtxid, flags, qd, an, _ns, _ar = struct.unpack(">HHHHHH", data[:12])
+    if txid is not None and rtxid != txid:
+        raise OSError("DoH response txid mismatch")
+    if not flags & 0x8000:
+        raise OSError("DoH response QR bit clear (not a response)")
+    if flags & 0x0200:
+        raise OSError("DoH response truncated (TC set)")
+    if (flags >> 11) & 0xF:
+        raise OSError("DoH response opcode not QUERY")
+    rcode = flags & 0x000F
+    if rcode == 3:
+        return [], 0  # NXDOMAIN: a real "no such host" answer
+    if rcode != 0:
+        raise OSError("DoH DNS error rcode=%d" % rcode)
+    if qd < 1:
+        raise OSError("DoH response has no question")
+    offset = 12
+    question_name = None
+    for i in range(qd):
+        name, offset = _decode_name(data, offset)
+        if offset + 4 > len(data):
+            raise OSError("DoH response question truncated")
+        qqtype, qqclass = struct.unpack(">HH", data[offset:offset + 4])
+        offset += 4
+        if i == 0:
+            question_name = name
+            if qqtype != qtype or qqclass != 1:
+                raise OSError("DoH response question mismatch")
+    expected = str(qname or question_name or "").lower().rstrip(".")
+    if qname and question_name != expected:
+        raise OSError("DoH response question name mismatch")
+    # Owners allowed: qname plus every CNAME target chained from it.
+    allowed = {expected}
+    records = []
+    for _ in range(an):
+        owner, offset = _decode_name(data, offset)
+        if offset + 10 > len(data):
+            raise OSError("DoH response answer truncated")
+        rtype, rclass, ttl, rdlen = struct.unpack(
+            ">HHIH", data[offset:offset + 10])
+        offset += 10
+        if offset + rdlen > len(data):
+            raise OSError("DoH response rdata truncated")
+        rdata_off = offset
+        rdata = data[offset:offset + rdlen]
+        offset += rdlen
+        records.append((owner, rtype, rclass, ttl, rdlen, rdata,
+                        rdata_off))
+        if rtype == 5 and owner in allowed:  # CNAME
+            target, _ = _decode_name(data, rdata_off)
+            if target:
+                allowed.add(target)
+    ips, min_ttl = [], None
+    want_rdlen = 4 if qtype == 1 else 16 if qtype == 28 else None
+    for owner, rtype, rclass, ttl, rdlen, rdata, _off in records:
+        if rtype != qtype:
+            continue
+        if owner not in allowed:
+            raise OSError("DoH answer owner outside CNAME chain")
+        if rclass != 1 or rdlen != want_rdlen:
+            raise OSError("DoH answer class/rdlen mismatch")
+        ips.append(str(ipaddress.ip_address(rdata)))
+        min_ttl = ttl if min_ttl is None else min(min_ttl, ttl)
+    seen, out = set(), []
+    for ip in ips:
+        if ip not in seen:
+            seen.add(ip)
+            out.append(ip)
+    return out, (min_ttl or 0)
+
+
+async def _dial_upstream(proxy, host, port, timeout=10.0):
+    """Open a TCP stream to host:port THROUGH the upstream proxy.
+
+    Supports socks5/socks5h/socks4/socks4a (with auth) and
+    http/https CONNECT (https = TLS to the proxy itself first).
+    Returns (reader, writer). The hostname is sent unresolved —
+    used only for the DoH provider's own hostname.
+    """
+    ptype = str(proxy.get("type") or "http").lower()
+    if proxy.get("password") and not proxy.get("username"):
+        # MED-10: never silently dial unauthenticated.
+        raise OSError("proxy has a password but no username; "
+                      "refusing to dial unauthenticated")
+    reader, writer = await asyncio.wait_for(
+        asyncio.open_connection(str(proxy["host"]), int(proxy["port"])),
+        timeout)
+    try:
+        if ptype in ("socks5", "socks5h"):
+            user = proxy.get("username") or ""
+            password = proxy.get("password") or ""
+            if user:
+                writer.write(b"\x05\x02\x00\x02")
+            else:
+                writer.write(b"\x05\x01\x00")
+            await writer.drain()
+            resp = await asyncio.wait_for(reader.readexactly(2), timeout)
+            if resp[0] != 0x05:
+                raise OSError("upstream SOCKS greeting version %d"
+                              % resp[0])
+            if resp[1] == 0x02:
+                u, p = user.encode(), password.encode()
+                if len(u) > 255 or len(p) > 255:
+                    raise OSError("upstream SOCKS credential too long")
+                writer.write(b"\x01" + bytes([len(u)]) + u
+                             + bytes([len(p)]) + p)
+                await writer.drain()
+                resp = await asyncio.wait_for(
+                    reader.readexactly(2), timeout)
+                if resp[0] != 0x01 or resp[1] != 0x00:
+                    raise OSError("upstream SOCKS auth refused")
+            elif resp[1] != 0x00:
+                raise OSError("upstream SOCKS method refused")
+            host_b = host.encode("idna")
+            if len(host_b) > 255:
+                raise OSError("DoH hostname too long")
+            writer.write(b"\x05\x01\x00\x03" + bytes([len(host_b)])
+                         + host_b + struct.pack(">H", port))
+            await writer.drain()
+            head = await asyncio.wait_for(reader.readexactly(4), timeout)
+            if head[0] != 0x05 or head[1] != 0x00:
+                raise OSError("upstream SOCKS CONNECT refused (%d)"
+                              % head[1])
+            atyp = head[3]
+            if atyp == 0x01:
+                await reader.readexactly(6)
+            elif atyp == 0x03:
+                ln = (await reader.readexactly(1))[0]
+                await reader.readexactly(ln + 2)
+            elif atyp == 0x04:
+                await reader.readexactly(18)
+            else:
+                raise OSError("upstream SOCKS bad address type %d" % atyp)
+        elif ptype in ("socks4", "socks4a"):
+            # SOCKS4a: 0.0.0.x sentinel + hostname after userid, so
+            # the upstream resolves the DoH provider name itself.
+            user = (proxy.get("username") or "").encode()
+            host_b = host.encode("idna")
+            writer.write(b"\x04\x01" + struct.pack(">H", port)
+                         + b"\x00\x00\x00\x01" + user + b"\x00"
+                         + host_b + b"\x00")
+            await writer.drain()
+            resp = await asyncio.wait_for(reader.readexactly(8), timeout)
+            if resp[0] != 0x00 or resp[1] != 0x5A:
+                raise OSError("upstream SOCKS4 CONNECT refused (%d)"
+                              % resp[1])
+        elif ptype in ("http", "https"):
+            if ptype == "https":
+                loop = asyncio.get_running_loop()
+                context = ssl.create_default_context()
+                new_transport = await asyncio.wait_for(
+                    loop.start_tls(writer.transport,
+                                   writer.transport.get_protocol(),
+                                   context,
+                                   server_hostname=str(proxy["host"])),
+                    timeout)
+                writer._transport = new_transport
+                reader._transport = new_transport
+            lines = ["CONNECT %s:%d HTTP/1.1" % (host, port),
+                     "Host: %s:%d" % (host, port)]
+            if proxy.get("username"):
+                token = base64.b64encode(("%s:%s" % (
+                    proxy["username"],
+                    proxy.get("password") or "")).encode()).decode()
+                lines.append("Proxy-Authorization: Basic %s" % token)
+            writer.write(("\r\n".join(lines) + "\r\n\r\n").encode())
+            await writer.drain()
+            status = await asyncio.wait_for(reader.readline(), timeout)
+            code = http_status_code(status)
+            if code is None or not 200 <= code < 300:
+                raise OSError("upstream HTTP CONNECT refused: %r"
+                              % status[:80])
+            while True:
+                line = await asyncio.wait_for(reader.readline(), timeout)
+                if line in (b"\r\n", b"\n", b""):
+                    break
+        else:
+            raise OSError("unsupported upstream proxy type %r" % ptype)
+    except Exception:
+        try:
+            writer.close()
+        except Exception:
+            pass
+        raise
+    return reader, writer
+
+
+class DohResolver:
+    """Resolve hostnames via DoH carried through the upstream proxy.
+
+    Parallel-safe: distinct hosts resolve concurrently (capped),
+    identical in-flight hosts share one query, and provider
+    connections are pooled keep-alive so a page full of new hosts
+    costs ~one proxy RTT, not one TCP+TLS dial per host serialized.
+    """
+
+    def __init__(self, proxy, doh_url, timeout=8.0):
+        self._proxy = dict(proxy)
+        self._url = doh_url
+        parts = urlsplit(doh_url)
+        self._scheme = parts.scheme.lower()
+        self._host = parts.hostname
+        self._port = parts.port or (443 if self._scheme == "https" else 80)
+        self._path = parts.path or "/dns-query"
+        self._url_query = parts.query
+        self._timeout = timeout
+        self._cache = {}       # host -> ([ips], expiry)
+        self._negative = {}    # host -> expiry
+        self._inflight = {}    # host -> asyncio.Task
+        self._sem = asyncio.Semaphore(_MAX_PARALLEL)
+        self._pool = []        # idle (reader, writer) to provider
+        self._pool_lock = asyncio.Lock()
+
+    @property
+    def doh_host(self):
+        return self._host
+
+    async def resolve(self, host):
+        """Return one IP for host (first answer). Raises OSError on
+        failure (fail-closed: no fallback to upstream DNS)."""
+        return (await self.resolve_all(host))[0]
+
+    async def resolve_all(self, host):
+        """Return all A (else AAAA) answers for host, provider
+        order. Raises OSError on failure."""
+        host = str(host or "").strip().rstrip(".")
+        if is_blocked_target(host):
+            # HIGH-2/MED-9 fail-closed: loopback/private/intranet
+            # targets are refused, never resolved or dialed.
+            raise OSError("blocked local/private target %s" % host)
+        try:
+            ipaddress.ip_address(host)
+            return [host]
+        except ValueError:
+            pass
+        key = host.lower()
+        now = time.time()
+        cached = self._cache.get(key)
+        if cached and cached[1] > now:
+            return list(cached[0])
+        if self._negative.get(key, 0) > now:
+            raise OSError("DoH resolution failed for %s "
+                          "(recent failure, negative cache)" % host)
+        task = self._inflight.get(key)
+        if task is None:
+            task = asyncio.ensure_future(self._resolve_uncached(key))
+            self._inflight[key] = task
+
+            def _done(_t, k=key):
+                self._inflight.pop(k, None)
+            task.add_done_callback(_done)
+        # Shield: one caller cancelling must not kill the shared
+        # query for the others.
+        return list(await asyncio.shield(task))
+
+    async def _resolve_uncached(self, host):
+        async with self._sem:
+            # LOW-15: race A and AAAA instead of serializing them
+            # under the semaphore (worst case was 2x timeout per
+            # host, in waves). A is preferred: an AAAA-first win
+            # gives A a short grace; an A win returns at once.
+            tasks = {qtype: asyncio.ensure_future(asyncio.wait_for(
+                self._query(host, qtype), self._timeout))
+                for qtype in (1, 28)}
+            results, errors = {}, {}
+            pending = set(tasks.values())
+            try:
+                while pending:
+                    grace = 0.3 if results.get(28) else None
+                    done, pending = await asyncio.wait(
+                        pending, timeout=grace,
+                        return_when=asyncio.FIRST_COMPLETED)
+                    if not done:
+                        break  # AAAA won, A grace expired
+                    for task in done:
+                        qtype = next(q for q, t in tasks.items()
+                                     if t is task)
+                        try:
+                            ips, ttl = task.result()
+                            ips = [ip for ip in ips
+                                   if _is_global_ip(ip)]
+                            if ips:
+                                results[qtype] = (ips, ttl)
+                            elif task.result()[0]:
+                                errors[qtype] = OSError(
+                                    "only private/reserved answers "
+                                    "(rebinding blocked)")
+                        except Exception as exc:
+                            errors[qtype] = exc
+                    if 1 in results:
+                        break
+            finally:
+                for task in tasks.values():
+                    if not task.done():
+                        task.cancel()
+            for qtype in (1, 28):
+                if qtype in results:
+                    ips, ttl = results[qtype]
+                    self._store(host, ips, ttl)
+                    return ips
+            self._negative[host] = time.time() + _NEGATIVE_TTL_S
+            if len(self._negative) > _MAX_CACHE:
+                self._negative.pop(next(iter(self._negative)))
+            last_exc = errors.get(1) or errors.get(28)
+            raise OSError("DoH resolution failed for %s: %s"
+                          % (host, last_exc or "no A/AAAA answer"))
+
+    def _store(self, host, ips, ttl):
+        # LOW-15: honour short TTLs instead of flooring at 30s
+        # (stale IPs after a fast rotation); ttl 0 = do not cache.
+        if not ttl:
+            return
+        self._cache[host] = (list(ips),
+                             time.time() + min(ttl, 3600))
+        while len(self._cache) > _MAX_CACHE:
+            self._cache.pop(next(iter(self._cache)))
+
+    async def _acquire(self):
+        async with self._pool_lock:
+            while self._pool:
+                reader, writer = self._pool.pop()
+                if not writer.is_closing():
+                    return reader, writer, True
+        reader, writer = await _dial_upstream(
+            self._proxy, self._host, self._port, self._timeout)
+        try:
+            if self._scheme == "https":
+                loop = asyncio.get_running_loop()
+                context = ssl.create_default_context()
+                new_transport = await asyncio.wait_for(
+                    loop.start_tls(writer.transport,
+                                   writer.transport.get_protocol(),
+                                   context, server_hostname=self._host),
+                    self._timeout)
+                writer._transport = new_transport
+                reader._transport = new_transport
+        except Exception:
+            try:
+                writer.close()
+            except Exception:
+                pass
+            raise
+        return reader, writer, False
+
+    async def _release(self, reader, writer, reusable):
+        if reusable and not writer.is_closing():
+            async with self._pool_lock:
+                if len(self._pool) < _MAX_POOL:
+                    self._pool.append((reader, writer))
+                    return
+        try:
+            writer.close()
+        except Exception:
+            pass
+
+    async def _query(self, host, qtype):
+        txid, query = _build_query(host, qtype)
+        encoded = base64.urlsafe_b64encode(query).rstrip(b"=").decode()
+        sep = "&" if self._url_query else ""
+        path = "%s?%s%sdns=%s" % (self._path, self._url_query, sep, encoded)
+        last_exc = None
+        # One retry on a fresh connection when a pooled one turns
+        # out dead (provider closed idle keep-alive).
+        for attempt in (0, 1):
+            reader, writer, pooled = await self._acquire()
+            try:
+                request = (
+                    "GET %s HTTP/1.1\r\nHost: %s\r\n"
+                    "Accept: application/dns-message\r\n"
+                    "Connection: keep-alive\r\n\r\n"
+                    % (path, self._host)).encode()
+                writer.write(request)
+                await writer.drain()
+                body, reusable = await self._read_response(reader)
+            except Exception as exc:
+                await self._release(reader, writer, False)
+                last_exc = exc
+                if pooled and attempt == 0:
+                    continue
+                raise
+            await self._release(reader, writer, reusable)
+            return _parse_answers(body, qtype, txid=txid, qname=host)
+        raise OSError("DoH query failed: %s" % last_exc)
+
+    async def _read_response(self, reader):
+        """Read one HTTP response; return (body, reusable).
+
+        Bounded: header cap, body cap, and the caller's total
+        wait_for budget — a slow-drip provider cannot hold a slot.
+        """
+        raw = b""
+        while b"\r\n\r\n" not in raw:
+            chunk = await reader.read(65536)
+            if not chunk:
+                raise OSError("DoH connection closed before headers")
+            raw += chunk
+            if len(raw) > 65536:
+                raise OSError("DoH response headers too large")
+        head, _, body = raw.partition(b"\r\n\r\n")
+        status = head.split(b"\r\n", 1)[0]
+        if http_status_code(status) != 200:
+            raise OSError("DoH HTTP error: %r" % status[:80])
+        lower = head.lower()
+        reusable = b"connection: close" not in lower
+        if b"transfer-encoding: chunked" in lower:
+            body, leftover = await self._read_chunked(reader, body)
+            # Extra buffered bytes = desync; never pool (LOW-16).
+            return body, reusable and not leftover
+        length = None
+        for line in head.split(b"\r\n")[1:]:
+            if line.lower().startswith(b"content-length:"):
+                try:
+                    length = int(line.split(b":", 1)[1].strip())
+                except ValueError:
+                    length = None
+        if length is None:
+            # No length, no chunking: body runs to EOF, connection
+            # cannot be reused.
+            while True:
+                chunk = await reader.read(65536)
+                if not chunk:
+                    break
+                body += chunk
+                if len(body) > 262144:
+                    raise OSError("DoH response too large")
+            return body, False
+        if length > 262144:
+            raise OSError("DoH response too large")
+        while len(body) < length:
+            chunk = await reader.read(65536)
+            if not chunk:
+                raise OSError("DoH connection closed mid-body")
+            body += chunk
+        # LOW-16: bytes beyond Content-Length used to be discarded
+        # while the connection returned to the pool (desync on a
+        # buggy provider). Keep the body, drop the connection.
+        return body[:length], reusable and len(body) == length
+
+    @staticmethod
+    async def _read_chunked(reader, buf):
+        out = b""
+        while True:
+            while b"\r\n" not in buf:
+                chunk = await reader.read(65536)
+                if not chunk:
+                    raise OSError("DoH chunked body truncated")
+                buf += chunk
+            line, _, buf = buf.partition(b"\r\n")
+            try:
+                size = int(line.strip().split(b";")[0] or b"0", 16)
+            except ValueError:
+                raise OSError("DoH chunked body malformed")
+            if size == 0:
+                # Trailer part ends with an empty line; consume it
+                # when already buffered, else leave the connection
+                # non-reusable by closing via exception path is
+                # overkill — read until blank line with the total
+                # budget as backstop.
+                while not buf.startswith(b"\r\n") and b"\r\n\r\n" not in buf:
+                    chunk = await reader.read(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+                if buf.startswith(b"\r\n"):
+                    buf = buf[2:]
+                elif b"\r\n\r\n" in buf:
+                    buf = buf.split(b"\r\n\r\n", 1)[1]
+                return out, buf
+            while len(buf) < size + 2:
+                chunk = await reader.read(65536)
+                if not chunk:
+                    raise OSError("DoH chunked body truncated")
+                buf += chunk
+                if len(out) + len(buf) > 262144:
+                    raise OSError("DoH response too large")
+            out += buf[:size]
+            buf = buf[size + 2:]

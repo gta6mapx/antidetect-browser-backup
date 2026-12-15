@@ -16,6 +16,7 @@ import src._vendor  # noqa: F401  (first import: keep vendored path setup)
 import hashlib
 import hmac
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -119,15 +120,39 @@ class UserStore:
             self._conn.execute(
                 "ALTER TABLE users ADD COLUMN session_version "
                 "INTEGER NOT NULL DEFAULT 0")
-        self._conn.commit()
+        # Case-insensitive uniqueness at the DB level too (lane1):
+        # binary UNIQUE let Admin/admin coexist under concurrency.
         try:
-            os.chmod(self.db_path, 0o600)
-        except OSError:
-            pass
+            self._conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS "
+                "users_username_nocase ON users "
+                "(username COLLATE NOCASE)")
+            self._conn.commit()
+        except sqlite3.Error:
+            # Pre-existing case-variant duplicates: index cannot
+            # build; the store lock + NOCASE check still prevents
+            # new ones. Operator must merge duplicates manually.
+            self._conn.rollback()
+        self._conn.commit()
+        self._chmod_files()
 
     # -- helpers ------------------------------------------------------
     def _now(self) -> str:
         return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    def _chmod_files(self):
+        # WAL/SHM carry the same password hashes as the DB (lane1).
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.chmod(self.db_path + suffix, 0o600)
+            except OSError:
+                pass
+        parent = os.path.dirname(os.path.abspath(self.db_path))
+        if parent == os.path.abspath(_paths.data_dir()):
+            try:
+                os.chmod(parent, 0o700)
+            except OSError:
+                pass
 
     @staticmethod
     def _row_to_public(row) -> dict:
@@ -139,12 +164,12 @@ class UserStore:
         }
 
     # -- public API ---------------------------------------------------
-    def count(self) -> int:
+    def _count_impl(self) -> int:
         """Number of users in the store."""
         cur = self._conn.execute("SELECT COUNT(*) AS n FROM users")
         return int(cur.fetchone()["n"])
 
-    def create_user(self, username: str, password: str,
+    def _create_user_impl(self, username: str, password: str,
                     role: str = "member") -> dict:
         """Create a user. Raises ``ValueError`` on bad input, ``KeyError``
         when the username already exists.
@@ -152,8 +177,10 @@ class UserStore:
         Returns the public user dict.
         """
         username = (username or "").strip()
-        if not username:
-            raise ValueError("username must be non-empty")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", username or ""):
+            raise ValueError(
+                "username must be 1-64 chars of letters, digits, "
+                "underscore, dot or hyphen")
         if not password:
             raise ValueError("password must be non-empty")
         # NOTE: minimum length is enforced at the HTTP layer
@@ -162,7 +189,7 @@ class UserStore:
         # Username uniqueness is case-insensitive (Admin != a second
         # account distinct from admin); stored spelling is kept.
         try:
-            self.get_user(username)
+            self._get_user_impl(username)
         except KeyError:
             pass
         else:
@@ -178,9 +205,9 @@ class UserStore:
         except sqlite3.IntegrityError:
             raise KeyError("user '%s' already exists" % username)
         self._conn.commit()
-        return self.get_user(username)
+        return self._get_user_impl(username)
 
-    def get_user(self, username: str) -> dict:
+    def _get_user_impl(self, username: str) -> dict:
         """Public user dict; raises ``KeyError`` when unknown."""
         cur = self._conn.execute(
             "SELECT username, role, created_at FROM users WHERE username = ? COLLATE NOCASE",
@@ -195,7 +222,7 @@ class UserStore:
     # PBKDF2 cost as known ones (timing enumeration oracle, D7).
     _DUMMY_HASH = None
 
-    def verify_login(self, username: str, password: str) -> str | None:
+    def _verify_login_impl(self, username: str, password: str) -> str | None:
         """Check credentials. Returns the user's role on success, ``None``
         on failure (unknown user or wrong password)."""
         cur = self._conn.execute(
@@ -213,14 +240,14 @@ class UserStore:
             return None
         return row["role"]
 
-    def session_version(self, username: str) -> int:
+    def _session_version_impl(self, username: str) -> int:
         cur = self._conn.execute(
             "SELECT session_version FROM users WHERE username = ? COLLATE NOCASE",
             ((username or "").strip(),))
         row = cur.fetchone()
         return int(row["session_version"]) if row else -1
 
-    def change_password(self, username: str, current: str,
+    def _change_password_impl(self, username: str, current: str,
                         new: str) -> bool:
         """Change own password after verifying the current one.
 
@@ -241,6 +268,9 @@ class UserStore:
             return False
         if not check_password(current or "", row["password_hash"]):
             return False
+        if new == current:
+            raise ValueError(
+                "new password must differ from the current password")
         self._conn.execute(
             "UPDATE users SET password_hash = ?, "
             "session_version = session_version + 1 "
@@ -249,7 +279,7 @@ class UserStore:
         self._conn.commit()
         return True
 
-    def revoke_sessions(self, username: str) -> bool:
+    def _revoke_sessions_impl(self, username: str) -> bool:
         """Revoke all sessions for a user (logout-everywhere)."""
         cur = self._conn.execute(
             "UPDATE users SET session_version = session_version + 1 "
@@ -257,14 +287,14 @@ class UserStore:
         self._conn.commit()
         return cur.rowcount > 0
 
-    def list_users(self) -> list[dict]:
+    def _list_users_impl(self) -> list[dict]:
         """All users as public dicts (no password hashes), sorted by name."""
         cur = self._conn.execute(
             "SELECT username, role, created_at FROM users ORDER BY username"
         )
         return [dict(r) for r in cur.fetchall()]
 
-    def delete_user(self, username: str) -> bool:
+    def _delete_user_impl(self, username: str) -> bool:
         """Delete a user. Returns True when a row was removed."""
         cur = self._conn.execute(
             "DELETE FROM users WHERE username = ? COLLATE NOCASE", ((username or "").strip(),)
@@ -272,7 +302,7 @@ class UserStore:
         self._conn.commit()
         return cur.rowcount > 0
 
-    def set_role(self, username: str, role: str) -> bool:
+    def _set_role_impl(self, username: str, role: str) -> bool:
         """Change a user's role. Raises ``ValueError`` for an unknown role;
         returns False when the user does not exist."""
         if role not in ROLES:
@@ -283,3 +313,90 @@ class UserStore:
         )
         self._conn.commit()
         return cur.rowcount > 0
+
+    # -- locked public API (lane1: _lock was defined, never used;
+    # concurrent case-variant creates made duplicate admins) ------
+    def count(self, *args, **kwargs):
+        with self._lock:
+            result = self._count_impl(*args, **kwargs)
+            self._chmod_files()
+            return result
+    def create_user(self, *args, **kwargs):
+        with self._lock:
+            result = self._create_user_impl(*args, **kwargs)
+            self._chmod_files()
+            return result
+    def get_user(self, *args, **kwargs):
+        with self._lock:
+            result = self._get_user_impl(*args, **kwargs)
+            self._chmod_files()
+            return result
+    def verify_login(self, *args, **kwargs):
+        with self._lock:
+            result = self._verify_login_impl(*args, **kwargs)
+            self._chmod_files()
+            return result
+    def session_version(self, *args, **kwargs):
+        with self._lock:
+            result = self._session_version_impl(*args, **kwargs)
+            self._chmod_files()
+            return result
+    def change_password(self, *args, **kwargs):
+        with self._lock:
+            result = self._change_password_impl(*args, **kwargs)
+            self._chmod_files()
+            return result
+    def revoke_sessions(self, *args, **kwargs):
+        with self._lock:
+            result = self._revoke_sessions_impl(*args, **kwargs)
+            self._chmod_files()
+            return result
+    def list_users(self, *args, **kwargs):
+        with self._lock:
+            result = self._list_users_impl(*args, **kwargs)
+            self._chmod_files()
+            return result
+    def delete_user(self, *args, **kwargs):
+        with self._lock:
+            result = self._delete_user_impl(*args, **kwargs)
+            self._chmod_files()
+            return result
+    def set_role(self, *args, **kwargs):
+        with self._lock:
+            result = self._set_role_impl(*args, **kwargs)
+            self._chmod_files()
+            return result
+
+    def delete_user_guarded(self, username):
+        """Atomically delete unless last admin. Returns
+        'deleted'|'missing'|'last_admin' (lane1 check-then-act)."""
+        with self._lock:
+            try:
+                target = self._get_user_impl(username)
+            except KeyError:
+                return "missing"
+            if target["role"] == "admin" and sum(
+                    1 for u in self._list_users_impl()
+                    if u["role"] == "admin") <= 1:
+                return "last_admin"
+            self._delete_user_impl(username)
+            self._chmod_files()
+            return "deleted"
+
+    def set_role_guarded(self, username, role):
+        """Atomically set role unless demoting last admin.
+        Returns 'ok'|'missing'|'last_admin'."""
+        if role not in ROLES:
+            raise ValueError("role must be one of %s" % (list(ROLES),))
+        with self._lock:
+            try:
+                target = self._get_user_impl(username)
+            except KeyError:
+                return "missing"
+            if target["role"] == "admin" and role != "admin" and sum(
+                    1 for u in self._list_users_impl()
+                    if u["role"] == "admin") <= 1:
+                return "last_admin"
+            self._set_role_impl(username, role)
+            self._chmod_files()
+            return "ok"

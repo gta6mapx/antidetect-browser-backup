@@ -253,9 +253,13 @@ def _host_only(value: str) -> str:
 
 _FORWARDING_HEADERS = (
     "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
-    "x-forwarded-port", "forwarded", "x-real-ip",
-    "cf-connecting-ip", "cf-ray", "tailscale-user-login",
-    "tailscale-user-name", "x-tailscale-user")
+    "x-forwarded-port", "x-forwarded-server", "forwarded",
+    "x-real-ip", "via", "true-client-ip", "x-original-host",
+    "x-original-forwarded-for", "x-cluster-client-ip",
+    "fastly-client-ip", "x-envoy-external-address",
+    "x-envoy-original-dst-host", "cf-connecting-ip", "cf-ray",
+    "tailscale-user-login", "tailscale-user-name",
+    "x-tailscale-user", "ngrok-skip-browser-warning")
 
 
 def _origin_is_loopback(value: str) -> bool:
@@ -411,8 +415,10 @@ def _held(name) -> bool:
     if _dashboard_status(name) in _LIVE_DASH:
         return True
     try:
-        from src.profiles.locks import lock_is_stale, read_lock
-        info = read_lock(name)
+        from src.profiles.locks import lock_file_state, lock_is_stale
+        exists, info, _age, young = lock_file_state(name)
+        if exists and young:
+            return True  # F23/F3: competitor mid-acquisition
         if info and not lock_is_stale(info):
             return True
     except Exception:
@@ -689,18 +695,35 @@ def _apply_launch_args(name, raw_args):
     urls = [a for a in args if isinstance(a, str)
             and a.lower().startswith(("http://", "https://"))]
     ignored = [a for a in args if a not in urls]
+    warnings = []
+    if len(urls) > 5:
+        warnings.append(
+            "%d launch URL(s) past the first 5 were not opened"
+            % (len(urls) - 5))
     if urls:
         try:
             session = _CTX.drive_registry().get(name)
-            session.execute({"action": "goto", "url": urls[0]})
+            result = session.execute(
+                {"action": "goto", "url": urls[0]})
+            if isinstance(result, dict) and result.get("ok") is False:
+                warnings.append("launch URL navigation failed: %s"
+                                % str(result.get("error"))[:160])
             for url in urls[1:5]:
-                session.execute({"action": "tab_new", "url": url})
-        except Exception:
-            pass
+                result = session.execute(
+                    {"action": "tab_new", "url": url})
+                if isinstance(result, dict) \
+                        and result.get("ok") is False:
+                    warnings.append(
+                        "launch tab navigation failed: %s"
+                        % str(result.get("error"))[:160])
+        except Exception as exc:
+            warnings.append("launch URL navigation failed: %s"
+                            % str(exc)[:160])
     if ignored:
-        return ("ignored launch_args (only http(s) URLs are honoured): "
-                + ", ".join(str(a)[:60] for a in ignored[:5]))
-    return None
+        warnings.append(
+            "ignored launch_args (only http(s) URLs are honoured): "
+            + ", ".join(str(a)[:60] for a in ignored[:5]))
+    return "; ".join(warnings) or None
 
 
 @router.api_route("/api/v1/browser/start", methods=_ALL_METHODS)
@@ -772,18 +795,27 @@ def compat_browser_start(request: Request):
 def _stop_browser(name) -> str:
     """Stop a profile's browser whoever owns it.
 
-    Returns "stopped" / "inactive" / raises on failure.
+    Returns "stopped" / "inactive" / "close_pending" /
+    "exit_unconfirmed" (F23: never report stopped while closing
+    or exit-unconfirmed) / raises on failure.
     """
     stopped = False
     if _drive_active(name):
-        _CTX.drive_registry().close(name)
+        if _CTX.drive_registry().close(name) is False:
+            return "close_pending"
         stopped = True
     with _sessions_lock:
         _sessions.pop(name, None)
-    if _dashboard_status(name) in ("running", "starting", "downloading"):
+    dash = _dashboard_status(name)
+    if dash in ("running", "starting", "downloading",
+                "stopping", "exit_unconfirmed"):
         if _CTX.stop_profile is None:
             raise RuntimeError("profile stopping is not wired in this build")
-        _CTX.stop_profile(name)
+        result = _CTX.stop_profile(name)
+        status = (result or {}).get("status") \
+            if isinstance(result, dict) else result
+        if status in ("stopping", "exit_unconfirmed"):
+            return status
         stopped = True
     return "stopped" if stopped else "inactive"
 
@@ -806,6 +838,11 @@ def compat_browser_stop(request: Request):
     except Exception as exc:
         return _err("browser stop failed: %s" % str(exc)[:300],
                     {"user_id": name, "status": "Active"})
+    if result in ("close_pending", "stopping", "exit_unconfirmed"):
+        # F23: honest pending state, retry stop to confirm.
+        return _ok({"user_id": name, "status": "Active",
+                    "lifecycle": result,
+                    "already_inactive": False})
     # Idempotent: stopping an inactive browser is success (ecosystem
     # tools call stop defensively); data says it was already inactive.
     return _ok({"user_id": name, "status": "Inactive",
@@ -837,9 +874,12 @@ def compat_browser_active(request: Request):
                     "engine": persona.get("engine") or "camoufox",
                     "ws": {}, "debug_port": ""})
     dash = _dashboard_status(name)
-    if dash in ("running", "starting", "downloading"):
+    if dash in ("running", "starting", "downloading",
+                "stopping", "exit_unconfirmed"):
         return _ok({"user_id": name, "status": "Active",
-                    "lifecycle": "running" if dash == "running"
+                    "lifecycle": dash if dash in (
+                        "stopping", "exit_unconfirmed")
+                    else "running" if dash == "running"
                     else "starting",
                     "engine": persona.get("engine") or "camoufox",
                     "ws": {}, "debug_port": ""})
@@ -1062,14 +1102,27 @@ async def _new_identity_locked(request, manager, name, persona, was_open, identi
         if parked and os.path.isdir(parked):
             shutil.move(parked, ext_dir)
 
-    # Stored cookies are identity too: clear the column.
+    # Stored cookies are identity too: clear the column. Failure
+    # must not report wiped:true (lane1/lane7 F8).
     try:
         with manager._connect() as conn:
             conn.execute(
                 "UPDATE profiles SET cookie_json = NULL WHERE name = ?",
                 (name,))
-    except Exception:
-        pass
+            conn.commit()
+    except Exception as exc:
+        return _err("cookie clear failed; identity NOT fully wiped: "
+                    "%s" % str(exc)[:200],
+                    {"user_id": name, "wiped": False,
+                     "partial": True})
+    if pdir is None:
+        # Symlink escaping profiles_dir: folder wipe skipped, so
+        # do not claim a full wipe.
+        return _err("profile folder is a symlink outside the "
+                    "profiles folder; folder wipe skipped, "
+                    "identity NOT fully wiped",
+                    {"user_id": name, "wiped": False,
+                     "partial": True})
     # Fresh pinned fingerprint (flat schema; proxy/timezone preserved
     # by the regeneration helper when a proxy is attached).
     try:
@@ -1080,9 +1133,14 @@ async def _new_identity_locked(request, manager, name, persona, was_open, identi
         return _err("browser data wiped but fingerprint regeneration "
                     "failed: %s" % str(exc)[:200],
                     {"user_id": name, "wiped": True,
-                     "trash_path": trash_path})
+                     "trash_name": os.path.basename(trash_path)
+                     if trash_path else None})
 
-    data = {"user_id": name, "wiped": True, "trash_path": trash_path,
+    # Basename only: absolute filesystem paths do not belong in
+    # an unauthenticated loopback response (lane7 F8).
+    data = {"user_id": name, "wiped": True,
+            "trash_name": os.path.basename(trash_path)
+            if trash_path else None,
             "reopened": False}
     if identity_lock is not None:
         # Release before reopen: drive open takes its own lock.
@@ -1479,8 +1537,12 @@ async def compat_toggle_set(request: Request):
     if "enabled" not in body:
         return JSONResponse({"error": "enabled is required"},
                             status_code=400)
+    if not isinstance(body["enabled"], bool):
+        return JSONResponse(
+            {"error": "enabled must be a JSON boolean"},
+            status_code=422)
     try:
-        enabled = set_enabled(bool(body["enabled"]))
+        enabled = set_enabled(body["enabled"])
     except RuntimeError as exc:
         return JSONResponse({"error": str(exc)}, status_code=500)
     return {"enabled": enabled, "base_url": _base_url(request)}

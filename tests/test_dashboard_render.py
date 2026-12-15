@@ -89,6 +89,12 @@ def test_dashboard_renders_profile_row(static_server):
             body_text = page.inner_text("body")
             assert "render-test" in body_text
             assert "1 profile" in body_text
+            # Executable modal wiring (lane10 F2): clicking New Profile
+            # must actually open the create view, not just have the
+            # handler string present in app.js.
+            page.click("#btn-new")
+            page.wait_for_selector("#view-new-profile:visible",
+                                   timeout=10000)
         finally:
             browser.close()
     assert errors == [], "page errors during dashboard boot: %s" % errors

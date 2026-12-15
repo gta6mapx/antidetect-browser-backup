@@ -29,7 +29,7 @@ ZIP install par baad mein `pc\update.bat` pehli dafa usay khud git
 install mein badal dega (GitHub login ke sath).
 
 Setup ye karega:
-1. Python 3.12 check/install (3.12 hi chahiye — setup khud install kar dega)
+1. Python 3.12–3.14 check/install (jo range mein ho wahi chalega; na ho to setup khud 3.14 install kar dega)
 2. Saari libraries install
 3. **Camoufox browser** download (~1GB)
 4. **Chromium** download (Patchright engine ke liye)
@@ -66,8 +66,10 @@ Purane version par wapas jana ho to `pc\rollback.bat` chalao.
 
 ## Masla aye to
 
-- Python version: `py -3.12 --version` → 3.12.x hona chahiye (setup.bat khud install kar deta hai)
+- Python version: `py --version` → 3.12, 3.13 ya 3.14, teeno chalte hain (na ho to setup.bat khud install kar deta hai)
+- "SETUP/UPDATE/ROLLBACK REFUSED": dashboard ya profile browser chal raha hai — pehle band karo, phir dobara chalao (ye hifazat hai, bug nahi)
 - Port busy: koi purani run.bat window band karo
 - Chromium fail: Node.js install karo (https://nodejs.org), phir setup.bat dobara
 - "Setup ADHOORA" / "COMPLETE nahi": upar wala ERROR parho, internet check karke wahi file dobara chalao
+- GeoIP location purana/ghalat lage to: dashboard band karke `data\GeoLite2-City.mmdb` file delete karo, phir setup.bat chalao — nayi database download ho jayegi (setup mojooda sahi file ko khud refresh nahi karta)
 - Baqi: mujhe screenshot bhejo

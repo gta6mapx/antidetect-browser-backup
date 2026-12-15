@@ -56,13 +56,17 @@ class RPAManager:
         db_key = os.path.abspath(self.db_path)
         with RPAManager._class_lock:
             first = db_key not in RPAManager._recovered_dbs
-            RPAManager._recovered_dbs.add(db_key)
             live = set(RPAManager._live_job_ids)
         if first:
             try:
                 self.job_store.mark_stale_interrupted(exclude_ids=live)
             except Exception:
+                # Lane8 L7: a failed recovery must be retried by the
+                # next manager, not marked done forever.
                 pass
+            else:
+                with RPAManager._class_lock:
+                    RPAManager._recovered_dbs.add(db_key)
 
     # ── recipes ──────────────────────────────────────────────
 
@@ -129,6 +133,8 @@ class RPAManager:
         except KeyError:
             raise KeyError("profile not found: %r" % profile_name)
         job_id = job_id or uuid.uuid4().hex[:12]
+        if any(c in str(job_id) for c in ("/", "\\", "\x00")):
+            raise ValueError("job_id must not contain path separators")
         with self._lock:
             existing = self._jobs.get(job_id)
             if existing and existing.get("status") in (
@@ -138,29 +144,40 @@ class RPAManager:
             if job_id in RPAManager._live_job_ids:
                 raise ValueError("job %s is already running" % job_id)
             RPAManager._live_job_ids.add(job_id)
-        self.job_store.create(
-            job_id, recipe_id=recipe_id,
-            recipe_name=recipe.get("name", ""), profile_name=profile_name,
-            data_path=data_path, headless=headless, start_row=start_row)
-        with self._lock:
-            self._jobs[job_id] = {
-                "job_id": job_id,
-                "recipe_id": recipe_id,
-                "recipe_name": recipe.get("name", ""),
-                "profile_name": profile_name,
-                "status": "starting",
-                "started_at": _now_iso(),
-                "ended_at": None,
-            }
-            self._prune_jobs_locked()
-        t = threading.Thread(
-            target=self._run_worker,
-            args=(job_id, recipe, profile_name, data_path, headless,
-                  start_row),
-            name=f"rpa-{job_id}",
-            daemon=True,
-        )
-        t.start()
+        try:
+            self.job_store.create(
+                job_id, recipe_id=recipe_id,
+                recipe_name=recipe.get("name", ""),
+                profile_name=profile_name,
+                data_path=data_path, headless=headless,
+                start_row=start_row)
+            with self._lock:
+                self._jobs[job_id] = {
+                    "job_id": job_id,
+                    "recipe_id": recipe_id,
+                    "recipe_name": recipe.get("name", ""),
+                    "profile_name": profile_name,
+                    "status": "starting",
+                    "started_at": _now_iso(),
+                    "ended_at": None,
+                }
+                self._prune_jobs_locked()
+            t = threading.Thread(
+                target=self._run_worker,
+                args=(job_id, recipe, profile_name, data_path,
+                      headless, start_row),
+                name=f"rpa-{job_id}",
+                daemon=True,
+            )
+            t.start()
+        except Exception:
+            # Lane8 L7: never leak the live-id / job record when
+            # store creation or thread start fails.
+            with RPAManager._class_lock:
+                RPAManager._live_job_ids.discard(job_id)
+            with self._lock:
+                self._jobs.pop(job_id, None)
+            raise
         return job_id
 
     def _prune_jobs_locked(self):
@@ -205,6 +222,7 @@ class RPAManager:
                     engine=persona.get("engine") or "camoufox")
             except ProfileLockedError as exc:
                 raise RuntimeError(str(exc))
+            persona = dict(persona, _profile_lock=profile_lock)
             engine.register_job_store(job_id, self.job_store)
             engine.append_log(job_id, f"🚀 Launching profile '{profile_name}'...")
             if self._launch_function is not None:
@@ -216,12 +234,49 @@ class RPAManager:
                     persona.get("engine") or "camoufox").launch_profile(
                         persona, headless=headless)
             engine.append_log(job_id, "✓ Profile launched — handing page to the engine.")
+            # Lane8 M5: re-apply a stop requested during launch.
+            with self._lock:
+                if job_id in self._stop_requested:
+                    engine.request_stop(job_id)
+            # Heartbeat so another process can tell this job is live
+            # (lane8 L7 stale-recovery).
+            _hb_stop = threading.Event()
 
-            # The key integration: our profile page is injected, so the
-            # engine skips its own browser launch/teardown.
-            engine.run_job(job_id, recipe, data_path, start_row=start_row,
-                           page=launched.page, job_store=self.job_store)
-            self._promote_repairs(job_id, recipe)
+            def _heartbeat():
+                while not _hb_stop.wait(30):
+                    try:
+                        self.job_store.heartbeat(job_id)
+                    except Exception:
+                        pass
+            _hb = threading.Thread(target=_heartbeat, daemon=True,
+                                   name="rpa-hb-%s" % job_id)
+            _hb.start()
+            try:
+                # The key integration: our profile page is injected,
+                # so the engine skips its own browser launch/teardown.
+                engine.run_job(job_id, recipe, data_path,
+                               start_row=start_row,
+                               page=launched.page,
+                               job_store=self.job_store)
+            finally:
+                _hb_stop.set()
+            # Lane8 M6: promotion is isolated — it can only log, never
+            # overwrite a completed run's status/summary with error,
+            # and never promotes from a stopped/failed run.
+            try:
+                final = engine.get_status(job_id)
+                if final == "done":
+                    self._promote_repairs(job_id, recipe)
+                elif engine.get_repair_patches(job_id):
+                    engine.append_log(
+                        job_id,
+                        "🩹 repair patches NOT promoted: job ended "
+                        "%s (promotion only after a clean done)" % final)
+            except Exception as exc:
+                engine.append_log(
+                    job_id,
+                    "⚠ repair promotion failed (job result "
+                    "unchanged): %s" % exc)
 
         except Exception as exc:
             engine.append_log(job_id, f"💥 RPA manager error: {exc}")
@@ -241,8 +296,17 @@ class RPAManager:
                                    "relay_dead_reason", None):
                             rec["proxy_error"] = \
                                 launched.relay_dead_reason
+                # F11: lock released only on proven exit.
                 try:
-                    launched.close()
+                    from src.profiles.lifecycle import (
+                        close_and_confirm)
+                    if not close_and_confirm(
+                            launched, lock=profile_lock,
+                            label="rpa profile '%s'" % profile_name):
+                        engine.append_log(
+                            job_id, "⚠ browser exit unconfirmed; "
+                            "profile lock retained")
+                    profile_lock = None
                 except Exception:
                     pass
             if profile_lock is not None:
@@ -298,12 +362,16 @@ class RPAManager:
                     rec["status"] = eng_status
             return {
                 **rec,
-                "summary": engine.get_summary(job_id),
+                # Lane8 L7: if the engine pruned its copy, the
+                # persisted summary is still the truth.
+                "summary": engine.get_summary(job_id)
+                or (stored or {}).get("summary") or {},
                 "pending_action": engine.get_pending_action(job_id),
                 "resume_row": (stored or {}).get("resume_row"),
                 "total_rows": (stored or {}).get("total_rows"),
                 "log_tail": logs[-100:],
-                "log_lines": len(logs),
+                "log_lines": max(len(logs), self._stored_log_total(
+                    job_id)),
             }
         return {
             "job_id": stored["job_id"],
@@ -320,6 +388,12 @@ class RPAManager:
             "log_tail": [],
             "log_lines": 0,
         }
+
+    def _stored_log_total(self, job_id):
+        try:
+            return self.job_store.logs_since(job_id, 10 ** 9)[1]
+        except Exception:
+            return 0
 
     def jobs(self):
         """Return lightweight status dicts for all known jobs (newest first),
@@ -381,7 +455,8 @@ class RPAManager:
         seen = set()
         for patch in patches:
             key = (patch.get("step_id"), patch.get("target"),
-                   patch.get("old_selector"))
+                   patch.get("old_selector"),
+                   patch.get("new_selector"))
             if key in seen:
                 continue
             seen.add(key)
@@ -487,6 +562,26 @@ class RPAManager:
             known = job_id in self._jobs
         if not known and self.job_store.get(job_id) is None:
             raise KeyError(job_id)
-        # Persisted-only (interrupted) job: the handoff is preserved in
-        # the store but no worker is waiting — resume the job instead.
-        return engine.answer_action(job_id, answer)
+        if engine.answer_action(job_id, answer):
+            return True
+        # Lane8 L6: job running in ANOTHER process — persist the
+        # answer; its worker polls pending_answer in the store.
+        stored = self.job_store.get(job_id)
+        if stored and stored.get("pending_action") and \
+                stored.get("status") in ("starting", "running",
+                                         "stopping"):
+            self.job_store.set_pending_answer(job_id, answer)
+            return True
+        return False
+
+    def job_logs(self, job_id: str, offset: int = 0):
+        """(lines, total) from absolute offset — CLI streaming
+        beyond the 100-line log_tail (lane8 L6)."""
+        try:
+            lines, total = self.job_store.logs_since(job_id, offset)
+            if total:
+                return lines, total
+        except Exception:
+            pass
+        logs = engine.get_logs(job_id)
+        return logs[max(0, offset):], len(logs)

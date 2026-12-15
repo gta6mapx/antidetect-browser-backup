@@ -152,9 +152,27 @@ def _mutation_guard(path):
         pass
     finally:
         os.close(fd)
+    # F21: heartbeat the guard mtime while held — a mutation slower
+    # than ACQUIRING_GRACE_S (Windows AV/fsync) must not look
+    # abandoned and get broken by a competitor mid-mutation.
+    import threading as _threading
+    _hb_stop = _threading.Event()
+    def _heartbeat():
+        while not _hb_stop.wait(2.0):
+            try:
+                with open(guard, "r", encoding="ascii") as fh:
+                    if fh.read().strip() != token:
+                        return
+                os.utime(guard, None)
+            except OSError:
+                return
+    _hb = _threading.Thread(target=_heartbeat, daemon=True,
+                             name="lock-guard-heartbeat")
+    _hb.start()
     try:
         yield
     finally:
+        _hb_stop.set()
         # Remove only our own guard (token-checked under no lock —
         # a breaker only removes guards older than the grace, and
         # mutations finish far inside it).
@@ -320,7 +338,18 @@ class ProfileLock:
                 if not isinstance(current, dict) \
                         or current.get("token") != self._token:
                     return False
-                current["browser_processes"] = cleaned[:64]
+                # F21: UNION with previously recorded identities —
+                # replacing dropped still-live earlier browsers
+                # from staleness checks.
+                merged = {}
+                for item in (current.get("browser_processes") or []):
+                    if isinstance(item, dict) and item.get("pid"):
+                        merged[(item["pid"],
+                                item.get("create_time"))] = item
+                for item in cleaned:
+                    merged[(item["pid"], item["create_time"])] = item
+                current["browser_processes"] = list(
+                    merged.values())[:64]
                 tmp = "%s.tmp-%s" % (self.path, self._token[:8])
                 try:
                     _fd = os.open(tmp, os.O_WRONLY | os.O_CREAT
@@ -504,6 +533,22 @@ def clear_lock_if(profile_name, predicate, base_dir=None):
         return None
 
 
+def lock_file_state(profile_name, base_dir=None):
+    """(exists, info_or_None, age_s, young_unparseable) for a lock.
+
+    F3: busy checks must treat a young unparseable lock file (a
+    competitor between O_EXCL create and JSON flush) as HELD,
+    exactly like acquire does — read_lock alone returns None.
+    """
+    path = lock_path(profile_name, base_dir)
+    if not os.path.exists(path):
+        return (False, None, None, False)
+    info = read_lock(profile_name, base_dir)
+    age = _file_age_s(path)
+    young = info is None and age is not None and age < ACQUIRING_GRACE_S
+    return (True, info, age, young)
+
+
 def sweep_orphan_locks(base_dir=None):
     """Remove stale lock files; return the profile names swept.
 
@@ -547,3 +592,68 @@ def sweep_orphan_locks(base_dir=None):
             continue
         swept.append((info or {}).get("profile") or filename[:-5])
     return swept
+
+
+@contextlib.contextmanager
+def cross_process_lock(name, present=None, wait_s=1800.0):
+    """Serialize a shared install/download across processes (F15).
+
+    O_EXCL lock file in the locks dir recording pid; waiters poll
+    ``present()`` (early exit when the other installer finished the
+    job) and break the lock only when its owner is provably dead
+    or it is older than ``wait_s``. Never raises on contention —
+    after the wait budget it proceeds (the installer's own checks
+    decide) rather than wedging a launch forever.
+    """
+    path = os.path.join(_locks_dir(), "install-%s.lock" % re.sub(
+        r"[^A-Za-z0-9._-]+", "-", str(name)))
+    deadline = time.monotonic() + wait_s
+    fd = None
+    while True:
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                         0o600)
+            break
+        except FileExistsError:
+            if present is not None:
+                try:
+                    if present():
+                        yield
+                        return
+                except Exception:
+                    pass
+            owner_dead = False
+            try:
+                with open(path, encoding="ascii") as fh:
+                    owner_pid = int(fh.read().strip() or 0)
+                owner_dead = owner_pid > 0 and not pid_alive(owner_pid)
+            except (OSError, ValueError):
+                age = _file_age_s(path)
+                owner_dead = age is not None and age > 60.0
+            if owner_dead:
+                try:
+                    os.unlink(path)
+                    continue
+                except OSError:
+                    pass
+            if time.monotonic() >= deadline:
+                print("[LOCK] install lock %s wait budget spent; "
+                      "proceeding" % name, flush=True)
+                yield
+                return
+            time.sleep(0.5)
+    try:
+        os.write(fd, str(os.getpid()).encode("ascii"))
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+    try:
+        yield
+    finally:
+        try:
+            with open(path, encoding="ascii") as fh:
+                if fh.read().strip() == str(os.getpid()):
+                    os.unlink(path)
+        except OSError:
+            pass

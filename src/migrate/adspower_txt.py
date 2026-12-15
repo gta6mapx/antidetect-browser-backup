@@ -133,7 +133,7 @@ def _entry_from_raw(raw: dict) -> dict:
     per-entry ``issues`` list naming anything dropped/unparseable
     (M2: loss was silent and garbage cookies "succeeded").
     """
-    issues = []
+    issues = list(raw.get("__issues__") or [])
     cookie_raw = _first(raw, *_COOKIE_KEYS)
     state = _cookie_state(cookie_raw)
     if cookie_raw not in (None, "", [], {}) and not state["cookies"] \
@@ -168,8 +168,14 @@ def _entry_from_raw(raw: dict) -> dict:
                         "fingerprint_config.screen_resolution")
     if resolution:
         try:
-            w, h = (int(x) for x in str(resolution).lower()
-                    .replace(" ", "").split("x")[:2])
+            if isinstance(resolution, dict):
+                w = int(resolution.get("width")
+                        or resolution.get("w"))
+                h = int(resolution.get("height")
+                        or resolution.get("h"))
+            else:
+                w, h = (int(x) for x in str(resolution).lower()
+                        .replace(" ", "").split("x")[:2])
             fingerprint["screen"] = {"width": w, "height": h}
             fingerprint["viewport"] = {
                 "width": w, "height": max(400, h - 88)}
@@ -199,6 +205,7 @@ def _entry_from_raw(raw: dict) -> dict:
         "proxy_type", "proxy_soft", "type", "group_id", "user_id",
         "profile_id", "id", "serial_number", "profile_no"}
     dropped = sorted(k for k in raw if k not in _known
+                     and k != "__issues__"
                      and raw.get(k) not in (None, "", [], {}))
     if dropped:
         issues.append("fields not imported: %s" % ", ".join(dropped))
@@ -224,6 +231,14 @@ def _entry_from_raw(raw: dict) -> dict:
 
 
 _KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*$")
+# L6-22: spaced keys ('Profile Name: x') are real export labels;
+# they used to fail _KEY_RE and be appended to the PREVIOUS
+# value, corrupting it. Accept + normalise via alias folding.
+_SPACED_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_ .-]*$")
+
+
+def _normalise_key(key):
+    return re.sub(r"[\s-]+", "_", key.strip().lower())
 
 
 def _json_unbalanced(value: str) -> bool:
@@ -258,33 +273,69 @@ def _parse_key_value_blocks(text: str) -> list:
     parses as JSON is stored parsed, otherwise as the raw string.
     While a JSON value is unbalanced, following lines are its
     continuation (pretty-printed cookie JSON), never new keys.
+    L6-22: duplicate keys keep the FIRST value and are reported
+    in ``__issues__`` (never silently overwritten); a key-shaped
+    line that cannot be a key is reported, not appended to the
+    previous value.
     """
     blocks, current, last_key = [], {}, None
+    issues = []
+
+    def _flush():
+        nonlocal current, last_key, issues
+        if current:
+            if issues:
+                current["__issues__"] = list(issues)
+            blocks.append(current)
+            current, last_key, issues = {}, None, []
+
     for line in text.splitlines():
         stripped = line.strip()
-        if last_key is not None and _json_unbalanced(current[last_key]):
+        if last_key is not None and isinstance(
+                current.get(last_key), str) and _json_unbalanced(
+                current[last_key]):
             current[last_key] = current[last_key] + "\n" + stripped
             continue
         if not stripped or stripped == "---":
-            if current:
-                blocks.append(current)
-                current, last_key = {}, None
+            _flush()
             continue
         key, sep, value = stripped.partition(":")
-        if not sep or not _KEY_RE.match(key.strip()):
-            key, sep, value = stripped.partition("=")
-        if sep and _KEY_RE.match(key.strip()):
-            last_key = key.strip()
+        if not sep or not _SPACED_KEY_RE.match(key.strip()):
+            key2, sep2, value2 = stripped.partition("=")
+            if sep2 and _SPACED_KEY_RE.match(key2.strip()):
+                key, sep, value = key2, sep2, value2
+            elif sep:
+                # 'something: ...' whose key cannot be a field:
+                # report it; do not corrupt the previous value.
+                issues.append(
+                    "unparsed line skipped: %r" % stripped[:80])
+                continue
+            else:
+                key, sep = key, ""
+        if sep and _SPACED_KEY_RE.match(key.strip()):
+            norm = _normalise_key(key)
+            if norm in current:
+                issues.append(
+                    "duplicate key %r ignored (first value kept)"
+                    % norm)
+                last_key = None
+                continue
+            last_key = norm
             current[last_key] = value.strip()
         elif last_key is not None:
             current[last_key] = current[last_key] + "\n" + stripped
-    if current:
-        blocks.append(current)
+        else:
+            issues.append(
+                "unparsed line skipped: %r" % stripped[:80])
+    _flush()
     out = []
     for block in blocks:
         raw = {}
         for key, value in block.items():
-            if value[:1] in "[{":
+            if key == "__issues__":
+                raw[key] = value
+                continue
+            if isinstance(value, str) and value[:1] in "[{":
                 try:
                     raw[key] = json.loads(value)
                     continue
@@ -293,7 +344,6 @@ def _parse_key_value_blocks(text: str) -> list:
             raw[key] = value
         out.append(raw)
     return out
-
 
 def parse_adspower_txt(text: str) -> list:
     """Parse AdsPower ``.txt`` export text into normalised entries.

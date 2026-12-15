@@ -26,7 +26,7 @@ from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import BaseHTTPMiddleware
 
@@ -76,7 +76,7 @@ _ADMIN_ONLY_ROUTES = (
 _ADMIN_ONLY_SUFFIXES = ("/totp", "/totp/code", "/backup")
 _VIEWER_DENIED_PREFIXES = (
     "/api/users", "/api/activity", "/api/backups",
-    "/api/preferences", "/api/analytics", "/api/relays",
+    "/api/analytics", "/api/relays",
     "/api/trash", "/api/profiles/storage-diagnostic",
     "/api/proxy-tools/spares", "/api/sync/status",
     "/api/rpa/jobs", "/api/migrate", "/api/rpa/recipes",
@@ -86,7 +86,8 @@ _VIEWER_DENIED_PREFIXES = (
     "/openapi.json", "/docs", "/redoc",
 )
 _VIEWER_DENIED_SUFFIXES = ("/totp", "/totp/code", "/relay-status",
-                           "/cache", "/session-status", "/backup")
+                           "/cache", "/session-status", "/backup",
+                           "/health")
 # Member = operator, NOT code-exec/session-import (lane-7 M3):
 # extension install (arbitrary code in a logged-in browser), RPA
 # recipe/run, session migration imports, trash purge, activity of
@@ -120,6 +121,8 @@ def _role_allows(role, method, path):
             return False, "not available to the viewer role"
         return True, ""
     if role == "member":
+        if path in ("/openapi.json", "/docs", "/redoc"):
+            return False, "administrators only"
         if path.startswith(_ADMIN_ONLY_PREFIXES):
             return False, "administrators only"
         if path.startswith(_MEMBER_ADMIN_PREFIXES):
@@ -158,8 +161,18 @@ def _login_throttled(key):
 def _login_failed(key):
     now = time.time()
     with _login_lock:
+        # Prune expired/idle entries + hard cap (lane1: unbounded
+        # dict growth per (ip, username)).
+        if len(_login_failures) > 4096:
+            for stale in [k for k, v in _login_failures.items()
+                          if v["locked_until"] <= now
+                          and now - v.get("at", 0) > 3600]:
+                _login_failures.pop(stale, None)
+            if len(_login_failures) > 8192:
+                _login_failures.clear()
         entry = _login_failures.setdefault(
-            key, {"count": 0, "locked_until": 0})
+            key, {"count": 0, "locked_until": 0, "at": now})
+        entry["at"] = now
         entry["count"] += 1
         if entry["count"] >= _LOGIN_MAX_FAILURES:
             entry["locked_until"] = now + _LOGIN_LOCKOUT_S
@@ -198,9 +211,23 @@ def _recover_stranded_lock(name):
         def _stranded(current):
             if lock_is_stale(current):
                 return True
-            return (current.get("pid") == os.getpid()
-                    and current.get("owner") == "gui"
-                    and not browser_processes_alive(current))
+            if current.get("pid") != os.getpid() \
+                    or browser_processes_alive(current):
+                return False
+            # F9: any own-pid owner (sync/warmup/rpa/health/…)
+            # with no live surface and no live recorded browser is
+            # stranded, not just gui. Non-gui owners get an age
+            # guard so a just-acquired launching lock (browser not
+            # yet recorded) is never cleared under its launcher.
+            owner = current.get("owner")
+            if owner == "gui":
+                return True
+            if name in _drive_active_names() \
+                    or name in _sync_held_names() \
+                    or name in _warmup_held_names():
+                return False
+            acquired = current.get("acquired_at") or 0
+            return time.time() - acquired > 60.0
 
         cleared = clear_lock_if(name, _stranded)
         if cleared is not None:
@@ -228,8 +255,11 @@ def _profile_busy(name):
         return "profile '%s' is running/held; stop it first" % name
     try:
         from src.profiles.locks import (
-            browser_processes_alive, read_lock)
-        info = read_lock(name)
+            browser_processes_alive, lock_file_state, read_lock)
+        exists, info, _age, young = lock_file_state(name)
+        if exists and young:
+            return ("profile '%s' is being opened by another "
+                    "surface right now; retry in a moment" % name)
         if info:
             if _recover_stranded_lock(name):
                 return None
@@ -251,6 +281,38 @@ def _require_not_busy(name):
     reason = _profile_busy(name)
     if reason:
         raise HTTPException(409, reason)
+
+
+import contextlib as _contextlib
+
+
+@_contextlib.contextmanager
+def _mutation_lock(name):
+    """Hold the profile lock across a mutating route (F6 TOCTOU).
+
+    Busy-check-then-delete raced launch lock acquisition: a launch
+    could start a browser between the check and the delete. Holding
+    the same on-disk lock launch acquires makes them atomic; a live
+    holder (GUI/drive/sync/…) refuses with its busy reason.
+    """
+    _require_not_busy(name)
+    from src.profiles.locks import (
+        ProfileLockedError, acquire_profile_lock)
+    try:
+        lock = acquire_profile_lock(name, owner="mutation")
+    except ProfileLockedError as exc:
+        raise HTTPException(409, str(exc))
+    try:
+        # Re-check registry surfaces that may not hold the lock yet
+        # (entry published, worker not started is impossible — lock
+        # precedes entry — but drive/sync registries are cheap).
+        if _is_running(name):
+            raise HTTPException(
+                409, "profile '%s' is running/held; stop it first"
+                % name)
+        yield lock
+    finally:
+        lock.release()
 
 
 def _require_live_profile(name):
@@ -275,8 +337,32 @@ def _refuse_private_probe(request, host):
             403, "probing loopback/private hosts is administrators only")
 
 
+def _check_startup_urls(urls, role):
+    """Startup URLs get the agent guard on dashboard paths too
+    (lane1: member planted file:///loopback URLs). Admin (owner)
+    may use private http(s) targets but never file:/internal
+    schemes; everyone else gets full check_url."""
+    from src.agent_guard import GuardError, check_url
+    out = []
+    for url in urls or []:
+        if role == "admin":
+            text = str(url).strip()
+            lowered = text.lower()
+            if not (lowered.startswith(("http://", "https://"))
+                    or lowered == "about:blank"):
+                raise HTTPException(
+                    400, "startup_urls must be http(s) URLs")
+            out.append(text)
+        else:
+            try:
+                out.append(check_url(url))
+            except GuardError as exc:
+                raise HTTPException(400, str(exc))
+    return out
+
+
 # Paths that never require a session.
-_AUTH_PUBLIC = {"/login", "/api/login", "/api/logout", "/favicon.ico"}
+_AUTH_PUBLIC = {"/login", "/api/login", "/api/logout", "/favicon.ico", "/health"}
 
 # ---------------------------------------------------------------------------
 # Shared (module-level) state
@@ -285,6 +371,20 @@ _profile_manager = ProfileManager()
 _proxy_manager = ProxyManager()
 from src.team.activity import ActivityLog
 _activity_log = ActivityLog()
+
+
+def _validate_dns_fields(dns_mode, dns_doh_url):
+    """Reject a DNS mode/endpoint that would brick or leak at launch
+    (adversarial re-test: an invalid stored dns_doh_url made every
+    connection fail-closed with no hint at save time)."""
+    if dns_mode is not None and str(dns_mode).lower() not in (
+            "auto", "doh", "proxy"):
+        raise HTTPException(400, "dns_mode must be auto|doh|proxy")
+    if dns_doh_url:
+        from src.proxy.dns_doh import validate_doh_url
+        error = validate_doh_url(str(dns_doh_url))
+        if error:
+            raise HTTPException(400, error)
 
 
 def _actor(request) -> str:
@@ -615,7 +715,9 @@ async def _auth_middleware(request: Request, call_next):
             from urllib.parse import urlsplit as _split
             origin_host = _split(origin).netloc.lower()
             host = (request.headers.get("host") or "").lower()
-            if origin_host and host and origin_host != host:
+            # Present-but-opaque Origin ("null" from sandboxed
+            # iframes) is cross-origin, not absent (lane1).
+            if not origin_host or (host and origin_host != host):
                 return JSONResponse(
                     {"error": "cross-origin request refused"},
                     status_code=403)
@@ -688,12 +790,26 @@ def _external_lock_info(name):
     overlays and are not external.
     """
     try:
-        from src.profiles.locks import _is_stale, read_lock
+        from src.profiles.locks import (
+            _is_stale, browser_processes_alive, read_lock)
         info = read_lock(name)
-        if not info or info.get("pid") == os.getpid():
+        if not info or _is_stale(info):
             return None
-        if _is_stale(info):
-            return None
+        if info.get("pid") == os.getpid():
+            # F4: own-pid holders with no live entry explaining
+            # them (RPA/health/cookie/backup launch, stranded gui
+            # lock with live browser) must not read "stopped".
+            # Drive/sync/warmup overlays run before this in views;
+            # a gui lock with no live browser is stranded, not held.
+            if info.get("owner") == "gui" \
+                    and not browser_processes_alive(info):
+                return None
+            if info.get("owner") in ("drive", "sync", "warmup") \
+                    and not browser_processes_alive(info):
+                # Explained by their overlays when live; when the
+                # overlay is gone the lock is stranded (recovered
+                # on busy/stop), not a running browser.
+                return None
         return info
     except Exception:
         return None
@@ -753,7 +869,9 @@ def _profile_view(persona, totp_names=None):
             lock_info = _external_lock_info(persona["name"])
             if lock_info:
                 status = "running"
-                held_by = "external"
+                held_by = (lock_info.get("owner") or "external") \
+                    if lock_info.get("pid") == os.getpid() \
+                    else "external"
                 error = ("browser open outside this dashboard "
                          "(previous session?) — close its window to "
                          "free the profile")
@@ -894,15 +1012,6 @@ def _allowlist_persona(persona):
         out["fingerprint"] = nested
     out["proxy"] = _sanitize_proxy(persona.get("proxy"))
     return out
-
-
-def _strip_persona_secrets(value):
-    """Back-compat alias: allowlist-serialize a persona dict (#27).
-
-    Kept under the old name for any external caller; the semantics
-    are now allowlist, not blocklist.
-    """
-    return _allowlist_persona(value)
 
 
 def _public_profile_view(persona):
@@ -1163,7 +1272,7 @@ def _v1_status(name):
         entry = _running.get(name)
         status = entry["status"] if entry is not None else "stopped"
     if status in ("stopped", "failed"):
-        live = _live_status_map().get(name)
+        live = _live_status_map([name]).get(name)
         if live:
             return live["status"]
     return status
@@ -1346,7 +1455,10 @@ def _release_lock_unless_stopping(name, entry):
     with _running_lock:
         defer = (_running.get(name) is entry
                  and entry.get("status") in ("stopping",
-                                             "exit_unconfirmed"))
+                                             "exit_unconfirmed",
+                                             # F2: never release
+                                             # under a live browser
+                                             "running"))
     if not defer:
         _release_entry_lock(entry)
 
@@ -1362,11 +1474,6 @@ def _release_lock_unless_stopping(name, entry):
 LIVE_STATUSES = ("downloading", "starting", "running",
                  "stopping", "exit_unconfirmed")
 STARTING_STATUSES = ("downloading", "starting")
-
-
-def _entry_is_live(entry):
-    """True while the entry owns a (possibly dying) browser."""
-    return bool(entry) and entry.get("status") in LIVE_STATUSES
 
 
 def _starting_count():
@@ -1398,7 +1505,9 @@ def _browser_death_watcher(name, entry, tree):
                       "confirming exit" % name, flush=True)
                 _begin_stop(name, entry, reason="window_closed")
                 return
-        except Exception:
+        except Exception as exc:
+            print("[WATCH] profile '%s': death watcher failed: %s"
+                  % (name, exc), flush=True)
             return
 
 
@@ -1412,10 +1521,17 @@ def _capture_process_tree(entry, launched, name=None):
     tree is recorded honestly; nothing will ever be signalled for it.
     """
     from src.profiles.lifecycle import capture_process_tree
-    try:
-        tree = capture_process_tree(launched)
-    except Exception:
-        tree = None
+    tree = getattr(launched, "_process_tree", None)
+    if tree is None:
+        try:
+            tree = capture_process_tree(launched)
+        except Exception:
+            tree = None
+    else:
+        try:
+            tree.refresh()
+        except Exception:
+            pass
     entry["process_tree"] = tree
     entry["browser_pids"] = ([i["pid"] for i in tree.identities()]
                              if tree is not None else [])
@@ -1643,7 +1759,12 @@ def _confirm_stop_once(name, entry):
         # release the lock; cancel is set, so if the owner ever
         # returns with a browser it is closed as late-arriving
         # (worker still_wanted check) and never leaked.
-        if (entry.get("launched") is None and tree is None
+        # F1: ONLY a proven pre-browser phase (slot queue) may
+        # finalize here. During engine.launch_profile / binary
+        # download launched/tree are also None while a browser may
+        # be opening — finalizing released the lock under it.
+        if (entry.get("phase") == "queued"
+                and entry.get("launched") is None and tree is None
                 and entry.get("cancel") is not None
                 and entry["cancel"].is_set()):
             print("[STOP] profile '%s': stop during launch before "
@@ -1786,6 +1907,12 @@ def _launch_worker(name, persona):
         return
     cancel = entry["cancel"]
     entry.setdefault("owner_done", threading.Event())
+    entry["phase"] = "downloading"
+    # F10: engines record browser identities into this lock the
+    # moment the browser exists.
+    persona = dict(persona)
+    if entry.get("profile_lock") is not None:
+        persona["_profile_lock"] = entry["profile_lock"]
     try:
         engine = _engine_for(persona)
         # Auto-download the browser binary (and fpgen model) if missing.
@@ -1801,7 +1928,9 @@ def _launch_worker(name, persona):
             # just-installed executable into the manifest.
             try:
                 from src.security.binary_integrity import record_binary
-                record_binary(engine.name)
+                record_binary(getattr(engine, "name", None)
+                              or persona.get("engine")
+                              or "camoufox")
             except Exception as exc:
                 logger.warning("binary record failed: %s", exc)
         # Stage boundary: bail out if the launch was cancelled (or this
@@ -1827,26 +1956,39 @@ def _launch_worker(name, persona):
         # unresolvable path does not brick the launch.
         try:
             from src.security.binary_integrity import verify_binary
-            verdict = verify_binary(engine.name)
+            verdict = verify_binary(
+                    getattr(engine, "name", None)
+                    or persona.get("engine") or "camoufox")
         except Exception as exc:
             # D13: never silently treat a verify crash as ok.
             logger.warning("binary verify failed to run: %s", exc)
             verdict = {"ok": False, "status": "verify_error",
                        "error": str(exc)[:200]}
-        if verdict.get("status") == "mismatch":
+        if verdict.get("status") in ("mismatch", "verify_error"):
             raise RuntimeError(
                 "browser executable failed SHA-256 verification "
-                "(changed since install); re-download the browser "
-                "(Browsers -> download) before launching")
+                "(%s); re-download the browser "
+                "(Browsers -> download) before launching"
+                % verdict.get("status"))
         threading.Thread(target=_launch_watchdog, args=(name, entry),
                          daemon=True).start()
         # Launch throttle (#28/#17): queue when too many browsers are
         # already starting (bulk launch); cancel-aware.
+        entry["phase"] = "queued"
         if not _acquire_launch_slot(cancel):
+            # F5: watchdog/stop cancel while queued must not strand
+            # the entry in "starting" with the lock released.
             entry["done"].set()
+            with _running_lock:
+                if _running.get(name) is entry and entry["status"] \
+                        in ("starting", "downloading"):
+                    entry["status"] = "stopped"
+                    entry["error"] = entry.get("error") or \
+                        "launch cancelled while queued"
             _release_lock_unless_stopping(name, entry)
             entry["owner_done"].set()
             return
+        entry["phase"] = "launching"
         # Name the egress this launch will use (host:port only,
         # never credentials): a whoer PK-IP window must be
         # attributable to proxy-vs-direct from the log alone.
@@ -1941,8 +2083,27 @@ def _launch_worker(name, persona):
     # thread pumps the driver, so a real X-close was never seen, and
     # active probes from the watcher thread died on a greenlet
     # thread-affinity error that was silently classified transient.
+    entry["phase"] = "running"
     try:
         _session_owner_loop(name, entry, launched)
+    except Exception as exc:
+        # F2: owner-loop exception must stop+close, never leave
+        # entry "running" with the lock released under the browser.
+        print("[WATCH] profile '%s': owner loop crashed: %s: %s; "
+              "stopping browser" % (name, type(exc).__name__, exc),
+              flush=True)
+        with _running_lock:
+            if _running.get(name) is entry:
+                entry["error"] = ("owner loop error: %s" % exc)[:500]
+        try:
+            _begin_stop(name, entry, reason="owner_error")
+        except Exception:
+            pass
+        try:
+            from src.profiles.lifecycle import close_and_confirm
+            close_and_confirm(launched, label="profile '%s'" % name)
+        except Exception:
+            pass
     finally:
         entry["owner_done"].set()
         _release_lock_unless_stopping(name, entry)
@@ -2110,41 +2271,73 @@ def _session_owner_loop(name, entry, launched):
         return
 
 
-def _close_all_running():
-    """Best-effort close of every launched browser (shutdown path).
+def _close_all_running(timeout_s=45.0):
+    """Bounded parallel shutdown close of every surface (F20).
 
-    Entries go through stopping -> confirmer like a manual Stop, so
-    locks are released only on proven exit; a browser that survives
-    shutdown keeps its lock (with browser identities recorded), and
-    the next dashboard's sweep will not free it while it lives.
+    GUI entries go through stopping -> confirmer; drive/sync close
+    in parallel threads; warmup/RPA/health holders are named.
+    Waits up to ``timeout_s`` total and reports survivors by name —
+    the old version began stops and returned, so uvicorn exit
+    killed daemon threads mid-close and orphaned browsers.
     """
+    deadline = time.time() + timeout_s
     with _running_lock:
         items = [(n, e) for n, e in _running.items()
                  if e.get("status") in LIVE_STATUSES]
     for name, entry in items:
         _begin_stop(name, entry, reason="manual")
-    # Drive sessions own their browsers on their own threads too;
-    # close them so no browser/relay is orphaned on shutdown
-    # (audit bug #10).
+    closers = []
     try:
         from src.api.v1 import get_drive_registry
         registry = get_drive_registry()
         for drive_name in list(registry.names()):
-            try:
-                registry.close(drive_name)
-            except Exception:
-                pass
+            t = threading.Thread(
+                target=lambda n=drive_name: registry.close(n),
+                daemon=True, name="shutdown-drive-%s" % drive_name)
+            t.start()
+            closers.append((drive_name, t))
     except Exception:
         pass
-    # Sync sessions own their browsers on their own threads; stop them too.
     try:
         for session in _sync_manager.status().get("sessions", []):
-            try:
-                _sync_manager.stop(session["session_id"])
-            except Exception:
-                pass
+            sid = session["session_id"]
+            t = threading.Thread(
+                target=lambda s=sid: _sync_manager.stop(s),
+                daemon=True, name="shutdown-sync")
+            t.start()
+            closers.append((session.get("master") or sid, t))
     except Exception:
         pass
+    # Warmup/RPA/health have no stop handle here; their locks carry
+    # recorded browser identities (F10) so orphans stay visible and
+    # locked on next start. Name them in the shutdown log.
+    try:
+        for name in sorted(_warmup_held_names()):
+            print("[SHUTDOWN] warmup still running for '%s'; its "
+                  "lock+browser identities protect the profile"
+                  % name, flush=True)
+    except Exception:
+        pass
+    for name, entry in items:
+        confirmed = entry.get("stop_confirmed")
+        if confirmed is not None:
+            confirmed.wait(max(0.0, deadline - time.time()))
+    for _name, t in closers:
+        t.join(timeout=max(0.0, deadline - time.time()))
+    survivors = []
+    with _running_lock:
+        survivors += [n for n, e in items
+                      if e.get("status") in LIVE_STATUSES]
+    survivors += [n for n, t in closers if t.is_alive()]
+    if survivors:
+        print("[SHUTDOWN] browsers not proven closed within %.0fs: "
+              "%s — locks retained with browser identities; close "
+              "their windows to free the profiles"
+              % (timeout_s, ", ".join(sorted(set(survivors)))),
+              flush=True)
+    else:
+        print("[SHUTDOWN] all browsers proven closed", flush=True)
+    return survivors
 
 
 # ---------------------------------------------------------------------------
@@ -2214,6 +2407,8 @@ class ProfileCreate(BaseModel):
     hardware_acceleration: bool | None = None
     display_locale: str | None = None
     fonts: list | None = None
+    dns_mode: str | None = None
+    dns_doh_url: str | None = None
     latitude: float | None = None
     longitude: float | None = None
 
@@ -2278,6 +2473,8 @@ class ProfileUpdate(BaseModel):
     noise_speech: bool | None = None
     restore_tabs: bool | None = None
     hardware_acceleration: bool | None = None
+    dns_mode: str | None = None
+    dns_doh_url: str | None = None
     display_locale: str | None = None
     fonts: list | None = None
     latitude: float | None = None
@@ -2337,8 +2534,8 @@ class LoginBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-    username: str
-    password: str
+    username: str = Field(max_length=128)
+    password: str = Field(max_length=1024)
 
 
 class UserCreateBody(BaseModel):
@@ -2346,8 +2543,8 @@ class UserCreateBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-    username: str
-    password: str
+    username: str = Field(max_length=64)
+    password: str = Field(max_length=1024)
     role: str = "member"
 
 
@@ -2364,6 +2561,64 @@ _warmup_runs = {}
 _warmup_lock = threading.Lock()
 
 
+# F9: sync profile locks by session, released by a reaper when the
+# session ends naturally (master X-close / capture fail), not only
+# by an explicit sync_stop that may 404 after pruning.
+_sync_profile_locks = {}
+_sync_locks_lock = threading.Lock()
+
+
+def _release_sync_locks(session_id):
+    with _sync_locks_lock:
+        locks = _sync_profile_locks.pop(session_id, [])
+    for lock in locks:
+        try:
+            lock.release()
+        except Exception:
+            pass
+    return len(locks)
+
+
+def _sync_lock_reaper(session_id):
+    """Wait for the session to die, then release its locks (F9).
+
+    If recorded browsers survive the session thread (exit
+    unconfirmed), keep checking until they are proven dead —
+    never release under a live browser, never strand forever.
+    """
+    while True:
+        time.sleep(1.0)
+        try:
+            status = _sync_manager.status(session_id)
+            alive = bool(status.get("alive"))
+        except Exception:
+            alive = False  # pruned/gone
+        if alive:
+            continue
+        with _sync_locks_lock:
+            locks = list(_sync_profile_locks.get(session_id, []))
+        if not locks:
+            return
+        try:
+            from src.profiles.locks import (
+                browser_processes_alive, read_lock)
+            survivors = [lock.profile_name for lock in locks
+                         if browser_processes_alive(
+                             read_lock(lock.profile_name) or {})]
+        except Exception:
+            survivors = []
+        if survivors:
+            print("[SYNC] session %s ended but browser(s) %s still "
+                  "alive; locks retained until proven dead"
+                  % (session_id, survivors), flush=True)
+            time.sleep(4.0)
+            continue
+        _release_sync_locks(session_id)
+        print("[SYNC] session %s locks released (session ended)"
+              % session_id, flush=True)
+        return
+
+
 def _warmup_worker(profile_name, scenario, profile_lock=None,
                    headless=True, seed_history=True):
     """Background thread: run a warm-up scenario, never raises out of run()."""
@@ -2372,7 +2627,7 @@ def _warmup_worker(profile_name, scenario, profile_lock=None,
 
         result = WarmupRunner().run(
             profile_name, scenario=scenario, headless=headless,
-            seed_history=seed_history)
+            seed_history=seed_history, profile_lock=profile_lock)
     except Exception as exc:  # WarmupRunner.run never raises; this is belt-and-suspenders
         result = {"success": False, "errors": ["worker error: %s" % exc]}
     with _warmup_lock:
@@ -2390,10 +2645,16 @@ def _warmup_worker(profile_name, scenario, profile_lock=None,
            result.get("history_seeded")))
     _record_last_used(profile_name)
     if profile_lock is not None:
-        try:
-            profile_lock.release()
-        except Exception:
-            pass
+        if result.get("exit_unconfirmed"):
+            # F11: browser not proven dead — lock stays held; the
+            # stranded-lock recovery frees it once the browser dies.
+            print("[WARMUP] profile '%s': exit unconfirmed; lock "
+                  "retained" % profile_name, flush=True)
+        else:
+            try:
+                profile_lock.release()
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -2511,16 +2772,67 @@ def create_app() -> FastAPI:
                       % _persona.get("name"), flush=True)
     except Exception:
         pass
+    async def _body_limit_middleware(request, call_next):
+        # Unbounded JSON bodies are a memory surface (lane1).
+        # Upload routes keep their own (larger) caps.
+        length = request.headers.get("content-length")
+        if length and request.url.path not in (
+                "/api/bulk/import", "/api/migrate/adspower",
+                "/api/migrate/competitor/dry-run",
+                "/api/migrate/competitor/apply",
+                "/api/cookies/import", "/api/rpa/data-upload") \
+                and not request.url.path.endswith("/extensions"):
+            try:
+                if int(length) > 16 * 1024 * 1024:
+                    return JSONResponse(
+                        {"error": "request body too large"},
+                        status_code=413)
+            except ValueError:
+                return JSONResponse(
+                    {"error": "bad Content-Length"}, status_code=400)
+        return await call_next(request)
+
+    # Credential DBs owner-only incl. WAL/SHM (lane1).
+    for _db in (_paths.proxies_db(), _paths.users_db(),
+                _paths.profiles_db()):
+        for _suffix in ("", "-wal", "-shm"):
+            try:
+                os.chmod(_db + _suffix, 0o600)
+            except OSError:
+                pass
+    app.add_middleware(BaseHTTPMiddleware,
+                       dispatch=_body_limit_middleware)
     app.add_middleware(BaseHTTPMiddleware, dispatch=_auth_middleware)
 
     # Directory shared by the login page below and the static mount.
     static_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "static")
 
-    @app.get("/login", include_in_schema=False)
+    @app.api_route("/health", methods=["GET", "HEAD"],
+                   include_in_schema=False)
+    def health_identity():
+        """Identity probe for singleton checks (F7): run.bat / a
+        second dashboard distinguish THIS app from any other
+        process listening on 8765."""
+        build = "unknown"
+        try:
+            root = os.path.dirname(os.path.dirname(
+                os.path.dirname(os.path.abspath(__file__))))
+            with open(os.path.join(root, "BUILD.txt"),
+                      encoding="utf-8") as fh:
+                build = fh.readline().strip()[:200]
+        except OSError:
+            pass
+        return {"app": "antidetect-browser", "build": build,
+                "pid": os.getpid()}
+
+    @app.api_route("/login", methods=["GET", "HEAD"],
+                   include_in_schema=False)
     def login_page():
-        """Standalone sign-in page (public)."""
-        return FileResponse(os.path.join(static_dir, "login.html"))
+        """Standalone sign-in page (public, never cached)."""
+        resp = FileResponse(os.path.join(static_dir, "login.html"))
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
 
     @app.post("/api/login")
     def login(request: Request, body: LoginBody):
@@ -2533,7 +2845,10 @@ def create_app() -> FastAPI:
         username = (body.username or "").strip()
         client_ip = request.client.host if request.client else "?"
         key = (client_ip, username.lower())
-        wait = _login_throttled(key)
+        # Per-username budget too: rotating source IPs (or spoofed
+        # forwarding headers) must not reset the lockout (lane1).
+        user_key = ("user", username.lower())
+        wait = max(_login_throttled(key), _login_throttled(user_key))
         if wait:
             raise HTTPException(
                 429, "too many failed logins; retry in %ds" % wait)
@@ -2545,10 +2860,12 @@ def create_app() -> FastAPI:
                 pass
         if role is None:
             _login_failed(key)
+            _login_failed(user_key)
             _activity_log.record(username or "?", "user.login_failed",
                                  username or "?")
             raise HTTPException(401, "invalid username or password")
         _login_succeeded(key)
+        _login_succeeded(user_key)
         token = create_session_token(
             username,
             session_version=_user_store.session_version(username))
@@ -2556,8 +2873,9 @@ def create_app() -> FastAPI:
             "username": username, "role": role,
             "must_change_password": os.path.exists(_admin_seed_file())
             and username == "admin"})
-        secure = (request.url.scheme == "https" or request.headers.get(
-            "x-forwarded-proto", "").lower() == "https")
+        # Scheme only: X-Forwarded-Proto is spoofable on direct
+        # connections and a Secure cookie over http login-loops.
+        secure = request.url.scheme == "https"
         resp.set_cookie(COOKIE_NAME, token,
                         max_age=int(SESSION_TTL_HOURS * 3600),
                         httponly=True, samesite="lax", path="/",
@@ -2575,8 +2893,8 @@ def create_app() -> FastAPI:
 
     class PasswordChangeBody(BaseModel):
         model_config = ConfigDict(extra="forbid")
-        current_password: str
-        new_password: str
+        current_password: str = Field(max_length=1024)
+        new_password: str = Field(max_length=1024)
 
     @app.post("/api/me/password")
     def change_password(request: Request, body: PasswordChangeBody):
@@ -2611,8 +2929,9 @@ def create_app() -> FastAPI:
             session_version=_user_store.session_version(username))
         resp = JSONResponse({"ok": True,
                              "sessions_revoked": True})
-        secure = (request.url.scheme == "https" or request.headers.get(
-            "x-forwarded-proto", "").lower() == "https")
+        # Scheme only: X-Forwarded-Proto is spoofable on direct
+        # connections and a Secure cookie over http login-loops.
+        secure = request.url.scheme == "https"
         resp.set_cookie(COOKIE_NAME, token,
                         max_age=int(SESSION_TTL_HOURS * 3600),
                         httponly=True, samesite="lax", path="/",
@@ -2676,17 +2995,12 @@ def create_app() -> FastAPI:
     @app.delete("/api/users/{username}")
     def delete_user_endpoint(username: str):
         """Delete a user; refuses to remove the last remaining admin."""
-        try:
-            target = _user_store.get_user(username)
-        except KeyError:
+        outcome = _user_store.delete_user_guarded(username)
+        if outcome == "missing":
             raise HTTPException(404, "no user '%s'" % username)
-        if target["role"] == "admin":
-            admins = [u for u in _user_store.list_users()
-                      if u["role"] == "admin"]
-            if len(admins) <= 1:
-                raise HTTPException(
-                    409, "cannot delete the last admin user")
-        _user_store.delete_user(username)
+        if outcome == "last_admin":
+            raise HTTPException(
+                409, "cannot delete the last admin user")
         return {"deleted": True}
 
     @app.post("/api/users/{username}/role")
@@ -2695,17 +3009,12 @@ def create_app() -> FastAPI:
         if body.role not in ROLES:
             raise HTTPException(400, "role must be one of %s"
                                 % (list(ROLES),))
-        try:
-            target = _user_store.get_user(username)
-        except KeyError:
+        outcome = _user_store.set_role_guarded(username, body.role)
+        if outcome == "missing":
             raise HTTPException(404, "no user '%s'" % username)
-        if target["role"] == "admin" and body.role != "admin":
-            admins = [u for u in _user_store.list_users()
-                      if u["role"] == "admin"]
-            if len(admins) <= 1:
-                raise HTTPException(
-                    409, "cannot demote the last admin user")
-        _user_store.set_role(username, body.role)
+        if outcome == "last_admin":
+            raise HTTPException(
+                409, "cannot demote the last admin user")
         return {"user": _user_store.get_user(username)}
 
     # -- activity log -----------------------------------------------------
@@ -2878,6 +3187,7 @@ def create_app() -> FastAPI:
         # Phase 1 / E2: apply (never silently drop) the declared
         # New Profile fields. Validate everything up front so a bad
         # group/proxy/startup value fails before anything is created.
+        _pending_save = None
         if body.proxy_name and body.custom_proxy:
             raise HTTPException(
                 400, "give either proxy_name or custom_proxy, not both")
@@ -2898,27 +3208,20 @@ def create_app() -> FastAPI:
                      "password": cp.get("password") or None,
                      "ip_checker": cp.get("ip_checker") or None,
                      "change_ip_url": cp.get("change_ip_url") or None}
-            _save_name = (cp.get("save_name") or "").strip()
-            if _save_name:
+            _pending_save = (cp.get("save_name") or "").strip() or None
+            if _pending_save:
                 try:
-                    _proxy_manager.add(
-                        _save_name, host, port, ptype=ptype,
-                        username=proxy["username"],
-                        password=proxy["password"])
-                    proxy["name"] = _save_name
-                except ValueError:
-                    try:
-                        _ex = _proxy_manager.get(_save_name)
-                    except KeyError:
-                        _ex = None
-                    if _ex is not None and (
-                            _ex.get("host") != host
-                            or int(_ex.get("port") or 0) != port
-                            or (_ex.get("type") or "http") != ptype):
-                        raise HTTPException(
-                            409, "proxy name '%s' already exists with "
-                            "a different endpoint" % _save_name)
-                    proxy["name"] = _save_name
+                    _ex = _proxy_manager.get(_pending_save)
+                except KeyError:
+                    _ex = None
+                if _ex is not None and (
+                        _ex.get("host") != host
+                        or int(_ex.get("port") or 0) != port
+                        or (_ex.get("type") or "http") != ptype):
+                    raise HTTPException(
+                        409, "proxy name '%s' already exists with "
+                        "a different endpoint" % _pending_save)
+                proxy["name"] = _pending_save
             from src.proxy.relay import validate_proxy_credentials
             try:
                 validate_proxy_credentials(proxy)
@@ -2934,6 +3237,7 @@ def create_app() -> FastAPI:
                 or not all(isinstance(u, str) for u in startup_urls)):
             raise HTTPException(
                 400, "startup_urls must be a list of URL strings")
+        _validate_dns_fields(body.dns_mode, body.dns_doh_url)
         # Flat persona overrides declared on the create contract.
         create_overrides = {}
         for _key in ("user_agent", "webrtc_mode", "timezone_mode",
@@ -2948,7 +3252,7 @@ def create_app() -> FastAPI:
                      "device_memory", "humanize", "sync_mode",
                      "bsettings_mode", "restore_tabs",
                      "hardware_acceleration", "display_locale",
-                     "fonts"):
+                     "fonts", "dns_mode", "dns_doh_url"):
             _val = getattr(body, _key)
             if _val is not None:
                 create_overrides[_key] = _val
@@ -2975,7 +3279,8 @@ def create_app() -> FastAPI:
         if body.platform_acct is not None:
             create_columns["platform_acct"] = body.platform_acct
         if startup_urls:
-            create_columns["startup_urls"] = startup_urls
+            create_columns["startup_urls"] = _check_startup_urls(
+                startup_urls, _request_role(request))
         if body.cookie_json:
             if _request_role(request) not in ("admin", ""):
                 raise HTTPException(
@@ -3005,6 +3310,17 @@ def create_app() -> FastAPI:
             if src_prof.get("deleted_at") is not None:
                 raise HTTPException(
                     409, "source profile '%s' is in trash" % body.copy_from)
+        _saved_proxy_new = False
+        if _pending_save:
+            try:
+                _proxy_manager.get(_pending_save)
+            except KeyError:
+                _proxy_manager.add(
+                    _pending_save, proxy["host"], proxy["port"],
+                    ptype=proxy["type"],
+                    username=proxy.get("username"),
+                    password=proxy.get("password"))
+                _saved_proxy_new = True
         try:
             if src_prof is not None:
                 # C7 unified clone: fresh identity, no session, proxy
@@ -3032,6 +3348,11 @@ def create_app() -> FastAPI:
                     tags=body.tags, **create_overrides,
                     **create_columns)
         except ValueError as exc:
+            if _saved_proxy_new:
+                try:
+                    _proxy_manager.delete(_pending_save)
+                except Exception:
+                    pass
             # Race-safe: re-check existence to distinguish a duplicate
             # (409) from a bad argument (400).
             try:
@@ -3132,6 +3453,8 @@ def create_app() -> FastAPI:
             "hardware_acceleration": persona.get(
                 "hardware_acceleration"),
             "display_locale": persona.get("display_locale"),
+            "dns_mode": persona.get("dns_mode"),
+            "dns_doh_url": persona.get("dns_doh_url"),
         }
         # Platform tab fields (top-level columns).
         view["tags"] = persona.get("tags") or []
@@ -3263,11 +3586,9 @@ def create_app() -> FastAPI:
             view["cookie_json"] = persona.get("cookie_json")
         return {"profile": view}
 
-    @app.put("/api/profiles/{name}")
-    def update_profile(name: str, body: ProfileUpdate,
-                       request: Request = None):
+    def _update_profile_inner(name: str, body: ProfileUpdate,
+                              request: Request = None):
         """Update a profile's fields. Refuses while busy (C10)."""
-        _require_not_busy(name)
         _require_live_profile(name)
         # Member may not write stored secrets they cannot read back
         # (cookie_json); setting a NEW custom proxy is fine.
@@ -3276,6 +3597,7 @@ def create_app() -> FastAPI:
             raise HTTPException(
                 403, "administrators only: cookie_json")
         fields: dict = {}
+        _pending_save = None
         sent = body.model_fields_set
         if "client_tag" in sent:
             fields["client_tag"] = (body.client_tag or "").strip() or None
@@ -3346,27 +3668,19 @@ def create_app() -> FastAPI:
                 save_name = (cp.get("save_name") or "").strip()
                 if save_name:
                     try:
-                        _proxy_manager.add(
-                            save_name, host, port, ptype=ptype,
-                            username=proxy["username"],
-                            password=proxy["password"])
-                        proxy["name"] = save_name
-                    except ValueError:
-                        # C8: name taken by a DIFFERENT proxy is an
-                        # explicit conflict, never a silent attach.
-                        try:
-                            _ex = _proxy_manager.get(save_name)
-                        except KeyError:
-                            _ex = None
-                        if _ex is not None and (
-                                _ex.get("host") != host
-                                or int(_ex.get("port") or 0) != port
-                                or (_ex.get("type") or "http") != ptype):
-                            raise HTTPException(
-                                409, "proxy name '%s' already "
-                                "exists with a different endpoint"
-                                % save_name)
-                        proxy["name"] = save_name
+                        _ex = _proxy_manager.get(save_name)
+                    except KeyError:
+                        _ex = None
+                    if _ex is not None and (
+                            _ex.get("host") != host
+                            or int(_ex.get("port") or 0) != port
+                            or (_ex.get("type") or "http") != ptype):
+                        raise HTTPException(
+                            409, "proxy name '%s' already "
+                            "exists with a different endpoint"
+                            % save_name)
+                    proxy["name"] = save_name
+                    _pending_save = save_name
                 fields["proxy"] = proxy
         if "group_name" in sent:
             # Validate only; assignment rides the single update
@@ -3379,6 +3693,10 @@ def create_app() -> FastAPI:
                 raise HTTPException(
                     400, "group '%s' not found" % group_name)
             fields["group_name"] = group_name
+        if "dns_mode" in sent or "dns_doh_url" in sent:
+            _validate_dns_fields(
+                body.dns_mode if "dns_mode" in sent else None,
+                body.dns_doh_url if "dns_doh_url" in sent else None)
         # Fingerprint fields.
         for key in ("timezone", "locale", "user_agent", "platform",
                     "webgl_vendor", "webgl_renderer", "hardware_concurrency",
@@ -3391,7 +3709,7 @@ def create_app() -> FastAPI:
                     "ext_mode", "sync_mode", "bsettings_mode",
                     "random_fingerprint", "restore_tabs",
                     "hardware_acceleration", "display_locale",
-                    "fonts"):
+                    "fonts", "dns_mode", "dns_doh_url"):
             if key in sent:
                 # Explicit null clears (E3); absent leaves untouched.
                 fields[key] = getattr(body, key)
@@ -3476,14 +3794,46 @@ def create_app() -> FastAPI:
                     isinstance(u, str) for u in body.startup_urls):
                 raise HTTPException(
                     400, "startup_urls must be a list of URL strings")
-            fields["startup_urls"] = body.startup_urls
+            fields["startup_urls"] = _check_startup_urls(
+                body.startup_urls, _request_role(request))
         if "remark" in sent:
             fields["remark"] = body.remark or None
         if "cookie_json" in sent:
             fields["cookie_json"] = body.cookie_json or None
+        if body.name and body.name.strip() \
+                and body.name.strip() != name:
+            try:
+                _paths.validate_profile_name(body.name.strip())
+            except ValueError as exc:
+                raise HTTPException(400, str(exc))
+            for _other in _profile_manager.list(
+                    include_deleted=True):
+                if _other.get("name", "").lower() == \
+                        body.name.strip().lower() \
+                        and _other.get("name") != name:
+                    raise HTTPException(
+                        409, "profile '%s' already exists"
+                        % body.name.strip())
+        _saved_proxy_new = False
+        if _pending_save and fields.get("proxy"):
+            try:
+                _proxy_manager.get(_pending_save)
+            except KeyError:
+                _px = fields["proxy"]
+                _proxy_manager.add(
+                    _pending_save, _px["host"], _px["port"],
+                    ptype=_px["type"],
+                    username=_px.get("username"),
+                    password=_px.get("password"))
+                _saved_proxy_new = True
         try:
             persona = _profile_manager.update(name, **fields)
         except (KeyError, ValueError) as exc:
+            if _saved_proxy_new:
+                try:
+                    _proxy_manager.delete(_pending_save)
+                except Exception:
+                    pass
             raise HTTPException(400, str(exc))
         renamed_from = None
         if body.name and body.name.strip() and \
@@ -3527,18 +3877,31 @@ def create_app() -> FastAPI:
                 "in that folder"]
         return out
 
+    @app.put("/api/profiles/{name}")
+    def update_profile(name: str, body: ProfileUpdate,
+                       request: Request = None):
+        with _mutation_lock(name):
+            return _update_profile_inner(name, body, request)
+
     @app.delete("/api/profiles/{name}")
     def delete_profile(request: Request, name: str):
-        """Delete a profile; refuses while busy (C10)."""
-        _require_not_busy(name)
-        try:
-            _profile_manager.get(name)
-        except KeyError:
-            raise HTTPException(404, "no profile named '%s'" % name)
-        # Permanent delete so the name can be reused immediately.
-        _profile_manager.delete(name, permanent=True)
-        _activity_log.record(_actor(request), "profile.delete", name)
-        return {"deleted": True}
+        """Delete a profile; refuses while busy (C10/F6)."""
+        with _mutation_lock(name):
+            try:
+                _persona = _profile_manager.get(name)
+            except KeyError:
+                raise HTTPException(
+                    404, "no profile named '%s'" % name)
+            if _persona.get("deleted_at") is not None \
+                    and _request_role(request) != "admin":
+                raise HTTPException(
+                    403, "purging a trashed profile is "
+                         "administrators only")
+            # Permanent delete so the name can be reused at once.
+            _profile_manager.delete(name, permanent=True)
+            _activity_log.record(_actor(request),
+                                 "profile.delete", name)
+            return {"deleted": True}
 
     # ------------------------------------------------------------------
     # Groups (AdsPower-style profile organization)
@@ -3604,7 +3967,15 @@ def create_app() -> FastAPI:
             from src.proxy.geo_check import launch_geo_gate
             _geo_allowed, _geo_result = launch_geo_gate(
                 persona, manager=_profile_manager)
-        except Exception:
+        except Exception as exc:
+            _geo_on = str(_profile_manager.get_setting(
+                "geo_refuse_launch", "") or "").lower() in (
+                    "1", "true", "yes")
+            if _geo_on:
+                raise HTTPException(
+                    409, "geo check failed and geo_refuse_launch "
+                         "is on; refusing launch: %s" % exc)
+            logger.warning("geo gate error (warn-only): %s", exc)
             _geo_allowed, _geo_result = True, None
         if not _geo_allowed:
             raise HTTPException(
@@ -3674,18 +4045,26 @@ def create_app() -> FastAPI:
             except Exception:
                 binary_ok = False
                 engine = None
-            # Per-profile on-disk lock (#10): refuse when another
-            # surface/process already holds this profile. Acquired
-            # inside _running_lock so registry + lock move together.
-            from src.profiles.locks import (
-                ProfileLockedError, acquire_profile_lock)
-            try:
-                profile_lock = acquire_profile_lock(
-                    name, owner="gui",
-                    engine=persona.get("engine") or "camoufox")
-            except ProfileLockedError as exc:
-                raise HTTPException(409, str(exc))
+        # F17: acquire the on-disk lock OUTSIDE _running_lock (guard
+        # wait/fsync blocked every status/stop/list), then re-check
+        # the registry before publishing the entry.
+        from src.profiles.locks import (
+            ProfileLockedError, acquire_profile_lock)
+        try:
+            profile_lock = acquire_profile_lock(
+                name, owner="gui",
+                engine=persona.get("engine") or "camoufox")
+        except ProfileLockedError as exc:
+            raise HTTPException(409, str(exc))
+        with _running_lock:
+            entry = _running.get(name)
+            if entry is not None and entry["status"] in LIVE_STATUSES:
+                profile_lock.release()
+                raise HTTPException(
+                    409, "profile '%s' is already %s"
+                    % (name, entry["status"]))
             _running[name] = {"status": "downloading" if not binary_ok else "starting",
+                              "phase": "downloading",
                               "launched": None, "error": None,
                               "last_launch_at": time.time(),
                               "cancel": threading.Event(),
@@ -3762,14 +4141,9 @@ def create_app() -> FastAPI:
             _profile_manager.get(name)
         except KeyError:
             raise HTTPException(404, "no profile named '%s'" % name)
-        with _running_lock:
-            entry = _running.get(name)
-            if entry is not None and entry["status"] in LIVE_STATUSES:
-                raise HTTPException(
-                    409, "profile '%s' is %s; stop it before refreshing "
-                         "its pin" % (name, entry["status"]))
-        from src.fingerprints.pinned import refresh_pin_version
-        return refresh_pin_version(_paths.profile_dir(name))
+        with _mutation_lock(name):
+            from src.fingerprints.pinned import refresh_pin_version
+            return refresh_pin_version(_paths.profile_dir(name))
 
     @app.get("/api/profiles/{name}/health")
     def profile_health(name: str):
@@ -3910,12 +4284,51 @@ def create_app() -> FastAPI:
 
     @app.post("/api/profiles/bulk-stop")
     def profiles_bulk_stop(request: Request, body: dict):
-        """Stop many profiles (per-item results)."""
+        """Stop many profiles (per-item results).
+
+        F17: begin every stop first, then wait ONCE — sequential
+        12s-per-profile waits made bulk stop O(N x 12s).
+        """
         _names, _trunc = _bulk_names(body)
-        out = _bulk_results(
-            _names, lambda name: stop_profile(request, name))
-        out["truncated"] = _trunc
-        return out
+        pending = {}
+        results = {}
+        for name in _names:
+            with _running_lock:
+                entry = _running.get(name)
+                status = entry.get("status") if entry else None
+            if entry is not None and status in LIVE_STATUSES:
+                if status != "stopping":
+                    _begin_stop(name, entry, reason="manual")
+                else:
+                    threading.Thread(
+                        target=_confirm_stop, args=(name, entry),
+                        daemon=True).start()
+                pending[name] = entry
+            else:
+                try:
+                    results[name] = {"ok": True,
+                                     **stop_profile(request, name)}
+                except HTTPException as exc:
+                    results[name] = {"ok": False,
+                                     "error": str(exc.detail),
+                                     "status_code": exc.status_code}
+                except Exception as exc:
+                    results[name] = {"ok": False,
+                                     "error": str(exc)[:200]}
+        deadline = time.time() + STOP_CONFIRM_WAIT_S
+        for name, entry in pending.items():
+            confirmed = entry.get("stop_confirmed")
+            if confirmed is not None:
+                confirmed.wait(max(0.0, deadline - time.time()))
+            with _running_lock:
+                current = entry.get("status")
+            results[name] = {"ok": True, "status": current}
+        ordered = [dict(name=n, **results[n]) for n in _names
+                   if n in results]
+        return {"results": ordered,
+                "ok": sum(1 for r in ordered if r["ok"]),
+                "failed": sum(1 for r in ordered if not r["ok"]),
+                "total": len(ordered), "truncated": _trunc}
 
     @app.post("/api/profiles/bulk-delete")
     def profiles_bulk_delete(request: Request, body: dict):
@@ -4319,6 +4732,8 @@ def create_app() -> FastAPI:
             for lock in sync_locks:
                 lock.release()
             raise HTTPException(409, str(exc))
+        _sync_manager.lock_map = {
+            lock.profile_name: lock for lock in sync_locks}
         try:
             session_id = _sync_manager.create(
                 body.master, body.followers or [],
@@ -4327,7 +4742,11 @@ def create_app() -> FastAPI:
             for lock in sync_locks:
                 lock.release()
             raise HTTPException(400, str(exc))
-        _sync_profile_locks[session_id] = sync_locks
+        with _sync_locks_lock:
+            _sync_profile_locks[session_id] = sync_locks
+        threading.Thread(target=_sync_lock_reaper,
+                         args=(session_id,), daemon=True,
+                         name="sync-lock-reaper").start()
         _activity_log.record(
             "dashboard", "sync.start", body.master,
             detail="followers=%s headless=%s"
@@ -4337,8 +4756,6 @@ def create_app() -> FastAPI:
             _record_last_used(_f)
         return {"session_id": session_id,
                 "status": _sync_manager.status(session_id)}
-
-    _sync_profile_locks = {}
 
     @app.post("/api/sync/stop")
     def sync_stop(body: SyncStop):
@@ -4352,6 +4769,22 @@ def create_app() -> FastAPI:
         try:
             final = _sync_manager.stop(body.session_id)
         except KeyError:
+            # F9: even when the session is already pruned, its
+            # locks must be released (reaper may not have run yet)
+            # if no recorded browser survives.
+            with _sync_locks_lock:
+                locks = list(_sync_profile_locks.get(
+                    body.session_id, []))
+            if locks:
+                from src.profiles.locks import (
+                    browser_processes_alive, read_lock)
+                if not any(browser_processes_alive(
+                        read_lock(lock.profile_name) or {})
+                        for lock in locks):
+                    _release_sync_locks(body.session_id)
+                    return {"stopped": True,
+                            "status": {"state": "stopped",
+                                       "session_id": body.session_id}}
             raise HTTPException(
                 404, "no sync session '%s'" % body.session_id)
         if final.get("exit_unconfirmed"):
@@ -4362,11 +4795,7 @@ def create_app() -> FastAPI:
                     "status": final}
         _activity_log.record("dashboard", "sync.stop",
                              final.get("master") or body.session_id)
-        for lock in _sync_profile_locks.pop(body.session_id, []):
-            try:
-                lock.release()
-            except Exception:
-                pass
+        _release_sync_locks(body.session_id)
         return {"stopped": True, "status": final}
 
     @app.get("/api/sync/status")
@@ -4508,6 +4937,10 @@ def create_app() -> FastAPI:
         Skips proxies currently assigned to a profile (reported).
         """
         names = payload.get("names") or []
+        if not isinstance(names, list) or not all(
+                isinstance(n, str) for n in names):
+            raise HTTPException(
+                400, "names must be a list of strings")
         deleted, skipped = [], []
         in_use = {}
         for persona in _profile_manager.list(include_deleted=True):
@@ -4542,12 +4975,13 @@ def create_app() -> FastAPI:
         return _proxy_manager.sticky_pool.pins()
 
     @app.post("/api/proxies/{name}/test")
-    def test_proxy(name: str):
+    def test_proxy(request: Request, name: str):
         """Test proxy reachability and measure latency."""
         try:
-            _proxy_manager.get(name)
+            _saved = _proxy_manager.get(name)
         except KeyError:
             raise HTTPException(404, "no proxy named '%s'" % name)
+        _refuse_private_probe(request, _saved.get("host"))
         return _proxy_manager.test_with_latency(name)
 
     @app.get("/api/fingerprint/random-ua")
@@ -4739,9 +5173,13 @@ def create_app() -> FastAPI:
         """Enable/disable an extension. Body: {"enabled": bool}."""
         _require_live_profile(name)
         _require_not_busy(name)
+        if "enabled" in payload and not isinstance(
+                payload["enabled"], bool):
+            raise HTTPException(
+                422, "enabled must be a JSON boolean")
         from src.extensions.manager import set_enabled as _set
         try:
-            _set(name, ext_name, bool(payload.get("enabled", True)))
+            _set(name, ext_name, payload.get("enabled", True))
         except ValueError as exc:
             raise HTTPException(404, str(exc))
         return {"updated": True}
@@ -4822,13 +5260,22 @@ def create_app() -> FastAPI:
                 isinstance(x, str) for x in lines):
             raise HTTPException(400, "proxies must be a list of strings")
         lines = lines[:500]
+        dropped_private = 0
         if _request_role(request) != "admin":
             from src.agent_guard import is_private_host
             import re as _re
             kept = []
             for line in lines:
-                m = _re.search(r"(?:://)?(?:[^@/]+@)?([^:/\s]+):\d+", line)
-                if m and is_private_host(m.group(1)):
+                host = None
+                m = _re.search(r"\[([^\]]+)\]:\d+", line)
+                if m:
+                    host = m.group(1)
+                else:
+                    m = _re.search(
+                        r"(?:://)?(?:[^@/]+@)?([^:/\s]+):\d+", line)
+                    host = m.group(1) if m else None
+                if host and is_private_host(host):
+                    dropped_private += 1
                     continue
                 kept.append(line)
             lines = kept
@@ -4840,6 +5287,7 @@ def create_app() -> FastAPI:
         working = [r for r in results if r.get("ok") and not r.get("error")]
         return {"results": results, "total": len(results),
                 "working": len(working),
+                "dropped_private": dropped_private,
                 "warning": "Warm-up/testing tier only — never for real Gmail sessions."}
 
     @app.post("/api/scraper/check")
@@ -4873,6 +5321,11 @@ def create_app() -> FastAPI:
             if not host or not (1 <= port <= 65535):
                 skipped.append(p)
                 continue
+            if _request_role(request) != "admin":
+                from src.agent_guard import is_private_host
+                if is_private_host(host):
+                    skipped.append(p)
+                    continue
             n += 1
             name = "scraped-%d" % n
             try:
@@ -5028,7 +5481,11 @@ def create_app() -> FastAPI:
         never carried and the result says so.
         """
         from fastapi.responses import JSONResponse
-        include_cookies = bool(body.get("include_cookies"))
+        if "include_cookies" in body and not isinstance(
+                body["include_cookies"], bool):
+            raise HTTPException(
+                422, "include_cookies must be a JSON boolean")
+        include_cookies = body.get("include_cookies", False)
         if include_cookies and _request_role(request) != "admin":
             raise HTTPException(
                 403, "administrators only: export with cookies")
@@ -5135,6 +5592,15 @@ def create_app() -> FastAPI:
             if bad:
                 errors.append({"name": name, "error": bad})
                 continue
+            if item.get("startup_urls"):
+                try:
+                    item["startup_urls"] = _check_startup_urls(
+                        item["startup_urls"],
+                        _request_role(request))
+                except HTTPException as exc:
+                    errors.append({"name": name,
+                                   "error": str(exc.detail)})
+                    continue
             try:
                 from src.engines import normalize_engine_name
                 engine = normalize_engine_name(
@@ -5258,16 +5724,29 @@ def create_app() -> FastAPI:
     _PREFERENCE_KEYS = frozenset({
         "default_engine", "default_os", "default_timezone_mode",
         "default_language_mode", "default_startup_urls",
+        "default_dns_mode",
     })
     _PREFERENCE_ADMIN_KEYS = frozenset({
         "adspower_api_key", "adspower_base_url",
+        # Agent-guard widening (lane7 F7): admin-only dashboard
+        # control instead of env-only; env still overrides.
+        "agent_upload_dirs", "agent_upload_extensions",
+        "agent_allow_private",
+    })
+    _PREFERENCE_ADMIN_READABLE = frozenset({
+        "adspower_base_url", "agent_upload_dirs",
+        "agent_upload_extensions", "agent_allow_private",
     })
 
     @app.get("/api/preferences")
-    def get_preferences():
-        """Global defaults applied to new profiles (allowlisted)."""
+    def get_preferences(request: Request):
+        """Global defaults (allowlisted; admin also sees the
+        agent-guard/base-url settings, never the API key)."""
+        keys = set(_PREFERENCE_KEYS)
+        if _request_role(request) == "admin":
+            keys |= _PREFERENCE_ADMIN_READABLE
         prefs = {k: v for k, v in _profile_manager.all_settings().items()
-                 if k in _PREFERENCE_KEYS}
+                 if k in keys}
         return {"preferences": prefs}
 
     # -- update check -----------------------------------------------------
@@ -5374,9 +5853,24 @@ def create_app() -> FastAPI:
         for key, value in prefs.items():
             text = "" if value is None else str(value)
             if key == "adspower_api_key":
-                if text:
-                    from src.security.crypto import encrypt_str
-                    text = "enc:" + encrypt_str(text)
+                if not text:
+                    continue  # blank = keep stored key (lane1)
+                from src.security.crypto import encrypt_str
+                text = "enc:" + encrypt_str(text)
+            elif key == "agent_allow_private":
+                if isinstance(value, bool):
+                    text = "1" if value else "0"
+                elif text.lower() in ("1", "true", "yes"):
+                    text = "1"
+                elif text.lower() in ("0", "false", "no", ""):
+                    text = "0"
+                else:
+                    raise HTTPException(
+                        400, "agent_allow_private must be boolean")
+            elif key in ("agent_upload_dirs",
+                         "agent_upload_extensions"):
+                if len(text) > 4096:
+                    raise HTTPException(400, "%s too long" % key)
             elif key == "adspower_base_url":
                 if text:
                     from urllib.parse import urlsplit
@@ -5397,6 +5891,10 @@ def create_app() -> FastAPI:
                     text = normalize_engine_name(text)
                 except ValueError as exc:
                     raise HTTPException(400, str(exc))
+            elif key == "default_dns_mode" and text and \
+                    text not in ("auto", "doh", "proxy"):
+                raise HTTPException(
+                    400, "default_dns_mode must be auto|doh|proxy")
             elif key in ("default_timezone_mode",
                          "default_language_mode") and text and \
                     text not in ("ip", "real", "custom"):
@@ -5836,6 +6334,8 @@ def create_app() -> FastAPI:
                 "city": r.get("city"),
                 "timezone": r.get("timezone"),
             }
+        except HTTPException:
+            raise
         except Exception as e:
             return {"error": str(e)[:100]}
 
@@ -6023,7 +6523,7 @@ def create_app() -> FastAPI:
         return {"removed": removed}
 
     @app.post("/api/proxy-tools/check")
-    def proxy_tools_check(payload: dict):
+    def proxy_tools_check(request: Request, payload: dict):
         """Check proxies (3 attempts each), NDJSON progress stream.
 
         Body: {proxies|proxy_text|proxy_names, attempts}. Each line is
@@ -6034,6 +6534,11 @@ def create_app() -> FastAPI:
         proxies = _parse_proxy_payload(payload or {})
         if (payload or {}).get("spares"):
             proxies = tools._spare_proxies()
+        if _request_role(request) != "admin":
+            from src.agent_guard import is_private_host
+            proxies = [px for px in proxies
+                       if not is_private_host(
+                           str(px.get("host") or ""))]
         try:
             attempts = int((payload or {}).get("attempts") or 3)
         except (TypeError, ValueError):
@@ -6274,7 +6779,11 @@ def create_app() -> FastAPI:
 
     @app.post("/api/backups/scheduler")
     def backups_scheduler_toggle(payload: dict):
-        enabled = bool((payload or {}).get("enabled", True))
+        if "enabled" in (payload or {}) and not isinstance(
+                payload["enabled"], bool):
+            raise HTTPException(
+                422, "enabled must be a JSON boolean")
+        enabled = (payload or {}).get("enabled", True)
         _profile_manager.set_setting("backups_enabled",
                                      "1" if enabled else "0")
         return {"scheduler_enabled": enabled}
@@ -6299,11 +6808,13 @@ def create_app() -> FastAPI:
 
     @app.get("/api/profiles/{name}/totp")
     def profile_totp_info(name: str, request: Request = None):
+        _require_live_profile(name)
         return _totp_store().public_info(
             name, include_label=_request_role(request) == "admin")
 
     @app.delete("/api/profiles/{name}/totp")
     def profile_totp_delete(request: Request, name: str):
+        _require_live_profile(name)
         deleted = _totp_store().delete_secret(name)
         _activity_log.record(_actor(request), "profile.totp_delete",
                              detail=name)
@@ -6316,11 +6827,14 @@ def create_app() -> FastAPI:
         POST on purpose: the viewer role is GET-only, and a live
         2FA code is a credential, not a read.
         """
+        _require_live_profile(name)
         try:
             return _totp_store().code_for(name)
         except KeyError:
             raise HTTPException(
                 404, "no TOTP secret stored for '%s'" % name)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc))
 
     # -- Lane H: competitor importer dry-run -----------------------------
     @app.post("/api/migrate/competitor/dry-run")
@@ -6450,61 +6964,60 @@ def create_app() -> FastAPI:
                         "internet connection and try again")
                 try:
                     from src.security.binary_integrity import record_binary
-                    record_binary(engine.name)
+                    record_binary(getattr(engine, "name", None)
+                              or persona.get("engine")
+                              or "camoufox")
                 except Exception as exc:
                     logger.warning("binary record failed: %s", exc)
             try:
                 from src.security.binary_integrity import verify_binary
-                verdict = verify_binary(engine.name)
+                verdict = verify_binary(
+                    getattr(engine, "name", None)
+                    or persona.get("engine") or "camoufox")
             except Exception as exc:
                 logger.warning("binary verify failed to run: %s", exc)
                 verdict = {"status": "verify_error",
                            "error": str(exc)[:200]}
-            if verdict.get("status") == "mismatch":
+            if verdict.get("status") in ("mismatch", "verify_error"):
                 raise RuntimeError(
-                    "browser executable failed SHA-256 verification; "
-                    "re-download the browser before launching")
+                    "browser executable failed SHA-256 verification "
+                    "(%s); re-download the browser before launching"
+                    % verdict.get("status"))
+            persona = dict(persona, _profile_lock=profile_lock)
             launched = engine.launch_profile(persona, headless=False)
         except BaseException:
             _record_launch_outcome(persona, ok=False)
             profile_lock.release()
             raise
         _record_launch_outcome(persona, ok=True)
-        # Pin the owned tree + record browser identities in the lock
-        # (dashboard-crash orphan protection), then release the lock
-        # on close only once exit is proven (Lane F).
+        # Tree captured+recorded inside launch (F10); close via
+        # the shared close-and-confirm (F11/F19): lock released
+        # only on proven exit, else retained for retry Stop.
         from src.profiles.lifecycle import (
-            BrowserTerminationError, capture_process_tree)
-        try:
-            tree = capture_process_tree(launched)
-        except Exception:
-            tree = None
-        if tree is not None:
-            try:
-                profile_lock.record_browser_processes(tree.identities())
-            except Exception:
-                pass
+            attach_tree_and_record, close_and_confirm)
+        tree = getattr(launched, "_process_tree", None)
+        if tree is None:
+            tree = attach_tree_and_record(launched, profile_lock)
         original_close = launched.close
+        _closed_once = {"done": False}
 
         def _close_and_release():
-            try:
-                original_close()
-            except Exception:
-                pass
-            if tree is None or tree.uncertain or tree.is_dead():
-                profile_lock.release()
-                return
-            try:
-                tree.finish(grace_s=STOP_TREE_GRACE_S)
-            except BrowserTerminationError:
+            if _closed_once["done"]:
+                return True
+            # close_and_confirm calls launched.close — restore the
+            # original first to avoid recursion.
+            launched.close = original_close
+            ok = close_and_confirm(
+                launched, lock=profile_lock, tree=tree,
+                grace_s=STOP_TREE_GRACE_S,
+                label="drive profile '%s'" % persona["name"])
+            _closed_once["done"] = ok
+            if not ok:
                 with _drive_exit_lock:
                     _drive_exit_unconfirmed[persona["name"]] = (
                         tree, profile_lock)
-                print("[STOP] drive profile '%s': exit unconfirmed; "
-                      "lock retained, retry Stop to confirm"
-                      % persona["name"], flush=True)
-                return
-            profile_lock.release()
+                launched.close = _close_and_release
+            return ok
 
         launched.close = _close_and_release
         return launched
@@ -6545,4 +7058,35 @@ if __name__ == "__main__":
         threading.Thread(target=_backup_scheduler_loop, daemon=True,
                          name="backup-scheduler").start()
 
-    uvicorn.run(create_app(), host="127.0.0.1", port=8765)
+    # F7: bind-check BEFORE create_app side effects (orphan sweep,
+    # admin seed) and identify any existing listener honestly.
+    import socket as _socket
+    _probe = _socket.socket()
+    try:
+        _probe.bind(("127.0.0.1", 8765))
+    except OSError:
+        _probe.close()
+        _identity = None
+        try:
+            import urllib.request as _urlreq
+            with _urlreq.urlopen(
+                    "http://127.0.0.1:8765/health", timeout=3) as _r:
+                import json as _json
+                _identity = _json.loads(_r.read().decode())
+        except Exception:
+            pass
+        if _identity and _identity.get("app") == \
+                "antidetect-browser":
+            print("Dashboard PEHLE SE CHAL RAHA HAI (pid %s, "
+                  "build: %s) — doosra start nahi hoga. Purani "
+                  "window band karke dobara chalao."
+                  % (_identity.get("pid"), _identity.get("build")),
+                  flush=True)
+        else:
+            print("Port 8765 kisi AUR program ke paas hai "
+                  "(dashboard nahi) — us program ko band karo ya "
+                  "port free karo, phir dobara chalao.", flush=True)
+        raise SystemExit(1)
+    _probe.close()
+    uvicorn.run(create_app(), host="127.0.0.1", port=8765,
+                proxy_headers=False)

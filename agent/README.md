@@ -10,7 +10,7 @@ Two ways in, same API underneath:
 | Who | How |
 |---|---|
 | An agent **on this PC** (Claude Code, OpenCode, VS Code) | the MCP server in this folder (below) — or the hosted MCP (next section), no install |
-| An agent **on another machine** (e.g. Muse on the owner's server) | the hosted MCP or the same HTTP API over Tailscale — see `docs/TAILSCALE.md` in the repo root docs or ask the owner |
+| An agent **on another machine** (e.g. Muse on the owner's server) | the hosted MCP or the same HTTP API over Tailscale — see "Hosted MCP" below; the tunnel address itself comes from the owner |
 
 ## Hosted MCP — no install
 
@@ -177,8 +177,10 @@ drive_close("fb-page-1")
 
 > **Security (deep10 F1):** the AdsPower-compat facade accepts DIRECT
 > loopback connections only — requests arriving via Tailscale Serve /
-> any tunnel or reverse proxy (forwarding headers present) are refused,
-> because Host is then attacker-controlled. Remote AI uses the Bearer
+> header-adding tunnels or reverse proxies are refused, because Host
+> is then attacker-controlled. A raw TCP tunnel (ssh -R, frp) adds no
+> headers and is indistinguishable from a local tool: never expose
+> the dashboard that way while the facade is on. Remote AI uses the Bearer
 > API / hosted MCP. Scope honesty: `profiles:drive` = full in-page
 > control (eval/storage/screenshots — treat as full account access);
 > `profiles:write` = create/edit/PERMANENT delete + cookie import/export;

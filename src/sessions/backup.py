@@ -90,37 +90,55 @@ def backup_profile(name: str) -> str:
 def _backup_profile_locked(name, src):
     root = _backup_root(name)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    zip_path = os.path.join(root, f"{stamp}.zip")
-    # Suffix the timestamp if two backups land in the same second.
-    counter = 1
-    base = zip_path
-    while os.path.exists(zip_path):
-        counter += 1
-        zip_path = base[:-4] + f"-{counter}.zip"
-    fd = os.open(zip_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "wb") as fh, zipfile.ZipFile(
-            fh, "w", zipfile.ZIP_DEFLATED) as zf:
-        for dirpath, _dirnames, filenames in os.walk(src):
-            _dirnames[:] = [d for d in _dirnames
-                            if not os.path.islink(
-                                os.path.join(dirpath, d))]
-            for fn in filenames:
-                full = os.path.join(dirpath, fn)
-                if os.path.islink(full) or not os.path.isfile(full):
-                    continue  # never follow symlinks out of the dir
-                arc = os.path.relpath(full, src)
-                zf.write(full, arc)
-            if not filenames and not _dirnames:
-                # Keep empty subdirs so an empty tree round-trips.
-                arc = os.path.relpath(dirpath, src)
-                if arc != ".":
-                    zf.writestr(arc + "/", "")
+    # L6-07: write to a .partial temp and publish only on success;
+    # writing straight to the final name left a valid-looking
+    # PARTIAL zip (central directory for completed members) that
+    # list_backups/restore treated as whole.
+    import tempfile
+    fd_partial, partial = tempfile.mkstemp(
+        prefix=".partial-", suffix=".zip.partial", dir=root)
+    os.close(fd_partial)
+    try:
+        fd = os.open(partial, os.O_WRONLY | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as fh, zipfile.ZipFile(
+                fh, "w", zipfile.ZIP_DEFLATED) as zf:
+            for dirpath, _dirnames, filenames in os.walk(src):
+                _dirnames[:] = [d for d in _dirnames
+                                if not os.path.islink(
+                                    os.path.join(dirpath, d))]
+                for fn in filenames:
+                    full = os.path.join(dirpath, fn)
+                    if os.path.islink(full) or not os.path.isfile(full):
+                        continue  # never follow symlinks out
+                    arc = os.path.relpath(full, src)
+                    zf.write(full, arc)
+                if not filenames and not _dirnames:
+                    arc = os.path.relpath(dirpath, src)
+                    if arc != ".":
+                        zf.writestr(arc + "/", "")
+        # Publish under the first free timestamped name (link is
+        # exclusive; same dir, so no cross-device issue).
+        counter = 1
+        while True:
+            suffix = "" if counter == 1 else "-%d" % counter
+            zip_path = os.path.join(root, "%s%s.zip" % (stamp, suffix))
+            try:
+                os.link(partial, zip_path)
+                break
+            except FileExistsError:
+                counter += 1
+        os.unlink(partial)
+    except BaseException:
+        try:
+            os.unlink(partial)
+        except OSError:
+            pass
+        raise
     try:
         os.chmod(zip_path, 0o600)
     except OSError:
         pass
     return os.path.abspath(zip_path)
-
 
 def _is_inside_backups(path: str) -> bool:
     """True iff ``path`` resolves inside the backups tree."""
@@ -202,6 +220,8 @@ def _restore_profile_locked(name, backup_path):
             "mean to replace it."
         )
     _target_existed = os.path.isdir(target)
+    # Non-empty was refused above, so an existing target is empty.
+    _target_was_empty = _target_existed and not os.listdir(target)
     os.makedirs(target, exist_ok=True)
 
     try:
@@ -210,9 +230,20 @@ def _restore_profile_locked(name, backup_path):
         # Roll back a partial extraction so retry is possible (C13:
         # a half-extracted dir used to refuse every retry). Only
         # when the dir was new/empty before — never delete a
-        # pre-existing session.
+        # pre-existing session. L6-08: a pre-existing EMPTY dir
+        # kept the partial extraction and every retry refused.
         if not _target_existed:
             shutil.rmtree(target, ignore_errors=True)
+        elif _target_was_empty:
+            for entry in os.listdir(target):
+                child = os.path.join(target, entry)
+                if os.path.isdir(child) and not os.path.islink(child):
+                    shutil.rmtree(child, ignore_errors=True)
+                else:
+                    try:
+                        os.unlink(child)
+                    except OSError:
+                        pass
         raise
 
 

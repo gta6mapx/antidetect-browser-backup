@@ -127,17 +127,19 @@ def configure(context: ApiContext) -> None:
 
 
 def get_key_store() -> _keys.ApiKeyStore:
+    wanted = _keys._api_db_path()
     store = _stores.get("keys")
-    if store is None:
-        store = _keys.ApiKeyStore()
+    if store is None or store.db_path != wanted:
+        store = _keys.ApiKeyStore(wanted)
         _stores["keys"] = store
     return store
 
 
 def get_webhook_store() -> _webhooks.WebhookStore:
+    wanted = _keys._api_db_path()
     store = _stores.get("webhooks")
-    if store is None:
-        store = _webhooks.WebhookStore()
+    if store is None or store.db_path != wanted:
+        store = _webhooks.WebhookStore(wanted)
         _stores["webhooks"] = store
     return store
 
@@ -245,6 +247,9 @@ _VIEW_SECRET_KEYS = frozenset({
     "cookie_json", "cookies", "cookie", "storage_state",
     "session_storage", "local_storage",
 })
+_SECRET_KEY_PARTS = ("password", "passwd", "secret", "token",
+                     "api_key", "apikey", "change_ip", "private_key",
+                     "totp", "credential", "authorization")
 _PROXY_PUBLIC_KEYS = ("name", "type", "host", "port", "username")
 
 
@@ -255,7 +260,9 @@ def _sanitize_view(value):
     if isinstance(value, dict):
         out = {}
         for key, val in value.items():
-            if key == "password" or key in _VIEW_SECRET_KEYS:
+            lowered = str(key).lower()
+            if lowered in _VIEW_SECRET_KEYS or any(
+                    part in lowered for part in _SECRET_KEY_PARTS):
                 continue
             if key == "proxy":
                 if isinstance(val, dict):
@@ -631,6 +638,8 @@ def v1_delete_profile(name: str):
     _live_persona(name)
     _refuse_if_busy(name)
     manager.delete(name, permanent=True)
+    with _human_lock:
+        _human_requesters.pop(name, None)
     _pin_sync(name, None)
     return {"profile": name, "deleted": True}
 
@@ -790,11 +799,6 @@ def v1_drive_cmd(name: str, body: DriveCommandBody,
             403, "drive action %r is not available via drive/cmd"
             % (body.action,))
     _drive_persona(name)
-    if body.action == "request_human":
-        record = api_key if isinstance(api_key, dict) \
-            else current_api_key.get()
-        with _human_lock:
-            _human_requesters[name] = (record or {}).get("id")
     cmd = {k: v for k, v in body.model_dump().items() if v is not None}
     try:
         result = get_drive_registry().get(name).execute(cmd)
@@ -802,6 +806,11 @@ def v1_drive_cmd(name: str, body: DriveCommandBody,
         raise HTTPException(409, str(exc))
     if not result.get("ok"):
         raise HTTPException(422, result.get("error") or "command failed")
+    if body.action == "request_human":
+        record = api_key if isinstance(api_key, dict) \
+            else current_api_key.get()
+        with _human_lock:
+            _human_requesters[name] = (record or {}).get("id")
     return {"profile": name, **result}
 
 
@@ -822,6 +831,8 @@ def v1_drive_close(name: str,
     """Close the drive session and its browser. Allowed even for a
     trashed profile: closing a browser is always safe."""
     get_drive_registry().close(name)
+    with _human_lock:
+        _human_requesters.pop(name, None)
     return {"profile": name, "drive": "closed"}
 
 
@@ -1185,6 +1196,8 @@ def v1_drive_human_answer(name: str, body: HumanAnswerBody,
         raise HTTPException(409, str(exc))
     if not session.answer_human(body.answer):
         raise HTTPException(409, "no pending human request for '%s'" % name)
+    with _human_lock:
+        _human_requesters.pop(name, None)
     return {"profile": name, "status": "answered"}
 
 

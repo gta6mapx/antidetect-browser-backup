@@ -49,7 +49,7 @@ _MAPPING_KEYS = frozenset({
     "value_map", "human_input_question", "split_boxes", "file_source",
     "file_accept", "file_max_mb", "radio_name", "fallbacks",
     "heal_hints", "promote_repairs", "optional", "allow_empty",
-    "allow_private_url", "_healed",
+    "allow_private_url", "_healed", "discard_answer",
 })
 
 
@@ -124,6 +124,8 @@ class FlowStep(BaseModel):
     action: Optional[str] = None
     checked: Optional[bool] = None
     humanize: Optional[bool] = None   # activity click/fill via behavior primitives
+    optional: Optional[bool] = None
+    allow_empty: Optional[bool] = None
 
     @field_validator("type")
     @classmethod
@@ -170,8 +172,10 @@ class FlowStep(BaseModel):
         if self.type is not None:
             if self.type in _SELECTOR_TYPES and not self.selector:
                 raise ValueError("%s step needs a selector" % self.type)
-            if self.type == "goto" and not (self.url or self.selector):
-                raise ValueError("goto step needs a url")
+            if self.type == "goto":
+                if not self.url:
+                    raise ValueError("goto step needs a url")
+                _check_url_scheme(self.url, "goto url")
             if self.type == "fill" and self.value is None:
                 raise ValueError(
                     "fill step needs a value (use \"\" to clear a field)")
@@ -188,9 +192,23 @@ class FlowStep(BaseModel):
             if self.type == "select" and self.value is None:
                 raise ValueError("select step needs a value")
             return self
+        if self.url:
+            _check_url_scheme(self.url, "step url")
         for fm in self.field_mappings:
             _validate_field_mapping(fm)
         return self
+
+
+def _check_url_scheme(url, what):
+    from urllib.parse import urlparse
+    u = str(url).strip()
+    if u.lower() == "about:blank":
+        return
+    scheme = urlparse(u).scheme.lower()
+    if scheme and scheme not in ("http", "https"):
+        raise ValueError(
+            "%s scheme must be http/https/about:blank, got %r"
+            % (what, url))
 
 
 def _validate_field_mapping(fm):
@@ -220,6 +238,41 @@ def _validate_field_mapping(fm):
     max_mb = fm.get("file_max_mb")
     if max_mb is not None and not (0 <= float(max_mb) <= 100):
         raise ValueError("file_max_mb must be 0..100, got %r" % max_mb)
+    if fm.get("fallbacks") is not None and not isinstance(
+            fm["fallbacks"], list):
+        raise ValueError("field_mapping fallbacks must be a list")
+    if fm.get("heal_hints") is not None and not isinstance(
+            fm["heal_hints"], dict):
+        raise ValueError("field_mapping heal_hints must be an object")
+    for _bk in ("optional", "allow_empty", "promote_repairs",
+                "allow_private_url", "discard_answer"):
+        if _bk in fm and fm[_bk] is not None and not isinstance(
+                fm[_bk], bool):
+            # Strings like "false" are coerced by the engine, but at
+            # save time require real booleans so stored recipes are
+            # unambiguous.
+            if not (isinstance(fm[_bk], str) and fm[_bk].strip()
+                    .lower() in ("true", "false", "yes", "no")):
+                raise ValueError(
+                    "field_mapping %s must be a boolean" % _bk)
+    if ftype == "human_input" and not fm.get("selector") \
+            and not fm.get("discard_answer"):
+        raise ValueError(
+            "human_input field_mapping needs a selector (or "
+            "discard_answer=true)")
+    if ftype == "split_fill":
+        boxes = fm.get("split_boxes") or []
+        if not boxes:
+            raise ValueError("split_fill field_mapping needs split_boxes")
+        for box in boxes:
+            if not isinstance(box, dict) or not box.get("selector"):
+                raise ValueError("split_fill box needs a selector")
+            try:
+                if int(box.get("length", 1)) <= 0:
+                    raise ValueError("split_fill box length must be > 0")
+            except (TypeError, ValueError):
+                raise ValueError(
+                    "split_fill box length must be a positive integer")
 
 
 class DelayConfig(BaseModel):
@@ -234,6 +287,42 @@ class DelayConfig(BaseModel):
     char_delay_ms: int = Field(0, ge=0, le=2000)
     page_load_timeout_ms: int = Field(15000, ge=1000, le=120000)
     action_timeout_ms: int = Field(8000, ge=500, le=60000)
+
+
+def _validate_login_steps(login_steps):
+    if login_steps is None:
+        return
+    if not isinstance(login_steps, list):
+        raise ValueError("login_steps must be a list")
+    for i, step in enumerate(login_steps):
+        if not isinstance(step, dict):
+            raise ValueError("login step %d must be an object" % i)
+        unknown = set(step) - {"url", "fields", "submit_selector",
+                               "wait_for_url"}
+        if unknown:
+            raise ValueError(
+                "login step %d has unknown keys %s"
+                % (i, sorted(unknown)))
+        if step.get("url"):
+            _check_url_scheme(step["url"], "login url")
+        fields = step.get("fields") or []
+        if not isinstance(fields, list):
+            raise ValueError("login step %d fields must be a list" % i)
+        for fm in fields:
+            _validate_field_mapping(fm)
+            if fm.get("source", "csv_column") == "csv_column" \
+                    and fm.get("field_type") not in (
+                        "human_input", "checkbox", "click"):
+                # Login runs with no data row: a csv_column login
+                # field can only ever be blank (lane8 H1).
+                raise ValueError(
+                    "login field %r uses csv_column but login has "
+                    "no data row; use a literal value"
+                    % fm.get("selector"))
+        if not (step.get("url") or fields
+                or step.get("submit_selector")
+                or step.get("wait_for_url")):
+            raise ValueError("login step %d does nothing" % i)
 
 
 class Recipe(BaseModel):
@@ -262,12 +351,15 @@ class Recipe(BaseModel):
     @model_validator(mode="after")
     def _check_base_url(self):
         if self.base_url:
-            from urllib.parse import urlparse
-            scheme = urlparse(self.base_url).scheme.lower()
-            if scheme not in ("http", "https", "about"):
+            _check_url_scheme(self.base_url, "base_url")
+        # Duplicate step_ids break repair promotion targeting (M9).
+        seen = set()
+        for step in self.flow:
+            if step.step_id in seen:
                 raise ValueError(
-                    "base_url scheme must be http/https, got %r"
-                    % self.base_url)
+                    "duplicate step_id %r" % step.step_id)
+            seen.add(step.step_id)
+        _validate_login_steps(self.login_steps)
         for step in self.flow:
             if step.type is None and not (
                     step.url or step.field_mappings
@@ -278,11 +370,9 @@ class Recipe(BaseModel):
                     "legacy step %r does nothing (no url, "
                     "field_mappings, submit, captcha or wait)"
                     % step.step_id)
-        if not self.base_url and not any(
-                step.type == "goto" or step.url for step in self.flow):
-            raise ValueError(
-                "recipe needs a base_url (or a goto step to derive "
-                "one from)")
+        # Lane8 M9: base_url-less recipes are valid (builder
+        # click-on-current-page flows could never be saved). An
+        # empty flow is still refused in _validate.
         return self
 
 
@@ -342,10 +432,12 @@ def _validate(data: Dict[str, Any]) -> Dict[str, Any]:
             description=data.get("description") or "",
             base_url=data.get("base_url"))
     recipe = Recipe(**data).model_dump()
-    if not recipe.get("flow") and not recipe.get("login_steps"):
+    if not recipe.get("flow"):
+        # Login-only recipes validated, logged in, then errored
+        # "no flow steps" after side effects (lane8 M9).
         raise ValueError(
-            "recipe has no steps (empty flow) — add at least one "
-            "flow step")
+            "recipe has no flow steps — add at least one flow step "
+            "(login_steps alone do not make a runnable recipe)")
     return recipe
 
 

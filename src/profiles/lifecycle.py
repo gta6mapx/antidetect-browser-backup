@@ -116,7 +116,9 @@ class OwnedProcessTree:
     and will never signal anything.
     """
 
-    def __init__(self, pid=None, psutil_module=None):
+    def __init__(self, pid=None, psutil_module=None,
+                 user_data_dir=None):
+        self.user_data_dir = user_data_dir
         self._psutil = psutil_module if psutil_module is not None \
             else _load_psutil()
         self.root = None            # psutil.Process | None
@@ -193,6 +195,51 @@ class OwnedProcessTree:
                 # A parent vanishing mid-walk is normal during exit;
                 # identity checks below decide what is still alive.
                 continue
+        self._adopt_profile_dir_processes()
+
+    def _adopt_profile_dir_processes(self):
+        """Adopt live processes referencing this exact profile dir.
+
+        F13: a descendant born after capture whose parent died
+        before the next refresh was never pinned, so is_dead()
+        proved death while it still held the profile dir. An exact
+        user-data-dir argument (born no earlier than the root) is
+        ownership proof enough to pin; AccessDenied cmdlines are
+        skipped here but _identity_alive never calls them dead.
+        """
+        if self._psutil is None or not self.user_data_dir \
+                or self.root is None:
+            return
+        needle = os.path.normcase(os.path.normpath(self.user_data_dir))
+        try:
+            root_ct = self._pinned[self.root.pid][0]
+        except Exception:
+            root_ct = 0
+        try:
+            procs = self._psutil.process_iter(["pid", "cmdline"])
+        except Exception:
+            return
+        for proc in procs:
+            try:
+                pid = proc.info["pid"]
+                if pid in self._pinned or pid == os.getpid():
+                    continue
+                hit = False
+                for part in proc.info.get("cmdline") or []:
+                    cand = os.path.normcase(os.path.normpath(
+                        str(part).strip('"').split("=", 1)[-1]
+                        if "=" in str(part) else str(part).strip('"')))
+                    if cand == needle or cand.startswith(
+                            needle + os.sep):
+                        hit = True
+                        break
+                if not hit:
+                    continue
+                if proc.create_time() < root_ct - 5.0:
+                    continue  # predates this launch: not ours
+                self._pin(proc)
+            except Exception:
+                continue
 
     def _identity_alive(self, proc):
         """True only when the pinned identity is still the live process.
@@ -211,7 +258,15 @@ class OwnedProcessTree:
             if proc.status() == self._psutil.STATUS_ZOMBIE:
                 return False
             return abs(proc.create_time() - create_time) <= 1.0
-        except Exception:
+        except Exception as exc:
+            # F13: AccessDenied (elevated/other-user child) is
+            # ALIVE/uncertain, never dead — calling it dead released
+            # the lock under a live browser. NoSuchProcess is dead.
+            if self._psutil is not None and isinstance(
+                    exc, getattr(self._psutil, "AccessDenied", ())):
+                return True
+            if type(exc).__name__ == "AccessDenied":
+                return True
             return False
 
     def alive_processes(self):
@@ -340,6 +395,134 @@ class OwnedProcessTree:
         return signalled
 
 
-def capture_process_tree(launched):
+def capture_process_tree(launched, user_data_dir=None):
     """Resolve + pin the owned tree for a launched browser handle."""
-    return OwnedProcessTree(resolve_browser_pid(launched))
+    if user_data_dir is None:
+        user_data_dir = getattr(launched, "_user_data_dir", None)
+    tree = OwnedProcessTree(resolve_browser_pid(launched),
+                            user_data_dir=user_data_dir)
+    try:
+        launched._process_tree = tree
+    except Exception:
+        pass
+    return tree
+
+
+def attach_tree_and_record(launched, lock=None):
+    """Capture the tree NOW and record identities in the lock (F10).
+
+    Every launch surface calls this immediately after the browser
+    exists (engines call it inside launch when the persona carries
+    ``_profile_lock``), so a dashboard crash at any later point —
+    including mid-launch tab restore — leaves a lock whose
+    staleness requires the browser to be dead too.
+    """
+    tree = capture_process_tree(launched)
+    if lock is not None and tree is not None:
+        try:
+            lock.record_browser_processes(tree.identities())
+        except Exception:
+            pass
+    return tree
+
+
+def tree_proven_dead(tree):
+    return bool(tree is not None and not tree.uncertain
+                and tree.is_dead())
+
+
+def close_and_confirm(launched, lock=None, tree=None,
+                      grace_s=5.0, label="browser"):
+    """Close a launched browser; release ``lock`` only on proof.
+
+    F11/F19 shared helper for every surface (warmup/RPA/health/
+    cookies/sync/drive/cli/migrate/inspector):
+    - tree already proven dead (driver SIGKILLed): NEVER call the
+      driver teardown (it wedges forever, real-browser proven);
+      mark skip-driver and let the wrapper stop its relay only.
+    - close() returns/raises unconfirmed: graduated tree finish,
+      then skip-driver close; survivors keep the lock held and
+      this returns False (exit unconfirmed, logged loudly).
+    - uncertain tree + close() success is the available proof
+      (labelled unverified in the log), matching the GUI confirmer.
+    A watchdog finishes browser descendants if close() wedges
+    while the tree is still alive.
+    """
+    import threading
+    if launched is None:
+        if lock is not None:
+            lock.release()
+        return True
+    if tree is None:
+        tree = getattr(launched, "_process_tree", None)
+    if tree is None:
+        try:
+            tree = capture_process_tree(launched)
+        except Exception:
+            tree = None
+    def _skip_driver_close():
+        try:
+            launched._skip_driver_teardown = True
+        except Exception:
+            pass
+        try:
+            launched.close()
+        except Exception:
+            pass
+    if tree_proven_dead(tree):
+        print("[CLOSE] %s: browser tree proven dead; skipping "
+              "driver teardown (would wedge), stopping relay only"
+              % label, flush=True)
+        _skip_driver_close()
+        if lock is not None:
+            lock.release()
+        return True
+    done = threading.Event()
+    def _watchdog():
+        if done.wait(max(15.0, grace_s * 3)):
+            return
+        if tree is not None and not tree.uncertain \
+                and not tree.is_dead():
+            print("[CLOSE] %s: close() wedged; finishing browser "
+                  "descendants to unblock owner teardown" % label,
+                  flush=True)
+            try:
+                tree.finish_descendants(grace_s=2.0)
+            except Exception:
+                pass
+    threading.Thread(target=_watchdog, daemon=True,
+                     name="close-watchdog").start()
+    close_ok = True
+    try:
+        if launched.close() is False:
+            close_ok = False
+    except Exception as exc:
+        close_ok = False
+        print("[CLOSE] %s: close() raised %s: %s"
+              % (label, type(exc).__name__, exc), flush=True)
+    finally:
+        done.set()
+    if tree_proven_dead(tree):
+        if lock is not None:
+            lock.release()
+        return True
+    if close_ok and (tree is None or tree.uncertain):
+        print("[CLOSE] %s: closed (exit unverified: tree not "
+              "pinnable)" % label, flush=True)
+        if lock is not None:
+            lock.release()
+        return True
+    if tree is not None and not tree.uncertain:
+        try:
+            tree.finish(grace_s=grace_s)
+        except BrowserTerminationError:
+            print("[CLOSE] %s: EXIT UNCONFIRMED — lock retained "
+                  "until browser proven dead" % label, flush=True)
+            return False
+        _skip_driver_close()
+        if lock is not None:
+            lock.release()
+        return True
+    print("[CLOSE] %s: EXIT UNCONFIRMED — lock retained" % label,
+          flush=True)
+    return False

@@ -135,20 +135,25 @@ class TestBanCodes:
     def test_ban_code_counts_extra_and_benches_immediately(self):
         with tempfile.TemporaryDirectory() as tmp:
             pool, _, _ = make_pool(tmp)
-            pool.record_result("px-http", False, http_status=403)
+            pool.record_result("px-http", False, http_status=407)
             h = pool.health("px-http")
             assert h["failures"] == 2  # base + extra
             assert h["ban_streak"] == 1
             assert pool.is_benched("px-http") is True  # immediate
 
     def test_ban_codes_407_and_429(self):
+        # Lane5 MED-7: only 407 (proxy-auth) bans; target-side
+        # 403/429 are plain failures, no immediate bench.
         with tempfile.TemporaryDirectory() as tmp:
             pool, _, _ = make_pool(tmp)
-            for name, code in (("px-http", 407), ("px-socks5", 429)):
+            pool.record_result("px-http", False, http_status=407)
+            assert pool.health("px-http")["ban_streak"] == 1
+            assert pool.is_benched("px-http") is True
+            for name, code in (("px-socks5", 403), ("px-http2", 429)):
                 pool.record_result(name, False, http_status=code)
-                assert pool.health(name)["ban_streak"] == 1, code
-                assert pool.is_benched(name) is True, code
-            assert BAN_CODES == {403, 407, 429}
+                assert pool.health(name)["ban_streak"] == 0, code
+                assert pool.is_benched(name) is False, code
+            assert BAN_CODES == {407}
 
     def test_non_ban_code_no_immediate_bench(self):
         with tempfile.TemporaryDirectory() as tmp:

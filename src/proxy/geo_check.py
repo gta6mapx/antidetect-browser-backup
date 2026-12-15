@@ -113,10 +113,19 @@ def assess_geo(persona: dict, exit_ip, geo) -> dict:
         result["warnings"].append(
             "persona timezone %s differs from exit-IP timezone %s (%s)"
             % (tz, geo_tz, country))
+    # LOW-16: no timezone AND no locale = unverified identity;
+    # it used to pass as "ok".
+    if not tz and not locale:
+        if result["status"] == "ok":
+            result["status"] = "warn"
+        result["warnings"].append(
+            "persona has no timezone or locale; identity not "
+            "verified against exit country %s" % country)
     # Locale region is softer (expats keep their language): warn only.
-    if locale and "-" in str(locale):
-        region = str(locale).rsplit("-", 1)[-1].upper()
-        if region.isalpha() and len(region) == 2 and region != country:
+    if locale:
+        from src.proxy.dns_doh import locale_region
+        region = locale_region(locale)
+        if region and region != country:
             if result["status"] == "ok":
                 result["status"] = "warn"
             result["warnings"].append(
@@ -145,10 +154,8 @@ def check_profile_geo(persona: dict, proxy_checker=None,
     if proxy_checker is None:
         def proxy_checker(p):
             from src.proxy.manager import ProxyManager
-            auth = ""
-            if p.get("username"):
-                auth = "%s:%s" % (p.get("username"),
-                                  p.get("password") or "")
+            from src.proxy.relay import proxy_auth_string
+            auth = proxy_auth_string(p)
             return ProxyManager().check_endpoint(
                 p["host"], int(p["port"]),
                 (p.get("type") or "http").lower(), timeout=10, auth=auth)

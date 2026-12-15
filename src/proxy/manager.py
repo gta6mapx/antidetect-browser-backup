@@ -74,7 +74,8 @@ _COLUMNS = ("name", "host", "port", "username", "password", "ptype")
 
 import re as _re
 
-_HOST_LABEL_RE = _re.compile(r"^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$")
+_HOST_LABEL_RE = _re.compile(
+    r"^[A-Za-z0-9_]([A-Za-z0-9_-]*[A-Za-z0-9_])?$")
 
 
 def validate_proxy_host(host) -> str:
@@ -103,10 +104,31 @@ def validate_proxy_host(host) -> str:
         except ValueError:
             raise ValueError("proxy host is not a valid IPv6 address")
     labels = candidate.rstrip(".").split(".")
-    if not labels or any(not _HOST_LABEL_RE.match(lbl) for lbl in labels):
+    if not labels or any(not lbl or len(lbl) > 63 for lbl in labels) \
+            or len(candidate) > 253:
         raise ValueError(
             "proxy host %r is not a valid hostname or IP" % host)
-    return candidate
+    if all(lbl.isdigit() for lbl in labels):
+        # Lane5 LOW-16: 999.999.999.999 used to pass as a hostname
+        # and trigger a local DNS lookup. All-numeric = IPv4 or junk.
+        import ipaddress
+        try:
+            return str(ipaddress.IPv4Address(candidate.rstrip(".")))
+        except ValueError:
+            raise ValueError(
+                "proxy host %r is not a valid IPv4 address" % host)
+    # IDN hosts are accepted and stored as punycode (LOW-16);
+    # underscore labels (real-world proxy hosts) pass the regex.
+    try:
+        ascii_host = candidate.rstrip(".").encode("idna").decode("ascii")
+    except (UnicodeError, ValueError):
+        raise ValueError(
+            "proxy host %r is not a valid hostname or IP" % host)
+    if any(not _HOST_LABEL_RE.match(lbl)
+           for lbl in ascii_host.split(".")):
+        raise ValueError(
+            "proxy host %r is not a valid hostname or IP" % host)
+    return ascii_host
 
 
 class ProxyManager:
@@ -154,8 +176,14 @@ class ProxyManager:
         from src.security.crypto import encrypt_str
         return "enc:" + encrypt_str(password)
 
+    # Lane5 LOW-16: usernames are credential material too; store
+    # them Fernet-encrypted like passwords. Legacy plaintext rows
+    # stay readable; an undecryptable username flags the proxy
+    # _password_unreadable (fail-closed, same as password).
+    _encrypt_username = _encrypt_password
+
     @staticmethod
-    def _purge_proxy_state(conn, name):
+    def _purge_proxy_state(conn, name, include_pins=True):
         """Drop pins/health/verdicts/spares for ``name`` (H6).
 
         Tables are created on demand by sticky/bulk modules in the
@@ -166,7 +194,7 @@ class ProxyManager:
         """
         tables = {r[0] for r in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'")}
-        if "sticky_pins" in tables:
+        if include_pins and "sticky_pins" in tables:
             conn.execute(
                 "DELETE FROM sticky_pins WHERE proxy_name = ?", (name,))
         if "proxy_health" in tables:
@@ -176,7 +204,7 @@ class ProxyManager:
             conn.execute(
                 "DELETE FROM proxy_check_verdicts"
                 " WHERE proxy_name = ?", (name,))
-        if "spare_proxies" in tables:
+        if include_pins and "spare_proxies" in tables:
             conn.execute(
                 "DELETE FROM spare_proxies WHERE name = ?", (name,))
 
@@ -186,21 +214,26 @@ class ProxyManager:
         # value flags ONLY this proxy (_password_unreadable) instead
         # of raising and bricking list()/every launch (H7).
         password = row["password"]
+        username = row["username"]
         unreadable = False
-        if password is not None:
-            from src.security.crypto import decrypt_str, is_encrypted
-
-            if is_encrypted(password):
+        from src.security.crypto import decrypt_str, is_encrypted
+        for label in ("password", "username"):
+            value = password if label == "password" else username
+            if value is not None and is_encrypted(value):
                 try:
-                    password = decrypt_str(password[len("enc:"):])
+                    value = decrypt_str(value[len("enc:"):])
                 except Exception:
-                    password = None
+                    value = None
                     unreadable = True
+            if label == "password":
+                password = value
+            else:
+                username = value
         out = {
             "name": row["name"],
             "host": row["host"],
             "port": row["port"],
-            "username": row["username"],
+            "username": username,
             "password": password,
             "type": row["ptype"],
         }
@@ -249,6 +282,7 @@ class ProxyManager:
             {"type": ptype, "username": username, "password": password})
         name = name.strip()
         password = self._encrypt_password(password)
+        username = self._encrypt_username(username)
         with self._lock, self._connect() as conn:
             if conn.execute(
                 "SELECT 1 FROM proxies WHERE name = ?", (name,)
@@ -450,11 +484,13 @@ class ProxyManager:
         return out
 
     #: Check targets tried in order when the caller does not pin one.
-    #: A single hardcoded target (httpbin) used to mark every proxy
-    #: dead when IT was down (M9); fallbacks engage only on
-    #: target-side failures (5xx / unparseable body), never on
-    #: auth/protocol failures, so dead proxies still fail fast.
-    _CHECK_TARGETS = (("httpbin.org", 80), ("api.ipify.org", 80))
+    #: ipify first (lane5 MED-8): it returns only the peer IP, so a
+    #: transparent proxy's X-Forwarded-For cannot put the REAL IP
+    #: first in httpbin's ``origin`` list and poison geo verdicts.
+    #: Fallbacks engage only on target-side failures (403/429/5xx /
+    #: unparseable body), never on proxy-auth (407) or protocol
+    #: failures, so dead proxies still fail fast (MED-7).
+    _CHECK_TARGETS = (("api.ipify.org", 80), ("httpbin.org", 80))
 
     def check_endpoint(self, host: str, port: int, ptype: str = "http",
                        timeout: int = 10, auth: str = "",
@@ -462,57 +498,55 @@ class ProxyManager:
                        check_port: int = None) -> dict:
         """Health-check an arbitrary proxy endpoint (not in the store).
 
-        Used by the Proxy Scraper page to test scraped proxies before
-        saving. Both HTTP and SOCKS4/5 go through raw sockets (no urllib
-        proxy dispatch — urllib silently bypassed the proxy on some
-        machines, producing "TCP ok, HTTP failed: getaddrinfo" on every
-        proxy). SOCKS uses PySocks for the handshake.
-
-        Type handling is exact (M9): an unknown ``ptype`` is refused,
-        never substring-coerced (``"httpx"``/``"socks"`` used to be
-        guessed). Auto-detect of a wrong stored type runs ONLY when
-        no credentials are involved — credentials are never sent to
-        an alternate protocol (a failing SOCKS5-auth check used to
-        retry plain HTTP with the password in cleartext
-        Proxy-Authorization). An https proxy is never downgraded.
-
-        ``check_host``/``check_port`` pin the through-proxy target
-        (tests/local targets); by default a small fallback list is
-        used so one check service's outage does not bench every
-        proxy. ``latency_ms`` measures the successful attempt only.
+        ``timeout`` is a TOTAL monotonic budget for the primary
+        attempt incl. check-target fallback (lane5 MED-6: per-recv
+        timeouts let a slow-drip target hold a check for 15x the
+        stated timeout); credential-free type auto-detect gets one
+        further equal budget, capped — never 3 unbounded attempts.
+        Chunked replies are decoded. Type handling is exact (M9);
+        auto-detect runs ONLY credential-free and https is never
+        downgraded. Password-only auth is refused (MED-10).
 
         Returns {"ok", "latency_ms", "exit_ip", "error",
-        "detected_type", "http_status"}. Never raises.
+        "detected_type", "http_status", "transparent_xff"}.
+        Never raises.
         """
         import time
         import socket
         import json as _json
         import base64
         ptype = str(ptype or "http").strip().lower()
+        fail = {"ok": False, "latency_ms": None, "exit_ip": None,
+                "detected_type": None, "http_status": None,
+                "transparent_xff": False}
         if ptype not in _PROXY_TYPES:
-            return {"ok": False, "latency_ms": None, "exit_ip": None,
-                    "error": "unknown proxy type %r (expected one of %s)"
-                             % (ptype, sorted(_PROXY_TYPES)),
-                    "detected_type": None, "http_status": None}
+            return {**fail, "error": "unknown proxy type %r "
+                    "(expected one of %s)" % (ptype, sorted(_PROXY_TYPES))}
         if isinstance(port, bool) or not isinstance(port, int) \
                 or not 1 <= port <= 65535:
-            return {"ok": False, "latency_ms": None, "exit_ip": None,
-                    "error": "port must be an integer in 1..65535",
-                    "detected_type": None, "http_status": None}
+            return {**fail, "error": "port must be an integer in 1..65535"}
         try:
             host = validate_proxy_host(host)
         except ValueError as exc:
-            return {"ok": False, "latency_ms": None, "exit_ip": None,
-                    "error": str(exc), "detected_type": None,
-                    "http_status": None}
-        if check_host:
-            targets = [(check_host, int(check_port or 80))]
-        else:
-            targets = list(self._CHECK_TARGETS)
+            return {**fail, "error": str(exc)}
+        if auth and auth.startswith(":"):
+            return {**fail, "error": "proxy has a password but no "
+                    "username; refusing to probe unauthenticated"}
+        try:
+            budget = max(0.2, float(timeout))
+        except (TypeError, ValueError):
+            budget = 10.0
+        targets = ([(check_host, int(check_port or 80))]
+                   if check_host else list(self._CHECK_TARGETS))
+
+        def _remaining(deadline):
+            return deadline - time.monotonic()
 
         def _tcp_ok():
             try:
-                with socket.create_connection((host, port), timeout=5):
+                with socket.create_connection(
+                        (host, port),
+                        timeout=max(0.2, min(2.0, budget))):
                     return True
             except Exception:
                 return False
@@ -524,35 +558,44 @@ class ProxyManager:
                 return None
 
         def _exit_ip_of(body):
+            """(exit_ip, transparent_xff). Last origin entry wins
+            (MED-8); a multi-entry origin means XFF was appended."""
+            import ipaddress
             try:
                 data = _json.loads(body.decode())
-                ip = data.get("origin") or data.get("ip") or ""
-                return str(ip).split(",")[0].strip() or None
+                raw = str(data.get("origin") or data.get("ip") or "")
+                entries = [e.strip() for e in raw.split(",")
+                           if e.strip()]
+                if not entries:
+                    return None, False
+                return (str(ipaddress.ip_address(entries[-1])),
+                        len(entries) > 1)
             except Exception:
                 text = body.decode("latin1", "replace").strip()
-                # Plain-text IP services (icanhazip shape).
-                import ipaddress
                 try:
-                    return str(ipaddress.ip_address(text.split()[0]))
+                    return str(ipaddress.ip_address(
+                        text.split()[0])), False
                 except Exception:
-                    return None
+                    return None, False
 
         def _verdict(head, body):
             status_code = _status_of(head)
             if status_code is None or not 200 <= status_code < 300:
                 status = head.split(b"\r\n", 1)[0].decode(
                     "latin1", "replace")[:60]
-                return None, "proxy replied %s" % (status or "no status")
-            exit_ip = _exit_ip_of(body)
+                return None, "proxy replied %s" % (status or "no status"), False
+            exit_ip, transparent = _exit_ip_of(body)
             if not exit_ip:
-                return None, "unparseable proxy reply (no exit IP)"
-            return exit_ip, None
+                return None, "unparseable proxy reply (no exit IP)", False
+            return exit_ip, None, transparent
 
-        def _try_http(target_host, target_port, use_tls=False):
-            """Return (exit_ip, error, head). Socket always closed."""
-            s = socket.create_connection((host, port), timeout=timeout)
+        def _try_http(target_host, target_port, deadline, use_tls=False):
+            left = _remaining(deadline)
+            if left <= 0:
+                raise TimeoutError("check deadline exceeded")
+            s = socket.create_connection((host, port), timeout=left)
             try:
-                s.settimeout(timeout)
+                s.settimeout(max(0.05, _remaining(deadline)))
                 if use_tls:
                     import ssl as _ssl
                     context = _ssl.create_default_context()
@@ -568,21 +611,21 @@ class ProxyManager:
                     headers.append(
                         f"Proxy-Authorization: Basic {token}")
                 s.sendall(("\r\n".join(headers) + "\r\n\r\n").encode())
-                head, body = self._read_http_body(s, timeout)
+                head, body = self._read_http_body(
+                    s, budget, deadline=deadline)
             finally:
                 try:
                     s.close()
                 except Exception:
                     pass
-            exit_ip, err = _verdict(head, body)
-            return exit_ip, err, head
+            exit_ip, err, transparent = _verdict(head, body)
+            return exit_ip, err, head, transparent
 
-        def _try_socks(stype, target_host, target_port):
-            """Return (exit_ip, error, head). Socket always closed."""
+        def _try_socks(stype, target_host, target_port, deadline):
             try:
                 import socks as _socks
             except ImportError:
-                return None, "PySocks not installed", b""
+                return None, "PySocks not installed", b"", False
             user, pwd = (auth.split(":", 1) + [""])[:2] if auth else ("", "")
             s = _socks.socksocket()
             try:
@@ -590,64 +633,64 @@ class ProxyManager:
                     _socks.SOCKS5 if stype == "socks5" else _socks.SOCKS4,
                     host, port, username=user or None,
                     password=pwd or None)
-                s.settimeout(timeout)
+                s.settimeout(max(0.05, _remaining(deadline)))
                 s.connect((target_host, target_port))
                 s.sendall(b"GET /ip HTTP/1.0\r\nHost: "
                           + target_host.encode()
                           + b"\r\nUser-Agent: Mozilla/5.0\r\n"
                           b"Connection: close\r\n\r\n")
-                head, body = self._read_http_body(s, timeout)
+                head, body = self._read_http_body(
+                    s, budget, deadline=deadline)
             finally:
                 try:
                     s.close()
                 except Exception:
                     pass
-            exit_ip, err = _verdict(head, body)
-            return exit_ip, err, head
+            exit_ip, err, transparent = _verdict(head, body)
+            return exit_ip, err, head, transparent
 
-        def _try(t, target_host, target_port):
+        def _try(t, target_host, target_port, deadline):
             if t in ("socks5", "socks4"):
-                return _try_socks(t, target_host, target_port)
-            return _try_http(target_host, target_port,
+                return _try_socks(t, target_host, target_port, deadline)
+            return _try_http(target_host, target_port, deadline,
                              use_tls=(t == "https"))
 
-        def _attempt(t):
-            """One protocol attempt, with check-target fallback.
-
-            Returns (exit_ip, error, head, elapsed_ms). Fallback
-            targets engage only when the failure looks target-side
-            (HTTP 5xx relayed through, or a 2xx with no exit IP) —
-            auth/protocol/connect failures are the proxy's verdict.
-            """
-            last = (None, "check failed", b"", None)
+        def _attempt(t, deadline):
+            """(exit_ip, error, head, elapsed_ms, transparent)."""
+            last = (None, "check failed", b"", None, False)
             for target_host, target_port in targets:
+                if _remaining(deadline) <= 0:
+                    break
                 started = time.monotonic()
                 try:
-                    exit_ip, err, head = _try(t, target_host, target_port)
+                    exit_ip, err, head, transparent = _try(
+                        t, target_host, target_port, deadline)
                 except Exception as exc:
-                    exit_ip, err, head = None, exc, b""
+                    exit_ip, err, head, transparent = None, exc, b"", False
                 elapsed = int((time.monotonic() - started) * 1000)
                 if err is None:
-                    return exit_ip, None, head, elapsed
-                last = (None, err, head, elapsed)
+                    return exit_ip, None, head, elapsed, transparent
+                last = (None, err, head, elapsed, transparent)
                 status_code = _status_of(head) if head else None
-                target_side = (
-                    status_code is not None and status_code >= 500) or (
-                    status_code is not None
-                    and 200 <= status_code < 300)
+                # MED-7: 403/429 from the TARGET (httpbin/Cloudflare
+                # blocking the exit) fall back like 5xx; only 407
+                # is proxy-auth and stops here.
+                target_side = status_code is not None and (
+                    status_code >= 500 or status_code in (403, 429)
+                    or 200 <= status_code < 300)
                 if not target_side:
                     break
             return last
 
-        def _finish(exit_ip, err, detected=None, head=b"", elapsed=None):
+        def _finish(exit_ip, err, detected=None, head=b"",
+                    elapsed=None, transparent=False):
             d = {"detected_type": detected,
-                 "http_status": _status_of(head) if head else None}
+                 "http_status": _status_of(head) if head else None,
+                 "transparent_xff": bool(transparent)}
             if err is None:
                 return {"ok": True, "latency_ms": elapsed,
                         "exit_ip": exit_ip, "error": None, **d}
             if _tcp_ok():
-                # TCP connects but the proxy protocol failed: the proxy
-                # cannot carry traffic, so it is NOT ok.
                 return {"ok": False, "latency_ms": elapsed,
                         "exit_ip": None,
                         "error": "TCP ok, HTTP failed: %s"
@@ -655,36 +698,52 @@ class ProxyManager:
             return {"ok": False, "latency_ms": None, "exit_ip": None,
                     "error": str(err)[:200], **d}
 
-        exit_ip, err, head, elapsed = _attempt(ptype)
+        deadline = time.monotonic() + budget
+        exit_ip, err, head, elapsed, transparent = _attempt(
+            ptype, deadline)
         if err is None:
-            return _finish(exit_ip, None, head=head, elapsed=elapsed)
-
-        # Wrong-type auto-detect: credential-free only (M9), and an
-        # https proxy is never auto-downgraded to plain http (B6).
-        primary_err, primary_head, primary_elapsed = err, head, elapsed
+            return _finish(exit_ip, None, head=head, elapsed=elapsed,
+                           transparent=transparent)
+        primary = (err, head, elapsed)
         if not auth and ptype != "https" and _tcp_ok():
+            # Auto-detect shares ONE extra budget across all alts.
+            alt_deadline = time.monotonic() + budget
             for alt in ("http", "https", "socks5", "socks4"):
-                if alt == ptype:
+                if alt == ptype or _remaining(alt_deadline) <= 0:
                     continue
-                exit_ip2, err2, head2, elapsed2 = _attempt(alt)
+                exit2, err2, head2, elapsed2, transp2 = _attempt(
+                    alt, alt_deadline)
                 if err2 is None:
-                    return _finish(exit_ip2, None, detected=alt,
-                                   head=head2, elapsed=elapsed2)
-        return _finish(None, primary_err, head=primary_head,
-                       elapsed=primary_elapsed)
-
+                    return _finish(exit2, None, detected=alt,
+                                   head=head2, elapsed=elapsed2,
+                                   transparent=transp2)
+        return _finish(None, primary[0], head=primary[1],
+                       elapsed=primary[2])
 
     @staticmethod
-    def _read_http_body(s, timeout: int) -> tuple:
-        """Read an HTTP/1.0 response off a proxied socket.
+    def _read_http_body(s, timeout, deadline=None) -> tuple:
+        """Read an HTTP response; return (head, decoded_body).
 
-        Returns (head, body). Uses Content-Length / chunked framing so we
-        never wait for EOF on servers that keep the connection open.
+        Total-deadline bounded (MED-6): every recv gets only the
+        time left, so slow-drip cannot stretch the check. Chunked
+        framing is DECODED (it used to return raw chunk-framed
+        bytes, marking working proxies unparseable/dead).
         """
         import socket as _socket
+        import time as _time
+        if deadline is None:
+            deadline = _time.monotonic() + max(0.2, float(timeout))
+
+        def _recv():
+            left = deadline - _time.monotonic()
+            if left <= 0:
+                raise TimeoutError("check deadline exceeded")
+            s.settimeout(left)
+            return s.recv(4096)
+
         raw = b""
         while b"\r\n\r\n" not in raw:
-            chunk = s.recv(4096)
+            chunk = _recv()
             if not chunk:
                 break
             raw += chunk
@@ -702,33 +761,46 @@ class ProxyManager:
             elif ln.startswith(b"transfer-encoding:") and b"chunked" in ln:
                 chunked = True
         if chunked:
-            while b"\r\n0\r\n\r\n" not in body and b"\n0\r\n\r\n" not in body:
-                chunk = s.recv(4096)
-                if not chunk:
-                    break
-                body += chunk
-                if len(body) > 65536:
-                    break
-        elif isinstance(clen, int):
-            while len(body) < clen:
-                chunk = s.recv(4096)
-                if not chunk:
-                    break
-                body += chunk
-        else:
-            s.settimeout(3)  # no framing: brief drain, don't hang
-            try:
-                while True:
-                    chunk = s.recv(4096)
+            out = b""
+            buf = body
+            while True:
+                while b"\r\n" not in buf:
+                    chunk = _recv()
                     if not chunk:
-                        break
-                    body += chunk
-                    if len(body) > 65536:
-                        break
-            except _socket.timeout:
-                pass
-            finally:
-                s.settimeout(timeout)
+                        return head, out
+                    buf += chunk
+                line, _, buf = buf.partition(b"\r\n")
+                try:
+                    size = int(line.strip().split(b";")[0] or b"0", 16)
+                except ValueError:
+                    return head, out
+                if size == 0:
+                    return head, out
+                while len(buf) < size + 2:
+                    chunk = _recv()
+                    if not chunk:
+                        return head, out + buf[:size]
+                    buf += chunk
+                    if len(out) + len(buf) > 65536:
+                        return head, out
+                out += buf[:size]
+                buf = buf[size + 2:]
+        if isinstance(clen, int):
+            while len(body) < clen:
+                chunk = _recv()
+                if not chunk:
+                    break
+                body += chunk
+            return head, body[:clen]
+        # No framing: drain to EOF within the deadline.
+        try:
+            while len(body) <= 65536:
+                chunk = _recv()
+                if not chunk:
+                    break
+                body += chunk
+        except (_socket.timeout, TimeoutError):
+            pass
         return head, body
 
     def test_with_latency(self, name) -> dict:
@@ -765,7 +837,13 @@ class ProxyManager:
         # "TCP ok, HTTP failed" in the Proxies section.
         # M1: password may be None (username-only proxy) — the old
         # f-string sent the literal password "None".
-        auth = "%s:%s" % (username, password or "") if username else ""
+        from src.proxy.relay import proxy_auth_string
+        try:
+            auth = proxy_auth_string(proxy)
+        except ValueError as exc:
+            return {"ok": False, "latency_ms": None, "exit_ip": None,
+                    "error": str(exc), "detected_type": None,
+                    "http_status": None}
         result = self.check_endpoint(host, port, ptype, timeout=10,
                                      auth=auth)
         # Self-heal a wrong stored type: if the endpoint only worked as a
@@ -813,10 +891,10 @@ class ProxyManager:
             raise ValueError(
                 f"ptype must be one of {sorted(_PROXY_TYPES)}, "
                 f"got {updates['ptype']!r}")
+        current = self.get(name) if updates else None
         if any(k in updates for k in ("username", "password", "ptype")):
             # Validate the merged credential shape (#6/#15) before
             # anything is encrypted/stored.
-            current = self.get(name)  # KeyError on unknown proxy
             from src.proxy.relay import validate_proxy_credentials
             validate_proxy_credentials({
                 "type": updates.get("ptype", current.get("type")),
@@ -825,22 +903,49 @@ class ProxyManager:
                 "password": updates.get("password",
                                         current.get("password")),
             })
+        if not updates:
+            return self.get(name)
+        # Lane5 MED-12: health/verdict state is name-keyed; an
+        # endpoint/credential change must not inherit the old
+        # exit's health or verdict country. Pins stay (the operator
+        # edited the pinned proxy deliberately).
+        merged = {
+            "host": updates.get("host", current.get("host")),
+            "port": updates.get("port", current.get("port")),
+            "ptype": updates.get("ptype", current.get("type")),
+            "username": updates.get("username",
+                                    current.get("username")),
+            "password": updates.get("password",
+                                    current.get("password")),
+        }
+        identity_changed = (
+            merged["host"] != current.get("host")
+            or merged["port"] != current.get("port")
+            or merged["ptype"] != current.get("type")
+            or (merged["username"] or None)
+            != (current.get("username") or None)
+            or (merged["password"] or None)
+            != (current.get("password") or None))
         if "password" in updates:
             # Plaintext contract (H7): always encrypt, even when the
             # new password itself starts with "enc:".
             updates["password"] = self._encrypt_password(
                 updates["password"])
-        if not updates:
-            return self.get(name)
+        if "username" in updates:
+            updates["username"] = self._encrypt_username(
+                updates["username"])
         set_clause = ", ".join(f"{k} = ?" for k in updates)
         with self._lock, self._connect() as conn:
             cur = conn.execute(
                 f"UPDATE proxies SET {set_clause} WHERE name = ?",
                 (*updates.values(), name),
             )
-            conn.commit()
             if cur.rowcount == 0:
                 raise KeyError(f"no proxy named '{name}'")
+            if identity_changed:
+                self._purge_proxy_state(conn, name,
+                                        include_pins=False)
+            conn.commit()
         return self.get(name)
 
     # -- Worker D: sticky proxy pool (additive) -----------------------
@@ -1027,6 +1132,9 @@ class ProxyManager:
             "anonymity": str(row.get("anonymity") or ""),
             "https_capable": row.get("https"),
             "google_ok": row.get("google_ok"),
+            # LOW-16 honesty: feed rows are NOT transparency-checked
+            # by us (no direct-IP/XFF comparison) before display.
+            "transparency_checked": False,
         }
 
     @staticmethod
@@ -1043,6 +1151,12 @@ class ProxyManager:
                 return False
         anon = (f.get("anonymity") or "").lower()
         if anon and str(row.get("anonymity", "")).lower() != anon:
+            return False
+        if not anon and str(row.get("anonymity", "")).lower() \
+                == "transparent":
+            # Safe default (LOW-16): transparent proxies leak the
+            # real IP via XFF; only an explicit anonymity filter
+            # may surface them.
             return False
         if f.get("google_only") and not (row.get("sites") or {}).get("google"):
             return False
@@ -1173,6 +1287,7 @@ class ProxyManager:
                 "https": d["https_capable"],
                 "anonymity": d["anonymity"],
                 "google_ok": d["google_ok"],
+                "transparency_checked": False,
             }
             for d in rows
         ]

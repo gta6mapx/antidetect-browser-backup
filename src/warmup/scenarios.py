@@ -212,6 +212,10 @@ VARIANT_POOLS = {
             "standing desk reviews 2026",
             "air fryer vs oven pros cons",
             "best budget smartphone camera 2026",
+            "electric kettle buying guide",
+            "home office chair ergonomic review",
+            "wireless charger compatibility guide",
+            "robot vacuum comparison 2026",
         ],
         "urls": [
             "https://www.amazon.com/s?k=wireless+headphones",
@@ -226,6 +230,10 @@ VARIANT_POOLS = {
             "site:youtube.com cooking basics",
             "site:youtube.com travel documentary",
             "site:youtube.com science explained",
+            "site:youtube.com travel vlog",
+            "site:youtube.com music live session",
+            "site:youtube.com diy home repair",
+            "site:youtube.com history documentary",
         ],
         "urls": [
             "https://www.youtube.com",
@@ -239,6 +247,10 @@ VARIANT_POOLS = {
             "ethereum staking explained",
             "defi risks beginners guide",
             "stablecoin regulation news 2026",
+            "crypto wallet security basics",
+            "blockchain use cases explained",
+            "bitcoin etf explained simply",
+            "defi yield risks beginners",
         ],
         "urls": [
             "https://coinmarketcap.com",
@@ -251,6 +263,10 @@ VARIANT_POOLS = {
             "index fund vs etf difference",
             "emergency fund how much",
             "credit score improvement tips",
+            "retirement savings account basics",
+            "mortgage rates explained 2026",
+            "tax deductions freelancers guide",
+            "budgeting apps comparison",
         ],
         "urls": [
             "https://www.investopedia.com",

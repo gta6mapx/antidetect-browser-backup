@@ -193,19 +193,58 @@ for _cc, _tz in COUNTRY_TIMEZONES.items():
 def suggest_timezone(country_code):
     """Return the primary IANA timezone for ``country_code``, or None.
 
-    Args:
-        country_code: ISO-3166-1 alpha-2 code (e.g. ``'DE'``).
+    Falls back to the tzdb reverse table (lane5 LOW-16: AD and
+    other countries outside the primary table kept a stale
+    timezone while locale/coords synced — a mixed persona).
     """
     if not country_code:
         return None
-    return COUNTRY_TIMEZONES.get(str(country_code).strip().upper())
+    cc = str(country_code).strip().upper()
+    if cc in COUNTRY_TIMEZONES:
+        return COUNTRY_TIMEZONES[cc]
+    zones = sorted(z for z, c in _TIMEZONE_TO_COUNTRY.items()
+                   if c == cc)
+    return zones[0] if zones else None
+
+
+_EXTRA_LOCALES = {
+    "AD": "ca-AD", "MC": "fr-MC", "SM": "it-SM", "LI": "de-LI",
+    "GI": "en-GI", "FO": "fo-FO", "AX": "sv-AX", "GG": "en-GG",
+    "JE": "en-JE", "IM": "en-IM", "VA": "it-VA", "ME": "sr-ME",
+    "MK": "mk-MK", "AL": "sq-AL", "BA": "bs-BA", "MD": "ro-MD",
+    "BY": "be-BY", "GE": "ka-GE", "AM": "hy-AM", "AZ": "az-AZ",
+    "KZ": "kk-KZ", "UZ": "uz-UZ", "QA": "ar-QA", "KW": "ar-KW",
+    "OM": "ar-OM", "BH": "ar-BH", "JO": "ar-JO", "LB": "ar-LB",
+    "IQ": "ar-IQ", "IR": "fa-IR", "AF": "fa-AF", "MM": "my-MM",
+    "KH": "km-KH", "LA": "lo-LA", "MN": "mn-MN", "BT": "dz-BT",
+    "MV": "dv-MV", "FJ": "en-FJ", "PG": "en-PG", "WS": "sm-WS",
+    "TO": "to-TO", "MU": "en-MU", "SC": "en-SC", "BS": "en-BS",
+    "BB": "en-BB", "JM": "en-JM", "TT": "en-TT", "GY": "en-GY",
+    "BZ": "en-BZ", "PA": "es-PA", "CR": "es-CR", "GT": "es-GT",
+    "HN": "es-HN", "SV": "es-SV", "NI": "es-NI", "DO": "es-DO",
+    "CU": "es-CU", "PR": "es-PR", "BO": "es-BO", "PY": "es-PY",
+    "EC": "es-EC", "VE": "es-VE", "DZ": "ar-DZ", "TN": "ar-TN",
+    "LY": "ar-LY", "SD": "ar-SD", "ET": "am-ET", "GH": "en-GH",
+    "TZ": "sw-TZ", "UG": "en-UG", "AO": "pt-AO", "MZ": "pt-MZ",
+    "ZM": "en-ZM", "ZW": "en-ZW", "BW": "en-BW", "NA": "en-NA",
+    "SN": "fr-SN", "CI": "fr-CI", "CM": "fr-CM", "MG": "mg-MG",
+}
 
 
 def suggest_locale(country_code):
-    """Return the locale for ``country_code`` (e.g. ``'de-DE'``), or None."""
+    """Return the locale for ``country_code`` (e.g. ``'de-DE'``).
+
+    Unknown-but-valid countries get ``en-<CC>`` (region matches the
+    exit; LOW-16) instead of None, which used to leave a stale
+    foreign locale in a synced persona. None only for junk input.
+    """
     if not country_code:
         return None
-    return COUNTRY_LOCALES.get(str(country_code).strip().upper())
+    cc = str(country_code).strip().upper()
+    if len(cc) != 2 or not cc.isalpha():
+        return None
+    return COUNTRY_LOCALES.get(cc) or _EXTRA_LOCALES.get(cc) \
+        or "en-%s" % cc
 
 
 def country_from_timezone(tz):
@@ -234,10 +273,8 @@ def sync_persona_to_ip(persona, proxy_checker=None, geo_lookup=None):
     if proxy_checker is None:
         def proxy_checker(p):
             from src.proxy.manager import ProxyManager
-            auth = ""
-            if p.get("username"):
-                auth = "%s:%s" % (p.get("username"),
-                                  p.get("password") or "")
+            from src.proxy.relay import proxy_auth_string
+            auth = proxy_auth_string(p)
             return ProxyManager().check_endpoint(
                 p["host"], int(p["port"]),
                 (p.get("type") or "http").lower(), timeout=10, auth=auth)

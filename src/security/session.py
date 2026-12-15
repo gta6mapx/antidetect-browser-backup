@@ -55,7 +55,20 @@ def _read_secret(secret_path):
             return bytes.fromhex(data.decode("ascii"))
         except (ValueError, UnicodeDecodeError):
             pass
-    return data
+    # Legacy raw secret: only a full-strength (>=32 byte) value is
+    # acceptable. A truncated/weak file must never sign tokens
+    # (lane1: 1-byte secret forged admin); returning None makes
+    # get_or_create_secret regenerate only when no valid secret
+    # exists -- but a weak file present means tamper/corruption,
+    # so refuse loudly instead of silently rotating (which would
+    # just log everyone out with no explanation).
+    if len(data) >= 32:
+        return data
+    raise RuntimeError(
+        "session secret file is corrupt/weak (%d bytes); delete "
+        ".session.key in the data folder and restart to mint a "
+        "new one (all sessions will need to log in again)"
+        % len(data))
 
 
 def get_or_create_secret() -> bytes:
@@ -114,6 +127,8 @@ def get_or_create_secret() -> bytes:
 _revoked_nonces = {}
 _revoked_lock = threading.Lock()
 _revoked_loaded_for = None
+_revoked_mtime = None
+_revoked_unreadable = False
 
 
 def _revoked_path():
@@ -122,22 +137,43 @@ def _revoked_path():
 
 
 def _load_revoked():
-    """Load persisted logout denylist (survives dashboard restart)."""
-    global _revoked_loaded_for
+    """Load persisted logout denylist (survives dashboard restart).
+
+    Reloads on mtime change (a second instance's revocations are
+    honoured), parses per-entry (one malformed row never voids
+    the whole list), and fails CLOSED when the file exists but
+    cannot be read/parsed at all (lane1).
+    """
+    global _revoked_loaded_for, _revoked_mtime, _revoked_unreadable
     path = _revoked_path()
-    if _revoked_loaded_for == path:
+    try:
+        mtime = os.stat(path).st_mtime_ns
+    except OSError:
+        mtime = None
+    if _revoked_loaded_for == path and _revoked_mtime == mtime:
         return
     _revoked_loaded_for = path
+    _revoked_mtime = mtime
+    if mtime is None:
+        _revoked_unreadable = False
+        return
     try:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
-        now = int(time.time())
-        if isinstance(data, dict):
-            _revoked_nonces.update(
-                {str(k): int(v) for k, v in data.items()
-                 if int(v) > now})
+        if not isinstance(data, dict):
+            raise ValueError("denylist is not an object")
     except Exception:
-        pass
+        _revoked_unreadable = True
+        return
+    _revoked_unreadable = False
+    now = int(time.time())
+    for key, value in data.items():
+        try:
+            exp = int(value)
+        except (TypeError, ValueError):
+            continue
+        if exp > now:
+            _revoked_nonces[str(key)] = exp
 
 
 def _save_revoked():
@@ -210,9 +246,14 @@ def verify_session_token(token: str | None,
     if not token or "." not in token:
         return None
     body, _, sig = token.rpartition(".")
-    expected = hmac.new(get_or_create_secret(), body.encode("ascii"),
+    try:
+        body_bytes = body.encode("ascii")
+        sig_bytes = sig.encode("ascii")
+    except (UnicodeEncodeError, AttributeError):
+        return None
+    expected = hmac.new(get_or_create_secret(), body_bytes,
                         hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected, sig):
+    if not hmac.compare_digest(expected.encode("ascii"), sig_bytes):
         return None
     try:
         payload = json.loads(
@@ -230,6 +271,8 @@ def verify_session_token(token: str | None,
     if _check_revoked:
         with _revoked_lock:
             _load_revoked()
+            if _revoked_unreadable:
+                return None
             if payload.get("n") in _revoked_nonces:
                 return None
     return payload
