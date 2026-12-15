@@ -501,7 +501,17 @@ class ProxyManager:
     #: the same tunnel; exit IP still comes from the target's
     #: reply, so the real IP is never exposed.
     _TLS_CHECK_TARGETS = (("api.ipify.org", 443),
-                          ("httpbin.org", 443))
+                          ("icanhazip.com", 443),
+                          ("checkip.amazonaws.com", 443),
+                          ("httpbin.org", 443),
+                          ("ipinfo.io", 443))
+    #: Last-resort neutral HTTPS probe (Dec 16): Decodo/IPRoyal
+    #: refuse CONNECT to IP-echo sites on 443 too (0x02 ruleset),
+    #: so every echo target can fail for a proxy that browses
+    #: fine. A CONNECT+TLS+HTTP round trip to a neutral site
+    #: proves the tunnel; exit IP stays None and geo callers
+    #: (which require exit_ip) remain unverified.
+    _NEUTRAL_PROBE = ("example.com", 443)
 
     def check_endpoint(self, host: str, port: int, ptype: str = "http",
                        timeout: int = 10, auth: str = "",
@@ -518,8 +528,11 @@ class ProxyManager:
         auto-detect runs ONLY credential-free and https is never
         downgraded. Password-only auth is refused (MED-10).
 
-        Returns {"ok", "latency_ms", "exit_ip", "error",
+        Returns {"ok", "latency_ms", "exit_ip", "error", "note",
         "detected_type", "http_status", "transparent_xff"}.
+        ``ok`` with ``exit_ip=None`` and a ``note`` means the
+        neutral HTTPS probe proved the tunnel but no echo target
+        yielded an exit IP — geo is NOT verified in that case.
         Never raises.
         """
         import time
@@ -529,7 +542,7 @@ class ProxyManager:
         ptype = str(ptype or "http").strip().lower()
         fail = {"ok": False, "latency_ms": None, "exit_ip": None,
                 "detected_type": None, "http_status": None,
-                "transparent_xff": False}
+                "transparent_xff": False, "note": None}
         if ptype not in _PROXY_TYPES:
             return {**fail, "error": "unknown proxy type %r "
                     "(expected one of %s)" % (ptype, sorted(_PROXY_TYPES))}
@@ -589,8 +602,18 @@ class ProxyManager:
                 except Exception:
                     return None, False
 
-        def _verdict(head, body):
+        def _verdict(head, body, neutral=False):
             status_code = _status_of(head)
+            if neutral:
+                # Neutral probe: any real HTTP reply over the
+                # TLS tunnel proves CONNECT+TLS+HTTP flowed;
+                # no exit IP is expected or claimed.
+                if status_code is None or not 200 <= status_code < 400:
+                    status = head.split(b"\r\n", 1)[0].decode(
+                        "latin1", "replace")[:60]
+                    return None, "proxy replied %s" % (
+                        status or "no status"), False
+                return None, None, False
             if status_code is None or not 200 <= status_code < 300:
                 status = head.split(b"\r\n", 1)[0].decode(
                     "latin1", "replace")[:60]
@@ -601,10 +624,18 @@ class ProxyManager:
             return exit_ip, None, transparent
 
         def _path_for(target_host):
-            return "/?format=json" if "ipify" in target_host else "/ip"
+            # Echo targets: ipify JSON, httpbin/ipinfo /ip,
+            # icanhazip/checkip plain IP at /. _exit_ip_of
+            # parses JSON {"ip": ...} and plain-IP bodies.
+            if "ipify" in target_host:
+                return "/?format=json"
+            if target_host in ("icanhazip.com",
+                               "checkip.amazonaws.com"):
+                return "/"
+            return "/ip"
 
         def _try_http(target_host, target_port, deadline, use_tls=False,
-                      target_tls=False):
+                      target_tls=False, neutral=False):
             left = _remaining(deadline)
             if left <= 0:
                 raise TimeoutError("check deadline exceeded")
@@ -653,7 +684,9 @@ class ProxyManager:
                         s, server_hostname=target_host)
                     s.settimeout(max(0.05, _remaining(deadline)))
                     headers = [
-                        f"GET {_path_for(target_host)} HTTP/1.0",
+                        "GET %s HTTP/1.0" % (
+                            "/" if neutral
+                            else _path_for(target_host)),
                         f"Host: {target_host}",
                         "User-Agent: Mozilla/5.0",
                         "Connection: close",
@@ -674,11 +707,12 @@ class ProxyManager:
                     s.close()
                 except Exception:
                     pass
-            exit_ip, err, transparent = _verdict(head, body)
+            exit_ip, err, transparent = _verdict(
+                head, body, neutral=neutral)
             return exit_ip, err, head, transparent
 
         def _try_socks(stype, target_host, target_port, deadline,
-                       target_tls=False):
+                       target_tls=False, neutral=False):
             try:
                 import socks as _socks
             except ImportError:
@@ -701,7 +735,8 @@ class ProxyManager:
                     s = context.wrap_socket(
                         s, server_hostname=target_host)
                     s.settimeout(max(0.05, _remaining(deadline)))
-                s.sendall(b"GET " + _path_for(target_host).encode()
+                s.sendall(b"GET " + (b"/" if neutral else
+                          _path_for(target_host).encode())
                           + b" HTTP/1.0\r\nHost: "
                           + target_host.encode()
                           + b"\r\nUser-Agent: Mozilla/5.0\r\n"
@@ -713,109 +748,186 @@ class ProxyManager:
                     s.close()
                 except Exception:
                     pass
-            exit_ip, err, transparent = _verdict(head, body)
+            exit_ip, err, transparent = _verdict(
+                head, body, neutral=neutral)
             return exit_ip, err, head, transparent
 
         def _try(t, target_host, target_port, deadline,
-                 target_tls=False):
+                 target_tls=False, neutral=False):
             if t in ("socks5", "socks4"):
                 return _try_socks(t, target_host, target_port, deadline,
-                                  target_tls=target_tls)
+                                  target_tls=target_tls,
+                                  neutral=neutral)
             return _try_http(target_host, target_port, deadline,
                              use_tls=(t == "https"),
-                             target_tls=target_tls)
+                             target_tls=target_tls, neutral=neutral)
 
         def _attempt(t, deadline, extend_for_tls=True):
-            """(exit_ip, error, head, elapsed_ms, transparent)."""
-            last = (None, "check failed", b"", None, False)
-            queue = [(h, p, False) for h, p in targets]
+            """(exit_ip, error, head, elapsed_ms, transparent, note).
+
+            Legs: plain port-80 echo -> HTTPS-443 echo targets ->
+            neutral HTTPS probe. Auth/407 fails fast at any leg;
+            pinned check_host keeps its exact single target.
+            """
+            last = (None, "check failed", b"", None, False, None)
+            # queue items: (host, port, mode) mode plain|tls|neutral
+            queue = [(h, p, "plain") for h, p in targets]
             tls_tried = False
+            neutral_tried = False
+            plain_err = None    # first port-80 leg failure
+            tls_err = None      # last HTTPS-443 echo failure
+            neutral_err = None  # neutral probe failure
+
+            def _combined():
+                # Distinguish the legs in the final error: an
+                # identical ruleset text for every leg left no
+                # way to tell what actually ran (Husnain, Dec 16,
+                # after 04b4d99). Check-target errors only — no
+                # credentials involved.
+                if not tls_tried or plain_err is None:
+                    return last
+                detail = (str(tls_err) if tls_err is not None
+                          else "check deadline exceeded")
+                msg = ("%s (HTTPS-443 fallback also failed: %s"
+                       % (plain_err, detail))
+                if neutral_tried:
+                    msg += ("; neutral HTTPS probe also failed: %s"
+                            % (neutral_err
+                               if neutral_err is not None
+                               else "check deadline exceeded"))
+                msg += ")"
+                return (None, msg, last[2], last[3], last[4], None)
+
+            def _queue_tls():
+                nonlocal tls_tried, deadline
+                tls_tried = True
+                if extend_for_tls:
+                    # One extra equal budget for the TLS leg,
+                    # like credential-free auto-detect.
+                    deadline = max(deadline,
+                                   time.monotonic() + budget)
+                return [(h, p, "tls")
+                        for h, p in self._TLS_CHECK_TARGETS]
+
+            def _queue_neutral():
+                nonlocal neutral_tried, deadline
+                neutral_tried = True
+                if extend_for_tls:
+                    deadline = max(deadline,
+                                   time.monotonic() + budget)
+                h, p = self._NEUTRAL_PROBE
+                return [(h, p, "neutral")]
+
             while queue:
-                target_host, target_port, target_tls = queue.pop(0)
+                target_host, target_port, mode = queue.pop(0)
                 if _remaining(deadline) <= 0:
                     break
                 started = time.monotonic()
                 try:
                     exit_ip, err, head, transparent = _try(
                         t, target_host, target_port, deadline,
-                        target_tls=target_tls)
+                        target_tls=(mode != "plain"),
+                        neutral=(mode == "neutral"))
                 except Exception as exc:
-                    exit_ip, err, head, transparent = None, exc, b"", False
+                    exit_ip, err, head, transparent = \
+                        None, exc, b"", False
                 elapsed = int((time.monotonic() - started) * 1000)
                 if err is None:
-                    return exit_ip, None, head, elapsed, transparent
-                last = (None, err, head, elapsed, transparent)
+                    if mode == "neutral":
+                        # Tunnel proven, exit IP unknown: ok for
+                        # health, NOT geo-verified (callers that
+                        # need geo require exit_ip themselves).
+                        return (None, None, head, elapsed, False,
+                                "HTTPS tunnel OK via neutral probe "
+                                "(%s:%d); exit IP unavailable — "
+                                "provider blocks IP-echo sites, "
+                                "geo unverified"
+                                % (target_host, target_port))
+                    return (exit_ip, None, head, elapsed,
+                            transparent, None)
+                last = (None, err, head, elapsed, transparent, None)
+                if mode == "tls":
+                    tls_err = err
+                elif mode == "neutral":
+                    neutral_err = err
+                elif plain_err is None:
+                    plain_err = err
                 status_code = _status_of(head) if head else None
                 err_text = str(err).lower()
                 # Genuine auth failure: fail fast, no fallback
-                # (retrying 443 cannot fix wrong credentials).
+                # (retrying other legs cannot fix credentials).
                 if status_code == 407 or "auth" in err_text:
                     break
-                # MED-7: 403/429 from the TARGET (httpbin/Cloudflare
+                # MED-7: 403/429 from the TARGET (Cloudflare
                 # blocking the exit) fall back like 5xx; only 407
                 # is proxy-auth and stops here.
                 target_side = status_code is not None and (
                     status_code >= 500 or status_code in (403, 429)
                     or 200 <= status_code < 300)
-                if target_side:
-                    if not queue and status_code == 403 \
-                            and not tls_tried and not target_tls \
-                            and not check_host:
-                        # Both port-80 targets 403: an HTTP proxy
-                        # ruleset refusing plain HTTP looks exactly
-                        # like this; one TLS leg settles it.
-                        tls_tried = True
-                        queue = [(h, p, True) for h, p
-                                 in self._TLS_CHECK_TARGETS]
-                        if extend_for_tls:
-                            deadline = max(
-                                deadline, time.monotonic() + budget)
-                    continue
-                # Port-80 blocked by provider ruleset/reset (Decodo
-                # + IPRoyal both, Dec 16): retry the check over
-                # HTTPS/443 through the same tunnel instead of
-                # calling a working proxy dead. Pinned check_host
-                # callers keep their exact target.
+                # Provider ruleset/reset refusal (Decodo + IPRoyal
+                # 0x02, Dec 16): plain HTTP and IP-echo sites are
+                # refused while normal HTTPS browsing works.
                 port_blocked = any(marker in err_text for marker in (
                     "not allowed by ruleset", "0x02",
                     "forcibly closed", "10054",
                     "connection reset", "reset by peer"))
-                if port_blocked and not tls_tried and not target_tls \
-                        and not check_host:
-                    tls_tried = True
-                    queue = [(h, p, True)
-                             for h, p in self._TLS_CHECK_TARGETS]
-                    if extend_for_tls:
-                        # One extra equal budget for the TLS leg,
-                        # like credential-free auto-detect.
-                        deadline = max(deadline,
-                                       time.monotonic() + budget)
-                    continue
-                break
-            return last
+                if mode == "plain":
+                    if target_side:
+                        if not queue and status_code == 403 \
+                                and not tls_tried and not check_host:
+                            # Both port-80 targets 403: an HTTP
+                            # proxy ruleset refusing plain HTTP
+                            # looks exactly like this.
+                            queue = _queue_tls()
+                        continue
+                    if port_blocked and not tls_tried \
+                            and not check_host:
+                        queue = _queue_tls()
+                        continue
+                    break
+                if mode == "tls":
+                    if queue:
+                        # One echo target failing (ruleset, reset,
+                        # 403, TLS, unparseable) must not abandon
+                        # the remaining echo targets.
+                        continue
+                    if not neutral_tried and not check_host:
+                        # Every echo target failed non-auth: prove
+                        # or disprove the tunnel itself neutrally.
+                        queue = _queue_neutral()
+                        continue
+                    break
+                break  # neutral leg failed; nothing left to try
+            return _combined()
 
         def _finish(exit_ip, err, detected=None, head=b"",
-                    elapsed=None, transparent=False):
+                    elapsed=None, transparent=False, note=None):
             d = {"detected_type": detected,
                  "http_status": _status_of(head) if head else None,
-                 "transparent_xff": bool(transparent)}
+                 "transparent_xff": bool(transparent),
+                 "note": note}
             if err is None:
+                # exit_ip may be None (neutral probe): ok means
+                # tunnel proven, geo explicitly unverified.
                 return {"ok": True, "latency_ms": elapsed,
                         "exit_ip": exit_ip, "error": None, **d}
             if _tcp_ok():
                 return {"ok": False, "latency_ms": elapsed,
                         "exit_ip": None,
+                        # 240, not 120: the combined port-80 +
+                        # HTTPS-443-fallback error must not lose
+                        # its distinguishing suffix to truncation.
                         "error": "TCP ok, HTTP failed: %s"
-                                 % str(err)[:120], **d}
+                                 % str(err)[:320], **d}
             return {"ok": False, "latency_ms": None, "exit_ip": None,
                     "error": str(err)[:200], **d}
 
         deadline = time.monotonic() + budget
-        exit_ip, err, head, elapsed, transparent = _attempt(
+        exit_ip, err, head, elapsed, transparent, note = _attempt(
             ptype, deadline)
         if err is None:
             return _finish(exit_ip, None, head=head, elapsed=elapsed,
-                           transparent=transparent)
+                           transparent=transparent, note=note)
         primary = (err, head, elapsed)
         if not auth and ptype != "https" and _tcp_ok():
             # Auto-detect shares ONE extra budget across all alts.
@@ -823,12 +935,13 @@ class ProxyManager:
             for alt in ("http", "https", "socks5", "socks4"):
                 if alt == ptype or _remaining(alt_deadline) <= 0:
                     continue
-                exit2, err2, head2, elapsed2, transp2 = _attempt(
-                    alt, alt_deadline, extend_for_tls=False)
+                (exit2, err2, head2, elapsed2, transp2,
+                 note2) = _attempt(alt, alt_deadline,
+                                   extend_for_tls=False)
                 if err2 is None:
                     return _finish(exit2, None, detected=alt,
                                    head=head2, elapsed=elapsed2,
-                                   transparent=transp2)
+                                   transparent=transp2, note=note2)
         return _finish(None, primary[0], head=primary[1],
                        elapsed=primary[2])
 

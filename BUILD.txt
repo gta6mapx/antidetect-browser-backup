@@ -1,1 +1,1 @@
-2026-12-16 Proxy/DNS fix: proxy check HTTPS-443 fallback when port-80 ruleset/reset (Decodo+IPRoyal 0x02), DoH SOCKS auth-only offer, loud [DNS] DoH failure log + dns_doh_failed relay status; lane5 tests 26 passed, dns/relay tests 45 passed (Linux; Windows test pending)
+2026-12-16 Proxy check fix2: echo targets ipify/icanhazip/checkip/httpbin/ipinfo over HTTPS-443 all tried, neutral example.com HTTPS tunnel probe last resort (ok without exit IP, geo unverified), error names legs tried; lane5 tests 29 passed (Linux; Windows test pending)

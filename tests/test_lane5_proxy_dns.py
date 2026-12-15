@@ -687,7 +687,11 @@ def _self_signed_tls_context(tmp_path):
                 + datetime.timedelta(days=1))
             .add_extension(x509.SubjectAlternativeName(
                 [x509.DNSName("api.ipify.org"),
-                 x509.DNSName("httpbin.org")]), critical=False)
+                 x509.DNSName("httpbin.org"),
+                 x509.DNSName("icanhazip.com"),
+                 x509.DNSName("checkip.amazonaws.com"),
+                 x509.DNSName("ipinfo.io"),
+                 x509.DNSName("example.com")]), critical=False)
             .sign(key, hashes.SHA256()))
     cert_path = tmp_path / "cert.pem"
     key_path = tmp_path / "key.pem"
@@ -702,9 +706,12 @@ def _self_signed_tls_context(tmp_path):
     return ctx
 
 
-def _mock_socks5_ruleset80_tls443(tls_ctx, auth_ok=True):
+def _mock_socks5_ruleset80_tls443(tls_ctx, auth_ok=True,
+                                  ruleset_443_hosts=(),
+                                  plain_ip_hosts=()):
     """SOCKS5 upstream: auth, CONNECT :80 -> 0x02 ruleset refusal,
-    CONNECT :443 -> tunnel + TLS + exit-IP JSON."""
+    CONNECT :443 -> tunnel + TLS + exit-IP JSON, except hosts in
+    ruleset_443_hosts, whose :443 CONNECT is also refused 0x02."""
     seen = {"connects": []}
     srv = socket.socket()
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -731,14 +738,19 @@ def _mock_socks5_ruleset80_tls443(tls_ctx, auth_ok=True):
             else:
                 host, port = "?", 0
             seen["connects"].append((host, port))
-            if port == 80:
+            if port == 80 or host in ruleset_443_hosts:
                 conn.sendall(b"\x05\x02\x00\x01\x00\x00\x00\x00"
                              b"\x00\x00")
                 return
             conn.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x50")
             tls = tls_ctx.wrap_socket(conn, server_side=True)
             tls.recv(4096)
-            body = b'{"ip": "5.6.7.8"}'
+            if host in plain_ip_hosts:
+                body = b"5.6.7.8\n"  # icanhazip/checkip style
+            elif host == "example.com":
+                body = b"<html>Example Domain</html>"
+            else:
+                body = b'{"ip": "5.6.7.8"}'
             tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d"
                         b"\r\n\r\n%s" % (len(body), body))
             tls.close()
@@ -794,6 +806,90 @@ def test_check_socks5_auth_failure_no_tls_fallback(tmp_path):
         srv.close()
     assert result["ok"] is False, result
     assert seen["connects"] == []  # fail fast: no 443 retry
+
+
+_ECHO_443_HOSTS = ("api.ipify.org", "icanhazip.com",
+                   "checkip.amazonaws.com", "httpbin.org",
+                   "ipinfo.io")
+
+
+def test_check_ipify443_ruleset_tries_next_echo_plain_ip(
+        tmp_path, monkeypatch):
+    # ipify:443 ruleset must not abandon the TLS leg; next echo
+    # target (icanhazip, plain-IP body) yields the exit IP.
+    import ssl as _ssl
+    monkeypatch.setattr(_ssl, "create_default_context",
+                        lambda *a, **k: _ssl._create_unverified_context())
+    srv, seen = _mock_socks5_ruleset80_tls443(
+        _self_signed_tls_context(tmp_path),
+        ruleset_443_hosts=("api.ipify.org",),
+        plain_ip_hosts=("icanhazip.com",))
+    try:
+        result = _checker().check_endpoint(
+            "127.0.0.1", srv.getsockname()[1], "socks5", timeout=5,
+            auth="user1:secretpw")
+    finally:
+        srv.close()
+    assert result["ok"] is True, result
+    assert result["exit_ip"] == "5.6.7.8"  # plain-IP body parsed
+    assert result["note"] is None
+    assert seen["connects"] == [("api.ipify.org", 80),
+                                ("api.ipify.org", 443),
+                                ("icanhazip.com", 443)]
+
+
+def test_check_echo_blocked_neutral_probe_ok(tmp_path, monkeypatch):
+    # Provider blocks every IP-echo site on 443 (Decodo/IPRoyal
+    # Dec 16) but tunnels normal HTTPS: neutral probe passes,
+    # exit_ip stays None and geo is explicitly unverified.
+    import ssl as _ssl
+    monkeypatch.setattr(_ssl, "create_default_context",
+                        lambda *a, **k: _ssl._create_unverified_context())
+    srv, seen = _mock_socks5_ruleset80_tls443(
+        _self_signed_tls_context(tmp_path),
+        ruleset_443_hosts=_ECHO_443_HOSTS)
+    try:
+        result = _checker().check_endpoint(
+            "127.0.0.1", srv.getsockname()[1], "socks5", timeout=5,
+            auth="user1:secretpw")
+    finally:
+        srv.close()
+    assert result["ok"] is True, result
+    assert result["exit_ip"] is None
+    assert result["error"] is None
+    assert "neutral probe" in result["note"]
+    assert "geo unverified" in result["note"]
+    assert seen["connects"] == (
+        [("api.ipify.org", 80)]
+        + [(h, 443) for h in _ECHO_443_HOSTS]
+        + [("example.com", 443)])
+
+
+def test_check_all_legs_fail_error_mentions_legs(
+        tmp_path, monkeypatch):
+    # Echo targets AND neutral probe refused: final error must
+    # name every leg tried, not repeat bare ruleset text.
+    import ssl as _ssl
+    monkeypatch.setattr(_ssl, "create_default_context",
+                        lambda *a, **k: _ssl._create_unverified_context())
+    srv, seen = _mock_socks5_ruleset80_tls443(
+        _self_signed_tls_context(tmp_path),
+        ruleset_443_hosts=_ECHO_443_HOSTS + ("example.com",))
+    try:
+        result = _checker().check_endpoint(
+            "127.0.0.1", srv.getsockname()[1], "socks5", timeout=5,
+            auth="user1:secretpw")
+    finally:
+        srv.close()
+    assert result["ok"] is False, result
+    assert seen["connects"] == (
+        [("api.ipify.org", 80)]
+        + [(h, 443) for h in _ECHO_443_HOSTS]
+        + [("example.com", 443)])
+    assert "HTTPS-443 fallback also failed" in result["error"]
+    assert "neutral HTTPS probe also failed" in result["error"]
+    assert "ruleset" in result["error"]
+    assert "secretpw" not in result["error"]
 
 
 def test_check_http_403_port80_falls_back_to_connect443(

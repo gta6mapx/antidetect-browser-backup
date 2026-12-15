@@ -127,6 +127,11 @@ def fetch_and_test(max_proxies=20, workers=10, timeout=5, checker=None,
             return None
         if not result.get("ok"):
             return None
+        if not result.get("exit_ip"):
+            # Neutral-probe ok (tunnel proven, echo sites blocked)
+            # is not exit-IP verification: free proxies are only
+            # handed out as verified WITH an exit IP (Dec 16).
+            return None
         if result.get("transparent_xff"):
             return None  # forwards the real IP in XFF
         if direct and result.get("exit_ip") == direct:

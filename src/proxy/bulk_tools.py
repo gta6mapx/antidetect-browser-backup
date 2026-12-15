@@ -385,7 +385,12 @@ class BulkProxyTools:
                 if result.get("latency_ms") is not None:
                     latencies.append(int(result["latency_ms"]))
             else:
-                last_error = result.get("error") or "check failed"
+                # Neutral-probe ok without exit_ip lands here:
+                # tunnel works but exit unverified, so it is not
+                # a bulk-verdict success; keep its note as reason.
+                last_error = (result.get("error")
+                              or result.get("note")
+                              or "check failed")
             # M6 early exit: two successes with DIFFERENT exits
             # already decide unstable/rotating_exit whatever a
             # third attempt does; don't burn another probe.
