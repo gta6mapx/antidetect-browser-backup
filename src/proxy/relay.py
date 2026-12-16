@@ -423,14 +423,20 @@ class LocalProxyRelay:
             if not host:
                 return await original(reader_remote, writer_remote,
                                       host, port)
-            if resolver is not None and host.lower() in {
-                    str(h or "").lower()
-                    for h in resolver.doh_hosts}:
-                # The provider's own name: upstream resolver seeing
-                # it reveals nothing about visited sites, and
-                # resolving it via itself would recurse. (A loopback
-                # custom DoH endpoint is the operator's explicit
-                # dev choice, still carried through the proxy.)
+            if resolver is not None and (
+                    str(host).lower().rstrip("."), int(port)) in \
+                    resolver.doh_endpoints:
+                # The provider's own endpoint: upstream resolver
+                # seeing it reveals nothing about visited sites,
+                # and resolving it via itself would recurse. (A
+                # loopback/private custom DoH endpoint is the
+                # operator's explicit dev choice, still carried
+                # through the proxy.) Lane1 #7: bypass is the
+                # exact (host, port) endpoint ONLY — the old
+                # host-only bypass let profile content CONNECT
+                # to a private-IP custom DoH host on ANY port
+                # (SSH, Docker, admin panels) past the blocked-
+                # target policy below.
                 return await original(reader_remote, writer_remote,
                                       host, port)
             if is_blocked_target(host):

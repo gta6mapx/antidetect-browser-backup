@@ -268,4 +268,11 @@ def test_camoufox_doh_policy_and_chromium_args(monkeypatch):
         "platform": "Win32", "locale": "de-DE",
         "timezone": "Europe/Berlin",
         "proxy": {"type": "socks5", "host": "127.0.0.1", "port": 9}})
-    assert "--disable-features=DnsOverHttps,AsyncDns" in kwargs["args"]
+    # Merged with the driver's list (lane 4): a bare flag would
+    # clobber it and re-enable MediaRouter LAN discovery.
+    flags = [a for a in kwargs["args"]
+             if a.startswith("--disable-features=")]
+    assert len(flags) == 1
+    features = flags[0].split("=", 1)[1].split(",")
+    assert {"DnsOverHttps", "AsyncDns", "MediaRouter",
+            "DialMediaRouteProvider"} <= set(features)

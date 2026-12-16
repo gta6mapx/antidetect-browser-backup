@@ -1411,100 +1411,132 @@ class ProfileManager:
                 fields[key] = _validate_column_value(key, fields[key])
         normalized_tags = (self._normalize_tags(tags or [])
                            if tags is not _UNSET else _UNSET)
-        persona = self.get(name)  # raises KeyError when missing
-        if persona.get("deleted_at") is not None:
-            raise ValueError(
-                "profile '%s' is in trash; restore it before editing"
-                % name)
-        if persona.get("fingerprint_unreadable"):
-            raise ValueError(
-                "profile '%s' fingerprint data is unreadable; "
-                "refusing to overwrite it with an edit" % name)
-        # H1: raw ciphertext for secrets that cannot decrypt under
-        # the current key. An unrelated edit must never wipe it —
-        # a recovered old key could still read it.
-        _raw_cookie = _raw_proxy_secrets = None
-        if persona.get("cookie_json_unreadable") or \
-                persona.get("proxy_secret_unreadable"):
-            with self._connect() as conn:
-                _raw = conn.execute(
-                    "SELECT fingerprint_json, cookie_json FROM "
-                    "profiles WHERE name = ?", (name,)).fetchone()
-            if _raw is not None:
-                _raw_cookie = _raw["cookie_json"]
-                try:
-                    _blob = json.loads(_raw["fingerprint_json"] or "{}")
-                except ValueError:
-                    _blob = {}
-                _rp = _blob.get("proxy") if isinstance(_blob, dict) \
-                    else None
-                if isinstance(_rp, dict):
-                    _raw_proxy_secrets = {
-                        f: _rp.get(f)
-                        for f in ("password", "change_ip_url")}
-        _cookie_unreadable = bool(persona.get("cookie_json_unreadable"))
-        persona.update(fields)
-        if client_tag is not _UNSET:
-            persona["client_tag"] = client_tag
-        if template is not _UNSET:
-            persona["template"] = template
-        if engine is not _UNSET:
-            persona["engine"] = engine
-        _coerce_ua_coherence(persona, persona.get("engine") or "camoufox")
-        _coerce_webgl_coherence(persona,
-                                persona.get("engine") or "camoufox")
-        clean = {k: v for k, v in persona.items() if k not in _META_KEYS}
-        from src.security.crypto import encrypt_value
-        _clean_enc = _encrypt_persona_secrets(clean)
-        if _raw_proxy_secrets and isinstance(
-                _clean_enc.get("proxy"), dict):
-            # Restore unreadable ciphertext where the edit left the
-            # secret empty (None from the read path); an explicit
-            # new secret value wins.
-            for _f, _raw_v in _raw_proxy_secrets.items():
-                if _raw_v and not _clean_enc["proxy"].get(_f):
-                    _clean_enc["proxy"][_f] = _raw_v
-        set_clause = ("os = :os, timezone = :timezone, locale = :locale, "
-                      "fingerprint_json = :fingerprint_json, "
-                      "group_name = :group_name, "
-                      "platform_acct = :platform_acct, "
-                      "remark = :remark, startup_urls = :startup_urls, "
-                      "cookie_json = :cookie_json")
-        _cookie = persona.get("cookie_json")
-        params = {
-            "name": persona["name"],
-            "os": persona["os"],
-            "timezone": persona.get("timezone"),
-            "locale": persona.get("locale"),
-            "fingerprint_json": json.dumps(_clean_enc),
-            "group_name": persona.get("group_name"),
-            "platform_acct": persona.get("platform_acct"),
-            "remark": persona.get("remark"),
-            "startup_urls": json.dumps(
-                persona.get("startup_urls") or []),
-            # Unreadable pending cookies: keep the raw ciphertext
-            # unless a NEW payload was supplied.
-            "cookie_json": (_raw_cookie if _cookie_unreadable
-                            and not _cookie else
-                            (encrypt_value(_cookie)
-                             if _cookie else None)),
-        }
-        if client_tag is not _UNSET:
-            set_clause += ", client_tag = :client_tag"
-            params["client_tag"] = client_tag
-        if template is not _UNSET:
-            set_clause += ", template = :template"
-            params["template"] = template
-        if engine is not _UNSET:
-            set_clause += ", engine = :engine"
-            params["engine"] = engine
-        with self._connect() as conn:
-            conn.execute(
+        # Lane5 lost-update race: the read-merge-write of the whole
+        # persona blob ran unlocked, so two concurrent edits to
+        # different fields silently lost one. BEGIN IMMEDIATE
+        # takes the DB write lock BEFORE the read; the second
+        # editor waits (busy_timeout) and then merges over the
+        # first editor's committed row. Tags ride the same txn.
+        _conn = self._connect()
+        try:
+            _conn.execute("BEGIN IMMEDIATE")
+            _row = _conn.execute(
+                "SELECT * FROM profiles WHERE name = ?",
+                (name,)).fetchone()
+            if _row is None:
+                raise KeyError(name)
+            persona = self._row_to_persona(_row)
+            for _col in ("os", "timezone", "locale"):
+                if not persona.get(_col) and _row[_col]:
+                    persona[_col] = _row[_col]
+            if persona.get("deleted_at") is not None:
+                raise ValueError(
+                    "profile '%s' is in trash; restore it before editing"
+                    % name)
+            if persona.get("fingerprint_unreadable"):
+                raise ValueError(
+                    "profile '%s' fingerprint data is unreadable; "
+                    "refusing to overwrite it with an edit" % name)
+            # H1: raw ciphertext for secrets that cannot decrypt under
+            # the current key. An unrelated edit must never wipe it —
+            # a recovered old key could still read it.
+            _raw_cookie = _raw_proxy_secrets = None
+            if persona.get("cookie_json_unreadable") or \
+                    persona.get("proxy_secret_unreadable"):
+                _raw = _row
+                if _raw is not None:
+                    _raw_cookie = _raw["cookie_json"]
+                    try:
+                        _blob = json.loads(_raw["fingerprint_json"] or "{}")
+                    except ValueError:
+                        _blob = {}
+                    _rp = _blob.get("proxy") if isinstance(_blob, dict) \
+                        else None
+                    if isinstance(_rp, dict):
+                        _raw_proxy_secrets = {
+                            f: _rp.get(f)
+                            for f in ("password", "change_ip_url")}
+            _cookie_unreadable = bool(persona.get("cookie_json_unreadable"))
+            persona.update(fields)
+            if client_tag is not _UNSET:
+                persona["client_tag"] = client_tag
+            if template is not _UNSET:
+                persona["template"] = template
+            if engine is not _UNSET:
+                persona["engine"] = engine
+            _coerce_ua_coherence(persona, persona.get("engine") or "camoufox")
+            _coerce_webgl_coherence(persona,
+                                    persona.get("engine") or "camoufox")
+            clean = {k: v for k, v in persona.items() if k not in _META_KEYS}
+            from src.security.crypto import encrypt_value
+            _clean_enc = _encrypt_persona_secrets(clean)
+            if _raw_proxy_secrets and isinstance(
+                    _clean_enc.get("proxy"), dict):
+                # Restore unreadable ciphertext where the edit left the
+                # secret empty (None from the read path); an explicit
+                # new secret value wins.
+                for _f, _raw_v in _raw_proxy_secrets.items():
+                    if _raw_v and not _clean_enc["proxy"].get(_f):
+                        _clean_enc["proxy"][_f] = _raw_v
+            set_clause = ("os = :os, timezone = :timezone, locale = :locale, "
+                          "fingerprint_json = :fingerprint_json, "
+                          "group_name = :group_name, "
+                          "platform_acct = :platform_acct, "
+                          "remark = :remark, startup_urls = :startup_urls, "
+                          "cookie_json = :cookie_json")
+            _cookie = persona.get("cookie_json")
+            params = {
+                "name": persona["name"],
+                "os": persona["os"],
+                "timezone": persona.get("timezone"),
+                "locale": persona.get("locale"),
+                "fingerprint_json": json.dumps(_clean_enc),
+                "group_name": persona.get("group_name"),
+                "platform_acct": persona.get("platform_acct"),
+                "remark": persona.get("remark"),
+                "startup_urls": json.dumps(
+                    persona.get("startup_urls") or []),
+                # Unreadable pending cookies: keep the raw ciphertext
+                # unless a NEW payload was supplied.
+                "cookie_json": (_raw_cookie if _cookie_unreadable
+                                and not _cookie else
+                                (encrypt_value(_cookie)
+                                 if _cookie else None)),
+            }
+            if client_tag is not _UNSET:
+                set_clause += ", client_tag = :client_tag"
+                params["client_tag"] = client_tag
+            if template is not _UNSET:
+                set_clause += ", template = :template"
+                params["template"] = template
+            if engine is not _UNSET:
+                set_clause += ", engine = :engine"
+                params["engine"] = engine
+            _cur = _conn.execute(
                 "UPDATE profiles SET %s WHERE name = :name" % set_clause,
                 params,
             )
-        if normalized_tags is not _UNSET:
-            self.set_tags(name, normalized_tags)
+            if _cur.rowcount == 0:
+                raise KeyError(name)
+            if normalized_tags is not _UNSET:
+                _now = datetime.datetime.now(
+                    datetime.timezone.utc).isoformat()
+                _conn.execute(
+                    "DELETE FROM profile_tags WHERE profile_name = ?",
+                    (name,))
+                _conn.executemany(
+                    "INSERT OR IGNORE INTO profile_tags "
+                    "(profile_name, tag, created_at) VALUES (?, ?, ?)",
+                    [(name, tag, _now) for tag in normalized_tags])
+            _conn.commit()
+        except BaseException:
+            try:
+                _conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            _conn.close()
         return self.get(name)
 
     def rename(self, name, new_name):
@@ -1516,9 +1548,10 @@ class ProfileManager:
         session dir ``profiles/<name>/`` (cookies/extensions/login
         state travel with it). Refuses: invalid new name, existing
         or case-variant-colliding name, trashed profile, an orphan
-        session dir already sitting at the target. The caller must
-        refuse while the profile is running/locked (GUI does).
-        Returns the renamed persona.
+        session dir already sitting at the target. Lane5: rename
+        itself takes the profile lock(s) — a running/locked profile
+        (or a locked target name) is refused here, whoever calls,
+        and no launch can start mid-move. Returns the persona.
         """
         new_name = _paths.validate_profile_name(new_name)
         if new_name == name:
@@ -1528,77 +1561,121 @@ class ProfileManager:
             raise ValueError(
                 "profile '%s' is in trash; restore it before renaming"
                 % name)
-        with self._connect() as conn:
-            rows = conn.execute("SELECT name FROM profiles").fetchall()
-        folded = new_name.casefold()
-        for row in rows:
-            if row["name"] == name:
-                continue
-            if row["name"] == new_name or \
-                    row["name"].casefold() == folded:
+        _locks = []
+        if self._owns_profile_dirs():
+            from src.profiles.locks import (
+                ProfileLockedError, acquire_profile_lock,
+                lock_is_stale, read_lock)
+            try:
+                for _held_name in (
+                        [name] if name.casefold()
+                        == new_name.casefold()
+                        else [name, new_name]):
+                    _info = read_lock(_held_name)
+                    if _info and not lock_is_stale(_info):
+                        # The GUI edit route already holds the
+                        # mutation lock across update+rename (same
+                        # process): that IS the protective lock,
+                        # proceed under it. A running browser
+                        # (owner gui/drive/…) or another process
+                        # refuses.
+                        if _info.get("pid") == os.getpid() and \
+                                str(_info.get("owner") or "") \
+                                .startswith(("mutation", "restore",
+                                             "backup", "rename")):
+                            continue
+                        raise ValueError(
+                            "profile '%s' is in use (%s); stop it "
+                            "before renaming it"
+                            % (_held_name,
+                               _info.get("owner") or "locked"))
+                    _locks.append(acquire_profile_lock(
+                        _held_name, owner="rename"))
+            except ProfileLockedError as exc:
+                for _lk in _locks:
+                    _lk.release()
                 raise ValueError(
-                    "profile name '%s' collides with existing "
-                    "profile '%s'" % (new_name, row["name"]))
-        # Session dir move first (fail before touching the DB); a
-        # case-only rename on a case-insensitive FS is a no-op move.
-        moved_dir = False
-        if self._owns_profile_dirs() and \
-                name.casefold() != new_name.casefold():
-            root = os.path.realpath(_paths.profiles_dir())
-            src = _paths.profile_dir(name)
-            dst = _paths.profile_dir(new_name)
-            if os.path.dirname(os.path.realpath(dst)) != root:
-                raise ValueError("invalid target session folder")
-            if os.path.exists(dst):
-                raise ValueError(
-                    "a session folder for '%s' already exists; "
-                    "refusing to overwrite it" % new_name)
-            if os.path.isdir(src) and not os.path.islink(src):
-                os.rename(src, dst)
-                moved_dir = True
+                    "profile '%s' is in use; stop it before "
+                    "renaming it (%s)" % (name, exc))
+            except BaseException:
+                for _lk in _locks:
+                    _lk.release()
+                raise
         try:
             with self._connect() as conn:
-                blob_row = conn.execute(
-                    "SELECT fingerprint_json FROM profiles "
-                    "WHERE name = ?", (name,)).fetchone()
-                blob = None
-                try:
-                    blob = json.loads(blob_row["fingerprint_json"]) \
-                        if blob_row else None
-                except ValueError:
+                rows = conn.execute("SELECT name FROM profiles").fetchall()
+            folded = new_name.casefold()
+            for row in rows:
+                if row["name"] == name:
+                    continue
+                if row["name"] == new_name or \
+                        row["name"].casefold() == folded:
+                    raise ValueError(
+                        "profile name '%s' collides with existing "
+                        "profile '%s'" % (new_name, row["name"]))
+            # Session dir move first (fail before touching the DB); a
+            # case-only rename on a case-insensitive FS is a no-op move.
+            moved_dir = False
+            if self._owns_profile_dirs() and \
+                    name.casefold() != new_name.casefold():
+                root = os.path.realpath(_paths.profiles_dir())
+                src = _paths.profile_dir(name)
+                dst = _paths.profile_dir(new_name)
+                if os.path.dirname(os.path.realpath(dst)) != root:
+                    raise ValueError("invalid target session folder")
+                if os.path.exists(dst):
+                    raise ValueError(
+                        "a session folder for '%s' already exists; "
+                        "refusing to overwrite it" % new_name)
+                if os.path.isdir(src) and not os.path.islink(src):
+                    os.rename(src, dst)
+                    moved_dir = True
+            try:
+                with self._connect() as conn:
+                    blob_row = conn.execute(
+                        "SELECT fingerprint_json FROM profiles "
+                        "WHERE name = ?", (name,)).fetchone()
                     blob = None
-                if isinstance(blob, dict):
-                    blob["name"] = new_name
+                    try:
+                        blob = json.loads(blob_row["fingerprint_json"]) \
+                            if blob_row else None
+                    except ValueError:
+                        blob = None
+                    if isinstance(blob, dict):
+                        blob["name"] = new_name
+                        conn.execute(
+                            "UPDATE profiles SET name = ?, "
+                            "fingerprint_json = ? WHERE name = ?",
+                            (new_name, json.dumps(blob), name))
+                    else:
+                        # L6-04: unreadable blob — move only the PK
+                        # (which overlays name on read); the raw blob
+                        # bytes stay untouched for later recovery,
+                        # never replaced by {"name": new}.
+                        conn.execute(
+                            "UPDATE profiles SET name = ? WHERE name = ?",
+                            (new_name, name))
                     conn.execute(
-                        "UPDATE profiles SET name = ?, "
-                        "fingerprint_json = ? WHERE name = ?",
-                        (new_name, json.dumps(blob), name))
-                else:
-                    # L6-04: unreadable blob — move only the PK
-                    # (which overlays name on read); the raw blob
-                    # bytes stay untouched for later recovery,
-                    # never replaced by {"name": new}.
-                    conn.execute(
-                        "UPDATE profiles SET name = ? WHERE name = ?",
-                        (new_name, name))
-                conn.execute(
-                    "UPDATE profile_tags SET profile_name = ? "
-                    "WHERE profile_name = ?", (new_name, name))
-                try:
-                    conn.execute(
-                        "UPDATE profile_totp SET profile_name = ? "
+                        "UPDATE profile_tags SET profile_name = ? "
                         "WHERE profile_name = ?", (new_name, name))
-                except Exception:
-                    pass  # TOTP table may not exist yet
-        except Exception:
-            if moved_dir:
-                try:
-                    os.rename(_paths.profile_dir(new_name),
-                              _paths.profile_dir(name))
-                except OSError:
-                    pass
-            raise
-        return self.get(new_name)
+                    try:
+                        conn.execute(
+                            "UPDATE profile_totp SET profile_name = ? "
+                            "WHERE profile_name = ?", (new_name, name))
+                    except Exception:
+                        pass  # TOTP table may not exist yet
+            except Exception:
+                if moved_dir:
+                    try:
+                        os.rename(_paths.profile_dir(new_name),
+                                  _paths.profile_dir(name))
+                    except OSError:
+                        pass
+                raise
+            return self.get(new_name)
+        finally:
+            for _lk in reversed(_locks):
+                _lk.release()
 
     def bulk_create(self, items):
         """Create many profiles, never raising on per-item failures.
@@ -1698,37 +1775,66 @@ class ProfileManager:
                 "ORDER BY tag", (name,)).fetchall()
         return [r["tag"] for r in rows]
 
+    def _write_tags_locked(self, conn, name, normalized):
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        conn.execute(
+            "DELETE FROM profile_tags WHERE profile_name = ?", (name,))
+        conn.executemany(
+            "INSERT OR IGNORE INTO profile_tags "
+            "(profile_name, tag, created_at) VALUES (?, ?, ?)",
+            [(name, tag, now) for tag in normalized])
+        return sorted(normalized)
+
+    def _tags_txn(self, name, compute):
+        """Read-modify-write tags under BEGIN IMMEDIATE (Lane5:
+        concurrent add_tags calls used to lose one another)."""
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT deleted_at FROM profiles WHERE name = ?",
+                (name,)).fetchone()
+            if row is None:
+                raise KeyError(name)
+            if row["deleted_at"] is not None:
+                raise ValueError(
+                    "profile '%s' is in trash; restore it before "
+                    "editing" % name)
+            current = [r["tag"] for r in conn.execute(
+                "SELECT tag FROM profile_tags WHERE profile_name = ? "
+                "ORDER BY tag", (name,))]
+            result = self._write_tags_locked(
+                conn, name, compute(current))
+            conn.commit()
+            return result
+        except BaseException:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
+
     def set_tags(self, name, tags):
         """Replace a profile's tag set. Returns the stored list.
 
         Raises KeyError when the profile does not exist.
         """
-        _persona = self.get(name)  # KeyError when missing
-        if _persona.get("deleted_at") is not None:
-            raise ValueError(
-                "profile '%s' is in trash; restore it before editing"
-                % name)
         normalized = self._normalize_tags(tags)
-        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        with self._connect() as conn:
-            conn.execute(
-                "DELETE FROM profile_tags WHERE profile_name = ?", (name,))
-            conn.executemany(
-                "INSERT OR IGNORE INTO profile_tags "
-                "(profile_name, tag, created_at) VALUES (?, ?, ?)",
-                [(name, tag, now) for tag in normalized])
-        return sorted(normalized)
+        return self._tags_txn(name, lambda _cur: normalized)
 
     def add_tags(self, name, tags):
         """Add tags to a profile (keeping existing). Returns full list."""
-        return self.set_tags(name, self.get_tags(name)
-                             + self._normalize_tags(tags))
+        extra = self._normalize_tags(tags)
+        return self._tags_txn(
+            name, lambda cur: self._normalize_tags(cur + extra))
 
     def remove_tags(self, name, tags):
         """Remove tags from a profile. Returns the remaining list."""
         drop = set(self._normalize_tags(tags))
-        return self.set_tags(
-            name, [t for t in self.get_tags(name) if t not in drop])
+        return self._tags_txn(
+            name, lambda cur: [t for t in cur if t not in drop])
 
     def list_all_tags(self):
         """``[{tag, profile_count}]`` across all live profiles."""

@@ -19,12 +19,13 @@ Two gaps the engine closes explicitly, because the defaults leak:
    so a tiny init script redefines it from the persona on every page of
    every context we open.
 
-Kwargs-building is factored into the pure function
-:func:`build_context_kwargs`, unit-testable without launching.
+Kwargs-building is factored into :func:`build_context_kwargs`,
+unit-testable without launching.
 """
 
 import src._vendor  # noqa: F401  (must be first: enables vendored imports)
 
+import ipaddress
 import json
 import os
 import re
@@ -41,6 +42,102 @@ _VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)\.(\d+)")
 
 #: Playwright-style proxy types accepted by patchright context options.
 _PROXY_TYPES = {"http", "https", "socks5", "socks4"}
+
+#: Snapshot of the Patchright driver's own ``disabledFeatures`` list
+#: (chromiumSwitches.ts in the vendored bundle). Chromium keeps only
+#: the LAST ``--disable-features`` switch, and the driver puts its
+#: switch before user ``args`` — so a bare
+#: ``--disable-features=DnsOverHttps,AsyncDns`` from us silently
+#: re-enables every driver-disabled feature (MediaRouter /
+#: DialMediaRouteProvider LAN discovery included). Our flag must
+#: therefore carry the driver's list merged with ours.
+#: :func:`_driver_disabled_features` re-reads the list from the
+#: vendored bundle so a driver update cannot drift past this
+#: snapshot; the snapshot is only the fallback when the bundle is
+#: unreadable.
+_FALLBACK_DRIVER_DISABLED_FEATURES = (
+    "AvoidUnnecessaryBeforeUnloadCheckSync",
+    "DestroyProfileOnBrowserClose",
+    "DialMediaRouteProvider",
+    "GlobalMediaControls",
+    "HttpsUpgrades",
+    "LensOverlay",
+    "MediaRouter",
+    "PaintHolding",
+    "ThirdPartyStoragePartitioning",
+    "BlockOriginHeaderModificationOnRedirect",
+    "Translate",
+    "AutoDeElevate",
+    "OptimizationHints",
+    "msForceBrowserSignIn",
+    "msEdgeUpdateLaunchServicesPreferredVersion",
+)
+
+_DRIVER_DISABLED_FEATURES_CACHE = None
+
+
+def _driver_disabled_features() -> tuple:
+    """The Patchright driver's disabled-feature list (cached).
+
+    Parsed from the vendored driver's ``coreBundle.js``
+    (``disabledFeatures = [...]`` in chromiumSwitches) so the merge
+    in :func:`_with_disabled_features` tracks the shipped driver.
+    Falls back to :data:`_FALLBACK_DRIVER_DISABLED_FEATURES` when
+    the bundle cannot be read or parsed. Never raises.
+    """
+    global _DRIVER_DISABLED_FEATURES_CACHE
+    if _DRIVER_DISABLED_FEATURES_CACHE is not None:
+        return _DRIVER_DISABLED_FEATURES_CACHE
+    features = _FALLBACK_DRIVER_DISABLED_FEATURES
+    try:
+        import patchright
+        bundle = os.path.join(
+            os.path.dirname(os.path.abspath(patchright.__file__)),
+            "driver", "package", "lib", "coreBundle.js")
+        with open(bundle, encoding="utf-8", errors="ignore") as fh:
+            text = fh.read()
+        match = re.search(
+            r"disabledFeatures\s*=\s*\[(.*?)\]\.filter\(Boolean\)",
+            text, re.S)
+        if match:
+            parsed = tuple(dict.fromkeys(
+                re.findall(r'"([A-Za-z0-9_]+)"', match.group(1))))
+            # Sanity: a parse that lost MediaRouter is not the
+            # driver's list; keep the snapshot instead.
+            if "MediaRouter" in parsed and len(parsed) >= 5:
+                features = parsed
+    except Exception:
+        pass
+    _DRIVER_DISABLED_FEATURES_CACHE = features
+    return features
+
+
+def _with_disabled_features(args, extra) -> list:
+    """Return ``args`` with ONE merged ``--disable-features`` switch.
+
+    Merges the driver's disabled-feature list, any
+    ``--disable-features`` already present in ``args``, and
+    ``extra`` (deduplicated, driver order first). Chromium honours
+    only the last such switch, so emitting ours alone would clobber
+    the driver's (see :data:`_FALLBACK_DRIVER_DISABLED_FEATURES`).
+    """
+    merged = list(_driver_disabled_features())
+    rest = []
+    for arg in args or []:
+        if arg == "--disable-features" or \
+                arg.startswith("--disable-features="):
+            value = arg.split("=", 1)[1] if "=" in arg else ""
+            for name in value.split(","):
+                name = name.strip()
+                if name and name not in merged:
+                    merged.append(name)
+        else:
+            rest.append(arg)
+    for name in extra or ():
+        if name not in merged:
+            merged.append(name)
+    rest.append("--disable-features=" + ",".join(merged))
+    return rest
 
 
 def _registry_root() -> str:
@@ -314,26 +411,99 @@ def _normalize_geolocation(geo) -> dict:
     return result
 
 
+def _validate_proxy_host(host) -> str:
+    """Return the URL host form of a proxy host, or raise ValueError.
+
+    The server string is built as ``type://host:port``, so an
+    unvalidated host can retarget the proxy (and its credentials)
+    to another server: ``good.example@evil.example`` parses as
+    userinfo + host ``evil.example``, ``evil.example/path`` drops
+    the port into the path, ``evil.example:1234`` smuggles a port.
+    Only a plain hostname, IPv4, or IPv6 literal (bare or bracketed)
+    is accepted; anything with URL delimiters is rejected, never
+    sanitised into a different destination. The host value is not
+    echoed in errors (it may itself contain pasted credentials).
+    """
+    if not isinstance(host, str):
+        raise ValueError("invalid proxy host: expected a hostname or "
+                         "IP literal string")
+    host = host.strip()
+    if not host or len(host) > 253:
+        raise ValueError("invalid proxy host: empty or too long")
+    if host.startswith("[") or host.endswith("]"):
+        if not (host.startswith("[") and host.endswith("]")):
+            raise ValueError("invalid proxy host: unbalanced brackets")
+        inner = host[1:-1]
+        try:
+            return "[%s]" % ipaddress.IPv6Address(inner)
+        except ValueError:
+            raise ValueError(
+                "invalid proxy host: bracketed host is not an "
+                "IPv6 literal")
+    if ":" in host:
+        # Bare IPv6 literal (L3) — and only that: "host:port" here
+        # would smuggle a second port past the validated one.
+        try:
+            return "[%s]" % ipaddress.IPv6Address(host)
+        except ValueError:
+            raise ValueError(
+                "invalid proxy host: ':' is only allowed in an "
+                "IPv6 literal")
+    # Hostname / IPv4: letters (incl. IDN), digits, '-', '_', '.'
+    # only. This excludes every URL delimiter (@ / ? # \\ % and
+    # whitespace/control), so the built URL cannot be retargeted.
+    if any(not (char.isalnum() or char in "-_.") for char in host):
+        raise ValueError("invalid proxy host: illegal character")
+    labels = host[:-1].split(".") if host.endswith(".") \
+        else host.split(".")
+    if any(not label or len(label) > 63 for label in labels):
+        raise ValueError("invalid proxy host: empty or over-long label")
+    return host
+
+
+def _validate_proxy_port(port) -> int:
+    """Return the proxy port as an int in 1..65535, or raise.
+
+    A string port like ``"8080@evil.example"`` would otherwise
+    retarget ``type://host:8080@evil.example`` to ``evil.example``
+    with the real host as userinfo.
+    """
+    if isinstance(port, bool):
+        raise ValueError("invalid proxy port: %r" % (port,))
+    if isinstance(port, str):
+        port = port.strip()
+        if not port.isdigit():
+            raise ValueError("invalid proxy port: %r" % (port,))
+        port = int(port)
+    if not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ValueError("invalid proxy port: %r" % (port,))
+    return port
+
+
 def _playwright_proxy(proxy):
     """Convert a ProxyManager-style proxy dict to Playwright's proxy option.
 
     Returns None when ``proxy`` is falsy.
 
     Raises:
-        ValueError: On an unsupported proxy type.
+        ValueError: On an unsupported proxy type, or an invalid
+            host/port (see :func:`_validate_proxy_host`).
     """
     if not proxy:
         return None
-    ptype = str(proxy.get("type", "http")).lower()
+    if not isinstance(proxy, dict):
+        raise ValueError("invalid proxy: expected a dict")
+    ptype = str(proxy.get("type", "http")).strip().lower()
     if ptype not in _PROXY_TYPES:
         raise ValueError(
             "unsupported proxy type %r; expected one of %s"
             % (proxy.get("type"), sorted(_PROXY_TYPES))
         )
-    host = str(proxy["host"])
-    if ":" in host and not host.startswith("["):
-        host = "[%s]" % host  # IPv6 literal (L3)
-    opts = {"server": "%s://%s:%s" % (ptype, host, proxy["port"])}
+    if proxy.get("host") is None or proxy.get("port") is None:
+        raise ValueError("invalid proxy: host and port are required")
+    host = _validate_proxy_host(proxy["host"])
+    port = _validate_proxy_port(proxy["port"])
+    opts = {"server": "%s://%s:%d" % (ptype, host, port)}
     if proxy.get("password") is not None and not proxy.get("username"):
         raise ValueError("proxy password without username")
     if proxy.get("username"):
@@ -343,11 +513,86 @@ def _playwright_proxy(proxy):
     return opts
 
 
+def _is_real_timezone_mode(persona) -> bool:
+    """True when the persona presents the host timezone natively."""
+    return bool(persona.get("_timezone_real")) or \
+        str(persona.get("timezone_mode") or "").strip().lower() == "real"
+
+
+#: IANA zone names as Chromium reports them (``Asia/Karachi``,
+#: ``UTC``, ``Etc/GMT+5``); anything else is not trusted.
+_TIMEZONE_NAME_RE = re.compile(r"^[A-Za-z0-9_+\-/]{1,64}$")
+
+
+def _cohere_real_timezone(persona, observed) -> bool:
+    """Pin a real-mode persona's timezone to Chromium's host zone.
+
+    timezone_mode=real leaves the context ``timezone_id`` unset, so
+    ``Date`` presents the host zone natively — but the identity
+    injection pins the Intl ``resolvedOptions().timeZone`` label to
+    ``persona["timezone"]``, which for an effective copy is the
+    STORED zone whenever Python could not name the host zone
+    (Windows: ``astimezone().tzinfo`` has no IANA key). That splits
+    Intl (stored) from Date (host). Setting the effective copy's
+    timezone to the zone Chromium itself reports makes the Intl
+    label equal the native Date zone. The stored persona is never
+    touched: launch passes the effective copy. Returns True when
+    applied; non-real personas and implausible values are a no-op.
+    """
+    if not _is_real_timezone_mode(persona):
+        return False
+    if not isinstance(observed, str) or \
+            not _TIMEZONE_NAME_RE.match(observed.strip()):
+        return False
+    persona["timezone"] = observed.strip()
+    return True
+
+
+def _cohere_real_timezone_from_context(context, persona):
+    """Apply :func:`_cohere_real_timezone` from a launched context.
+
+    Asks Chromium (not Python) for its zone via an existing page,
+    or a fresh page when the context has none. Returns the page it
+    created (launch reuses it as its first page) or None when an
+    existing page was used / the mode is not real / the probe
+    failed. A failed probe never fails the launch: the persona is
+    flagged ``_timezone_real_unverified`` and the split is logged
+    loudly instead of silently presenting two zones. Never raises.
+    """
+    if not _is_real_timezone_mode(persona):
+        return None
+    created = None
+    try:
+        pages = list(context.pages)
+        if pages:
+            page = pages[0]
+        else:
+            page = context.new_page()
+            created = page
+        observed = page.evaluate(
+            "() => Intl.DateTimeFormat().resolvedOptions().timeZone")
+    except Exception as exc:
+        persona["_timezone_real_unverified"] = str(exc)
+        print("[IDENTITY] profile '%s': timezone_mode=real host-zone "
+              "probe failed (%s); Intl label may split from Date"
+              % (persona.get("name"), exc), flush=True)
+        return created
+    if not _cohere_real_timezone(persona, observed):
+        persona["_timezone_real_unverified"] = \
+            "implausible host zone %r" % (observed,)
+        print("[IDENTITY] profile '%s': timezone_mode=real host zone "
+              "%r not trusted; Intl label may split from Date"
+              % (persona.get("name"), observed), flush=True)
+    return created
+
+
 def build_context_kwargs(persona: dict, headless: bool = False,
                          debug_port: int = None) -> dict:
     """Build kwargs for ``chromium.launch_persistent_context`` from a persona.
 
-    Pure function: performs no I/O and launches nothing.
+    Launches nothing. (For a proxied persona it reads the vendored
+    driver's disabled-feature list once, cached, to merge into
+    ``--disable-features`` — see :func:`_with_disabled_features`.)
 
     Always sets ``user_agent`` from the persona (the browser default leaks a
     ``HeadlessChrome`` token in headless mode) and always returns the
@@ -375,7 +620,8 @@ def build_context_kwargs(persona: dict, headless: bool = False,
 
     Raises:
         KeyError: If ``name``, ``user_agent`` or ``platform`` is missing.
-        ValueError: On an unsupported proxy type or malformed geolocation.
+        ValueError: On an unsupported proxy type, invalid proxy
+            host/port, or malformed geolocation.
     """
     name = persona["name"]
     user_agent = persona["user_agent"]  # always injected: see module docstring
@@ -427,12 +673,15 @@ def build_context_kwargs(persona: dict, headless: bool = False,
             "--remote-debugging-address=127.0.0.1",
         ]
 
-    # timezone_mode=real presents the host zone: leave unset.
+    # timezone_mode=real presents the host zone: leave unset so
+    # Date/Intl both run on Chromium's native zone. The injection's
+    # Intl label is cohered to that same zone at launch
+    # (_cohere_real_timezone_from_context); pinning timezone_id to
+    # the stored zone here would present the stored zone, not real.
     # Effective copies carry _timezone_real; a raw persona with the
     # pill set behaves the same.
     timezone = persona.get("timezone")
-    if timezone and not persona.get("_timezone_real") \
-            and str(persona.get("timezone_mode") or "").lower() != "real":
+    if timezone and not _is_real_timezone_mode(persona):
         kwargs["timezone_id"] = timezone
 
     # Client Hints + Accept-Language coherence (round 2, lane E):
@@ -482,8 +731,13 @@ def build_context_kwargs(persona: dict, headless: bool = False,
         # proxy, and disabling DoH/async DNS explicitly keeps
         # resolution in the relay (country-matched DoH, dns_doh)
         # or at the upstream (research Dec 16: flag is correct).
-        kwargs["args"] = list(kwargs.get("args", [])) + [
-            "--disable-features=DnsOverHttps,AsyncDns"]
+        # MERGED with the driver's own disabled-feature list, never
+        # a bare flag: Chromium keeps only the last
+        # --disable-features switch and user args come after the
+        # driver's, so a bare DnsOverHttps,AsyncDns flag re-enabled
+        # MediaRouter/DialMediaRouteProvider LAN discovery.
+        kwargs["args"] = _with_disabled_features(
+            kwargs.get("args", []), ("DnsOverHttps", "AsyncDns"))
 
     # Headless-shell may be absent while the full Chromium build is present
     # (e.g. partial installs). Point the launch at the resolved full binary
@@ -1018,6 +1272,13 @@ class PatchrightEngine(Engine):
                 _early, profile.get("_profile_lock"))
         except Exception:
             _early_tree = None
+        # timezone_mode=real coherence (lane 4): timezone_id was
+        # left unset so Date presents the host zone; cohere the
+        # effective copy's timezone to the zone Chromium itself
+        # reports BEFORE the injection pins the Intl label from it,
+        # or Intl (stored zone) splits from Date (host zone).
+        _precreated_page = _cohere_real_timezone_from_context(
+            context, profile)
         # ONE consolidated identity injection (plan #23, rebuilt
         # round 2 lane E; Phase 2 A7 barrier): existing pages are
         # injected synchronously, failures raise/record instead of
@@ -1039,7 +1300,14 @@ class PatchrightEngine(Engine):
                 relay.stop()
             raise
         try:
-            page = context.new_page()
+            # Reuse the blank page the real-timezone probe created
+            # (injected above as an existing page) instead of
+            # leaving an extra blank tab beside a fresh one.
+            if _precreated_page is not None and \
+                    not _precreated_page.is_closed():
+                page = _precreated_page
+            else:
+                page = context.new_page()
         except Exception:
             try:
                 context.close()

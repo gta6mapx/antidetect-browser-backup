@@ -37,7 +37,8 @@ def test_camoufox_dns_via_proxy_and_touch_zero(monkeypatch):
     assert prefs["network.proxy.socks_remote_dns"] is True
     assert prefs["network.trr.mode"] == 5  # DoH off: no bypass
     assert prefs["dom.w3c_touch_events.enabled"] == 0
-    assert kwargs["config"] == {"navigator.maxTouchPoints": 0}
+    assert kwargs["config"] == {"navigator.maxTouchPoints": 0,
+                                 "navigator.doNotTrack": "unspecified"}
 
 
 def test_camoufox_touch_zero_without_proxy(monkeypatch):
@@ -46,7 +47,8 @@ def test_camoufox_touch_zero_without_proxy(monkeypatch):
     monkeypatch.setattr(launcher, "_geoip_db_ready", lambda: False)
     monkeypatch.setattr(launcher, "_maxminddb_available", lambda: False)
     kwargs = launcher.build_launch_kwargs(_persona(proxy=None))
-    assert kwargs["config"] == {"navigator.maxTouchPoints": 0}
+    assert kwargs["config"] == {"navigator.maxTouchPoints": 0,
+                                 "navigator.doNotTrack": "unspecified"}
     assert kwargs["firefox_user_prefs"]["network.trr.mode"] == 5
 
 

@@ -58,6 +58,7 @@ import src._vendor  # noqa: F401  (first import: keep vendored path setup)
 
 import contextvars
 import datetime
+import re
 import threading
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -70,6 +71,61 @@ from src.api import webhooks as _webhooks
 router = APIRouter(prefix="/api/v1")
 
 _bearer_scheme = HTTPBearer(auto_error=False)
+
+
+# ---------------------------------------------------------------------------
+# Error-text hygiene (lane6): errors must never echo submitted secrets.
+# ValidationError.__str__ embeds input_value (a proxy password / cookie /
+# typed password rode MCP tool errors verbatim); downstream exception
+# text can embed credential-shaped pairs or URL userinfo. These helpers
+# are shared by the REST error handler, the compat facade and the
+# hosted MCP server so every surface sanitises the same way.
+# ---------------------------------------------------------------------------
+
+_SECRET_KEYS = (r"password|passwd|pwd|token|secret|api[_-]?key"
+                r"|authorization|cookie_json|cookies?|change_ip_url"
+                r"|private[_-]?key|access[_-]?token")
+_SECRET_QUOTED = re.compile(
+    r"(?i)(['\"]?(?:" + _SECRET_KEYS + r")['\"]?\s*[:=]\s*)"
+    r"(['\"])(?:(?!\2).)*\2")
+_SECRET_PAIR = re.compile(
+    r"(?i)\b(" + _SECRET_KEYS + r")\b(\s*[:=]\s*)(\S+)")
+_BEARER_VALUE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+")
+_URL_USERINFO = re.compile(r"(://)[^/@\s:]+:[^/@\s]+@")
+
+
+def redact_error_text(text) -> str:
+    """Mask credential-shaped values in an error message.
+
+    Deliberately narrower than the log redactor: prose such as
+    "current password is wrong" stays readable; only ``key=value`` /
+    ``'key': 'value'`` pairs, Bearer/Basic values and URL userinfo
+    are masked.
+    """
+    text = str(text)
+    text = _BEARER_VALUE.sub(lambda m: m.group(1) + " ***", text)
+    text = _SECRET_QUOTED.sub(
+        lambda m: m.group(1) + m.group(2) + "***" + m.group(2), text)
+    text = _SECRET_PAIR.sub(lambda m: m.group(1) + m.group(2) + "***",
+                            text)
+    return _URL_USERINFO.sub(r"\1***@", text)
+
+
+def safe_validation_text(exc) -> str:
+    """Field/loc/msg only from a pydantic ValidationError.
+
+    Never includes the submitted input (``exc.errors()`` carries it
+    under ``input``; ``str(exc)`` prints it) and redacts any
+    credential-shaped text a validator message itself may carry.
+    """
+    parts = []
+    for err in exc.errors():
+        loc = ".".join(str(x) for x in err.get("loc", ()))
+        # Redact the msg alone: joined "body.password: String ..."
+        # would otherwise look like a credential pair to the masker.
+        parts.append("%s: %s" % (
+            loc, redact_error_text(err.get("msg", "invalid"))))
+    return "; ".join(parts)
 
 
 # ---------------------------------------------------------------------------

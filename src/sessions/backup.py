@@ -200,6 +200,9 @@ def restore_profile(name: str, backup_path: str) -> str:
         for _info in _zf.infolist():
             if (_info.external_attr >> 16) & 0o170000 == 0o120000:
                 raise ValueError("backup archive contains a symlink")
+        # Windows-alias/path-traversal members refuse up front,
+        # before the lock or any target dir is created (Lane5).
+        _validate_legacy_members(_names)
     from src.profiles.locks import ProfileLockedError, acquire_profile_lock
     try:
         _lock = acquire_profile_lock(name, owner="restore-legacy")
@@ -247,8 +250,40 @@ def _restore_profile_locked(name, backup_path):
         raise
 
 
+def _validate_legacy_members(names):
+    """Reject Windows-alias / traversal members before extraction.
+
+    Lane5: the legacy extractor only realpath-checked members, so
+    on POSIX ``..\\escape``, ``CON``, ``a:ads`` (NTFS alternate
+    data stream) and ``cookies.sqlite.`` / ``cookies.sqlite ``
+    (trailing dot/space aliases of a real session file on NTFS)
+    extracted happily — and on Windows they escape or overwrite.
+    Reuse the hardened backup member validator, plus an
+    alias-folded duplicate check (``a/b`` vs ``a//b`` vs
+    ``A/B`` vs ``a/b.`` are one file on NTFS). Raises ValueError.
+    """
+    from src.sessions.profile_backup import (
+        BackupError, validate_member_name)
+    seen = set()
+    for member in names:
+        try:
+            validate_member_name(member)
+        except BackupError as exc:
+            raise ValueError(str(exc))
+        folded = "/".join(
+            part.rstrip(". ").casefold()
+            for part in member.rstrip("/").split("/"))
+        if folded in seen:
+            raise ValueError(
+                "backup archive has duplicate/aliasing members: %r"
+                % member)
+        seen.add(folded)
+
+
 def _extract_legacy(target, backup_path):
     with zipfile.ZipFile(backup_path, "r") as zf:
+        # Validate EVERY member before writing any of them.
+        _validate_legacy_members(zf.namelist())
         for member in zf.namelist():
             # Zip-slip guard: every member must stay inside the target dir.
             dest = os.path.realpath(os.path.join(target, member))

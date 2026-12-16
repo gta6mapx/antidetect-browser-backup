@@ -207,14 +207,20 @@ def _ok(data=None, msg="success"):
 
 
 def _err(msg, data=None):
-    return JSONResponse({"code": -1, "msg": str(msg), "data": data or {}},
-                        status_code=200)
+    # Redact credential-shaped text: downstream str(exc) messages
+    # must never echo a submitted secret back (lane6).
+    from src.api.v1 import redact_error_text
+    return JSONResponse(
+        {"code": -1, "msg": redact_error_text(msg), "data": data or {}},
+        status_code=200)
 
 
 def _refuse(status, msg):
     """Gate refusal: envelope body, honest HTTP status (not a facade op)."""
-    return JSONResponse({"code": -1, "msg": msg, "data": {}},
-                        status_code=status)
+    from src.api.v1 import redact_error_text
+    return JSONResponse(
+        {"code": -1, "msg": redact_error_text(msg), "data": {}},
+        status_code=status)
 
 
 _COMPAT_EXACT = frozenset({"/status", "/api/v1/status"})
@@ -1544,5 +1550,7 @@ async def compat_toggle_set(request: Request):
     try:
         enabled = set_enabled(body["enabled"])
     except RuntimeError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=500)
+        from src.api.v1 import redact_error_text
+        return JSONResponse({"error": redact_error_text(exc)},
+                            status_code=500)
     return {"enabled": enabled, "base_url": _base_url(request)}

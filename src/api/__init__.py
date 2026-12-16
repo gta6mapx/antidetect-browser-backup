@@ -78,21 +78,36 @@ def _bearer_key_store() -> keys.ApiKeyStore:
     return _bearer_store
 
 
+_BEARER_MAX_FAILURES = 30
+_BEARER_WINDOW_S = 60
+
+
 def _bearer_throttled(ip):
     now = _time.time()
     with _bearer_lock:
         hits = [t for t in _bearer_failures.get(ip, [])
-                if now - t < 60]
+                if now - t < _BEARER_WINDOW_S]
         _bearer_failures[ip] = hits
-        return len(hits) >= 30
+        return len(hits) >= _BEARER_MAX_FAILURES
 
 
 def _bearer_failed(ip):
+    """Record one invalid-key attempt; True when now throttled.
+
+    Failures past the budget are NOT appended: the list stays capped
+    at the budget (a flood cannot grow it without bound) and the
+    window still expires from the recorded attempts.
+    """
     now = _time.time()
     with _bearer_lock:
         if len(_bearer_failures) > 4096:
             _bearer_failures.clear()
-        _bearer_failures.setdefault(ip, []).append(now)
+        hits = [t for t in _bearer_failures.get(ip, [])
+                if now - t < _BEARER_WINDOW_S]
+        if len(hits) < _BEARER_MAX_FAILURES:
+            hits.append(now)
+        _bearer_failures[ip] = hits
+        return len(hits) >= _BEARER_MAX_FAILURES
 
 
 def _audit(request, response):
@@ -162,15 +177,23 @@ async def _bearer_bypass_middleware(request, call_next):
 
     token = auth[7:].strip()
     client_ip = request.client.host if request.client else "?"
-    if _bearer_throttled(client_ip):
-        return JSONResponse(
-            {"error": "too many invalid API key attempts; "
-                      "retry in 60s"}, status_code=429)
+    # Verify BEFORE throttling (lane6): the throttle counts invalid
+    # attempts only and must never lock out a valid key holder.
+    # Checking the budget first let anyone sharing the client IP
+    # (loopback / tunnel / NAT — the normal deployment here) DoS the
+    # real key with 30 bad attempts. Verification is an indexed
+    # SHA-256 lookup, cheap enough to run first; a success does not
+    # clear the failure budget, so legitimate traffic cannot reset
+    # an attacker's throttle either.
     try:
         record = _bearer_key_store().verify_bearer(token)
     except Exception:
         record = None
     if record is None:
+        if _bearer_throttled(client_ip):
+            return JSONResponse(
+                {"error": "too many invalid API key attempts; "
+                          "retry in 60s"}, status_code=429)
         _bearer_failed(client_ip)
         return JSONResponse({"error": "invalid or revoked API key"},
                             status_code=401)

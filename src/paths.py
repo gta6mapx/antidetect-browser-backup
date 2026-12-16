@@ -53,9 +53,33 @@ def data_dir() -> str:
     # that appears later (old-version run / stray folder): flipping
     # would orphan the active DBs/keys (lane1). Legacy only wins
     # when the default home has no data yet.
+    # Lane5: "has data" means RECOGNIZED data, not any entry — a
+    # stray file (.DS_Store, a dropped download, an empty folder)
+    # in ~/.antidetect used to flip resolution away from the
+    # legacy home and hide every legacy profile.
+    _DATA_FILES = ("profiles.db", "proxies.db", "users.db",
+                   ".master.key", ".session.key", ".admin_seed")
+    _DATA_DIRS = ("profiles", "backups", "cookie-exports",
+                  "templates", "rpa", "sync", "logs")
+
     def _has_data(path):
         try:
-            return os.path.isdir(path) and bool(os.listdir(path))
+            if not os.path.isdir(path):
+                return False
+            for name in _DATA_FILES:
+                try:
+                    if os.path.getsize(os.path.join(path, name)) > 0:
+                        return True
+                except OSError:
+                    continue
+            for name in _DATA_DIRS:
+                sub = os.path.join(path, name)
+                try:
+                    if os.path.isdir(sub) and os.listdir(sub):
+                        return True
+                except OSError:
+                    continue
+            return False
         except OSError:
             return False
     if _has_data(default):

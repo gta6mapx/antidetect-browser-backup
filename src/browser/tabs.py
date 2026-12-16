@@ -265,6 +265,15 @@ def snapshot_tabs(context_or_pages, user_data_dir) -> bool:
     (X-close/crash race, M4) — the saved set is kept. Tabs whose
     restore failed this launch (M3) are merged back so a close
     snapshot cannot permanently lose them.
+
+    Lane5: a MIXED snapshot (one readable blank page + one closing
+    page whose URL is already unreadable) used to count as a
+    deliberate blank session and erase every saved tab. Any page
+    whose URL could not be captured makes the snapshot partial:
+    saved tabs are merged back (never erased by a partial view),
+    and an empty partial snapshot never overwrites a non-empty
+    saved set. A snapshot where every page is provably live and
+    readable-blank still clears, as before.
     """
     try:
         pages = getattr(context_or_pages, "pages", None)
@@ -272,17 +281,37 @@ def snapshot_tabs(context_or_pages, user_data_dir) -> bool:
             pages = context_or_pages
         pages = list(pages or [])
         readable_live = 0
+        uncaptured = 0
         for page in pages:
             try:
-                if hasattr(page, "is_closed") and page.is_closed():
-                    continue
-                _ = page.url
-                readable_live += 1
+                closed = bool(hasattr(page, "is_closed")
+                              and page.is_closed())
+                url = page.url
             except Exception:
+                uncaptured += 1
                 continue
+            if closed:
+                # A closing page whose http(s) URL is still readable
+                # is captured by collect_tab_urls below; a closing
+                # blank/unreadable one may have held a real tab.
+                if not (isinstance(url, str)
+                        and url.lower().startswith(
+                            ("http://", "https://"))):
+                    uncaptured += 1
+                continue
+            readable_live += 1
         urls = collect_tab_urls(pages)
+        if not urls and uncaptured:
+            # Empty partial snapshot: never overwrite saved tabs.
+            return save_tabs(user_data_dir, [], allow_empty=False)
         key = _pending_key(user_data_dir)
         pending = _pending_get(key)
+        if uncaptured:
+            # Partial view of a dying/closing browser: tabs we
+            # could not read may be among the saved set — merge it
+            # back rather than snapshot a subset over it.
+            pending = list(dict.fromkeys(
+                pending + _load_saved_tabs_uncapped(user_data_dir)))
         leftover = []
         for url in pending:
             if url in urls:
@@ -292,14 +321,43 @@ def snapshot_tabs(context_or_pages, user_data_dir) -> bool:
             else:
                 leftover.append(url)  # F22: stays pending, not dropped
         _pending_set(key, leftover)
-        if not urls and pages and readable_live == 0:
-            # Dying browser: never erase saved tabs (M4).
+        if not urls and (uncaptured or not readable_live):
+            # Dying/partial browser: never erase saved tabs (M4).
             return save_tabs(user_data_dir, [], allow_empty=False)
         return save_tabs(user_data_dir, urls,
-                         allow_empty=bool(readable_live) and not urls)
+                         allow_empty=bool(readable_live) and not urls
+                         and not uncaptured)
     except Exception as exc:
         print("[TABS] tab snapshot failed: %s" % exc)
         return False
+
+
+def _url_equiv_key(url):
+    """Equivalence key for native-restore vs tabs.json matching.
+
+    Native Firefox session restore and the tabs.json snapshot are
+    two records of the same tabs; exact-string matching missed
+    equivalent spellings (``https://a.example`` saved vs
+    ``https://a.example/`` restored, host case, default port) and
+    opened a duplicate. Only spelling differences that cannot be
+    a different resource are folded: scheme/host case, default
+    port, and empty-vs-``/`` root path. Path/query/fragment stay
+    exact.
+    """
+    try:
+        from urllib.parse import urlsplit
+        parts = urlsplit(str(url or ""))
+        scheme = parts.scheme.lower()
+        host = (parts.hostname or "").lower()
+        if scheme not in ("http", "https") or not host:
+            return None
+        port = parts.port
+        if (scheme, port) in (("http", 80), ("https", 443)):
+            port = None
+        path = parts.path or "/"
+        return (scheme, host, port, path, parts.query, parts.fragment)
+    except Exception:
+        return None
 
 
 def open_startup_and_saved_tabs(context, initial_page, startup_urls,
@@ -365,14 +423,26 @@ def open_startup_and_saved_tabs(context, initial_page, startup_urls,
                       % (RESTORE_BUDGET_S, len(urls) - index))
                 failed.extend(u for u in urls[index:] if u in saved)
                 break
+            # Native session restore may surface pages after we
+            # started; refresh so a late-appearing restored tab is
+            # claimed instead of duplicated from tabs.json.
+            try:
+                for page in list(context.pages):
+                    if page not in pages:
+                        pages.append(page)
+            except Exception:
+                pass
             # Already open (e.g. session restore): claim it, don't
-            # navigate again.
+            # navigate again. Equivalent spellings count (above).
             already = None
+            want = _url_equiv_key(url)
             for page in pages:
                 if id(page) in used:
                     continue
                 try:
-                    if page.url == url:
+                    if page.url == url or (
+                            want is not None
+                            and _url_equiv_key(page.url) == want):
                         already = page
                         break
                 except Exception:
@@ -417,6 +487,31 @@ def open_startup_and_saved_tabs(context, initial_page, startup_urls,
                 target.goto(url, wait_until="domcontentloaded",
                             timeout=min(NAV_TIMEOUT_MS, remaining_ms))
             except Exception as exc:
+                if "not restoring" in str(exc).lower():
+                    # The target is a native session-restore tab
+                    # that is not ready to navigate ("Given tab is
+                    # not restoring"). Leave it to finish restoring
+                    # (never close/navigate it) and open this URL
+                    # in a fresh page instead of losing it.
+                    try:
+                        retry = context.new_page()
+                        pages.append(retry)
+                        _claim(retry)
+                        remaining_ms = int(max(
+                            250.0,
+                            (deadline - time.monotonic()) * 1000))
+                        retry.goto(
+                            url, wait_until="domcontentloaded",
+                            timeout=min(NAV_TIMEOUT_MS, remaining_ms))
+                    except Exception as retry_exc:
+                        print("[TABS] startup navigation failed for "
+                              "%s: %s" % (url, retry_exc), flush=True)
+                        if url in saved:
+                            failed.append(url)
+                        continue
+                    if first_page is None:
+                        first_page = retry
+                    continue
                 # A dead startup URL must never fail the launch.
                 # But target-closed means the BROWSER died during
                 # startup navigation — say so loudly; this was the

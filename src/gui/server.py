@@ -648,6 +648,251 @@ def _seed_admin_if_empty():
     print("=" * 64, flush=True)
 
 
+# ---------------------------------------------------------------------------
+# Body-size limit + security headers (lane6)
+# ---------------------------------------------------------------------------
+
+_BODY_LIMIT_BYTES = 16 * 1024 * 1024
+# Upload routes keep their own (larger) file caps; the body cap is the
+# file cap + 1 MiB of multipart overhead. These are enforced by
+# counting the stream (never buffering: an extension package may be
+# 200 MiB and must spool to disk, not RAM).
+_UPLOAD_BODY_LIMITS = {
+    "/api/bulk/import": 11 * 1024 * 1024,          # 10 MiB CSV
+    "/api/migrate/adspower": 21 * 1024 * 1024,     # 20 MiB export
+    "/api/migrate/competitor/dry-run": 21 * 1024 * 1024,
+    "/api/migrate/competitor/apply": 21 * 1024 * 1024,
+    "/api/cookies/import": 21 * 1024 * 1024,        # 20 MiB cookie file
+    "/api/rpa/data-upload": 21 * 1024 * 1024,       # 20 MiB data file
+}
+_EXTENSION_BODY_LIMIT = 201 * 1024 * 1024          # 200 MiB package
+
+
+def _body_limit_for(path):
+    """(limit_bytes, stream_count_only) for a request path."""
+    if path in _UPLOAD_BODY_LIMITS:
+        return _UPLOAD_BODY_LIMITS[path], True
+    if path.endswith("/extensions"):
+        return _EXTENSION_BODY_LIMIT, True
+    return _BODY_LIMIT_BYTES, False
+
+
+class _BodyTooLarge(Exception):
+    """Raised into a streaming upload consumer past its body cap."""
+
+
+class _BodyLimitMiddleware:
+    """Enforce the request-body cap on the actual byte stream.
+
+    The old check trusted Content-Length only, so a chunked
+    (``Transfer-Encoding: chunked``, no Content-Length) body of any
+    size reached the JSON parser — an unauthenticated memory DoS on
+    the public login route and every authenticated/MCP route.
+
+    Non-upload routes: the body is read here, counting as it arrives,
+    and refused with 413 the moment it passes the cap, before any
+    handler runs (a handler that swallows body-parse errors, e.g.
+    the compat facade's ``_json_body``, therefore never executes on
+    an oversized body). Within the cap the buffered body is replayed
+    downstream; those handlers buffer it anyway.
+    Upload routes: bytes are counted as the multipart parser pulls
+    them and the parse is aborted past the cap, so spooling stays
+    bounded without buffering the upload in RAM.
+
+    Placement: inside the Bearer/session auth middlewares, so a
+    request auth rejects never has its body read at all.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = scope.get("headers") or []
+        lengths = [v for k, v in headers
+                   if k.lower() == b"content-length"]
+        if len(set(lengths)) > 1:
+            await JSONResponse({"error": "bad Content-Length"},
+                               status_code=400)(scope, receive, send)
+            return
+        declared = None
+        if lengths:
+            try:
+                declared = int(lengths[0])
+                if declared < 0:
+                    raise ValueError
+            except ValueError:
+                await JSONResponse({"error": "bad Content-Length"},
+                                   status_code=400)(
+                                       scope, receive, send)
+                return
+        limit, stream_only = _body_limit_for(scope.get("path") or "")
+        if declared is not None and declared > limit:
+            await JSONResponse({"error": "request body too large"},
+                               status_code=413)(scope, receive, send)
+            return
+        has_body = (
+            declared is not None
+            or any(k.lower() == b"transfer-encoding" for k, _ in headers)
+            or scope.get("method") in ("POST", "PUT", "PATCH", "DELETE"))
+        if not has_body:
+            await self.app(scope, receive, send)
+            return
+        if stream_only:
+            total = 0
+            started = False
+            exceeded = False
+            replaced = False
+
+            async def counting_receive():
+                nonlocal total, exceeded
+                message = await receive()
+                if message.get("type") == "http.request":
+                    total += len(message.get("body") or b"")
+                    if total > limit:
+                        exceeded = True
+                        raise _BodyTooLarge
+                return message
+
+            async def tracking_send(message):
+                nonlocal started, replaced
+                if replaced:
+                    return  # swallow the downstream response
+                if message.get("type") == "http.response.start":
+                    if exceeded and not started:
+                        # FastAPI converts a body-parse abort into a
+                        # generic 400; the honest answer is 413.
+                        # Replace the not-yet-started response.
+                        replaced = True
+                        started = True
+                        body = b'{"error": "request body too large"}'
+                        await send({
+                            "type": "http.response.start",
+                            "status": 413,
+                            "headers": [
+                                (b"content-type", b"application/json"),
+                                (b"content-length",
+                                 str(len(body)).encode()),
+                            ],
+                        })
+                        await send({"type": "http.response.body",
+                                    "body": body})
+                        return
+                    started = True
+                await send(message)
+
+            try:
+                await self.app(scope, counting_receive, tracking_send)
+            except Exception:
+                if not exceeded or started:
+                    raise
+                await JSONResponse(
+                    {"error": "request body too large"},
+                    status_code=413)(scope, receive, send)
+            return
+        chunks = []
+        total = 0
+        while True:
+            message = await receive()
+            if message.get("type") == "http.disconnect":
+                return  # client gone; no handler, no response
+            if message.get("type") != "http.request":
+                continue
+            chunk = message.get("body") or b""
+            total += len(chunk)
+            if total > limit:
+                await JSONResponse(
+                    {"error": "request body too large"},
+                    status_code=413)(scope, receive, send)
+                return
+            chunks.append(chunk)
+            if not message.get("more_body"):
+                break
+        payload = b"".join(chunks)
+        replayed = False
+
+        async def replay_receive():
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": payload,
+                        "more_body": False}
+            # Later reads (disconnect watchers) go to the real
+            # channel — never fabricate a disconnect.
+            return await receive()
+
+        await self.app(scope, replay_receive, send)
+
+
+_SECURITY_HEADERS = (
+    (b"x-content-type-options", b"nosniff"),
+    (b"x-frame-options", b"DENY"),
+    (b"referrer-policy", b"no-referrer"),
+    # Deliberately not a script/style CSP: the dashboard ships an
+    # inline theme script, so script-src would break the UI (and UI
+    # changes are out of scope). These directives still stop
+    # framing/clickjacking, <base> hijacking and plugin embedding.
+    (b"content-security-policy",
+     b"frame-ancestors 'none'; base-uri 'self'; object-src 'none'"),
+    (b"permissions-policy",
+     b"camera=(), microphone=(), geolocation=()"),
+    (b"cross-origin-opener-policy", b"same-origin"),
+    (b"x-permitted-cross-domain-policies", b"none"),
+)
+
+
+def _security_header_list(scope):
+    """Security headers for a response, honouring scheme/path."""
+    headers = list(_SECURITY_HEADERS)
+    if scope.get("scheme") == "https":
+        # HSTS only over HTTPS: sending it on loopback HTTP is at
+        # best ignored and must never pin the local dashboard.
+        headers.append((b"strict-transport-security",
+                        b"max-age=31536000"))
+    path = scope.get("path") or ""
+    if path.startswith("/api/") or path == "/mcp" \
+            or path.startswith("/mcp/") or path == "/login":
+        headers.append((b"cache-control", b"no-store"))
+    return headers
+
+
+class _SecurityHeadersMiddleware:
+    """Add standard security headers to every HTTP response.
+
+    Pure ASGI and added LAST in create_app (outermost), so early
+    rejections from the Bearer/session/body-limit layers, redirects,
+    static files and MCP responses all carry them. Existing headers
+    are never overridden (setdefault semantics). The one response
+    this cannot reach is the generic-500 handler, which
+    ServerErrorMiddleware sends outside user middleware — that
+    handler sets the same headers itself.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_headers(message):
+            if message.get("type") == "http.response.start":
+                present = {k.lower()
+                           for k, _ in message.get("headers") or []}
+                extra = [(k, v) for k, v in _security_header_list(scope)
+                         if k not in present]
+                if extra:
+                    message = dict(message)
+                    message["headers"] = list(
+                        message.get("headers") or []) + extra
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
 async def _auth_middleware(request: Request, call_next):
     """Session check + RBAC for every request.
 
@@ -2695,14 +2940,19 @@ def create_app() -> FastAPI:
         # Attribute client rejections in the log (detail only, never
         # the request body): a bare "POST /api/profiles 400" in the
         # console left create failures undiagnosable (Dec 14 2026).
+        # Redact credential-shaped text (lane6): downstream
+        # str(exc) details must not echo a submitted secret into
+        # the response or the console log.
+        from src.api.v1 import redact_error_text
+        detail = redact_error_text(exc.detail)
         if exc.status_code in (400, 409, 422) \
                 and request.method in ("POST", "PUT", "PATCH"):
             print("[REJECT] %s %s -> %d: %s"
                   % (request.method, request.url.path,
-                     exc.status_code, str(exc.detail)[:300]),
+                     exc.status_code, detail[:300]),
                   flush=True)
         return JSONResponse(
-            {"error": str(exc.detail)},
+            {"error": detail},
             status_code=exc.status_code,
         )
 
@@ -2710,12 +2960,10 @@ def create_app() -> FastAPI:
     async def validation_exception_handler(request, exc):
         # Field/loc/msg only — never echo submitted input (a
         # password canary rode the old 422 body, D12).
-        parts = []
-        for err in exc.errors():
-            loc = ".".join(str(x) for x in err.get("loc", ()))
-            parts.append("%s: %s" % (loc, err.get("msg", "invalid")))
+        from src.api.v1 import safe_validation_text
         return JSONResponse(
-            {"error": "invalid request: %s" % "; ".join(parts)},
+            {"error": "invalid request: %s"
+                      % safe_validation_text(exc)},
             status_code=422,
         )
 
@@ -2726,10 +2974,15 @@ def create_app() -> FastAPI:
         logger.error("unhandled error on %s %s",
                      request.method, request.url.path,
                      exc_info=(type(exc), exc, exc.__traceback__))
+        # ServerErrorMiddleware sends this outside the security-
+        # headers middleware, so set the same headers here.
         return JSONResponse(
             {"error": "internal error — details in logs/antidetect.log "
                       "in the data folder"},
             status_code=500,
+            headers={k.decode("latin-1"): v.decode("latin-1")
+                     for k, v in _security_header_list(
+                         getattr(request, "scope", None) or {})},
         )
 
     # -- auth: login page, session, RBAC --------------------------------
@@ -2772,26 +3025,8 @@ def create_app() -> FastAPI:
                       % _persona.get("name"), flush=True)
     except Exception:
         pass
-    async def _body_limit_middleware(request, call_next):
-        # Unbounded JSON bodies are a memory surface (lane1).
-        # Upload routes keep their own (larger) caps.
-        length = request.headers.get("content-length")
-        if length and request.url.path not in (
-                "/api/bulk/import", "/api/migrate/adspower",
-                "/api/migrate/competitor/dry-run",
-                "/api/migrate/competitor/apply",
-                "/api/cookies/import", "/api/rpa/data-upload") \
-                and not request.url.path.endswith("/extensions"):
-            try:
-                if int(length) > 16 * 1024 * 1024:
-                    return JSONResponse(
-                        {"error": "request body too large"},
-                        status_code=413)
-            except ValueError:
-                return JSONResponse(
-                    {"error": "bad Content-Length"}, status_code=400)
-        return await call_next(request)
-
+    # Body cap: _BodyLimitMiddleware (module level) counts the
+    # actual stream — chunked bodies included (lane6).
     # Credential DBs owner-only incl. WAL/SHM (lane1).
     for _db in (_paths.proxies_db(), _paths.users_db(),
                 _paths.profiles_db()):
@@ -2800,8 +3035,9 @@ def create_app() -> FastAPI:
                 os.chmod(_db + _suffix, 0o600)
             except OSError:
                 pass
-    app.add_middleware(BaseHTTPMiddleware,
-                       dispatch=_body_limit_middleware)
+    # Added first = innermost: auth (added next, then the Bearer
+    # bypass in mount_api) rejects before any body is read.
+    app.add_middleware(_BodyLimitMiddleware)
     app.add_middleware(BaseHTTPMiddleware, dispatch=_auth_middleware)
 
     # Directory shared by the login page below and the static mount.
@@ -7035,6 +7271,11 @@ def create_app() -> FastAPI:
     # runs its session manager.
     from src.mcp_host import mount_mcp
     mount_mcp(app)
+
+    # Added LAST = outermost (lane6): security headers on every
+    # response, including Bearer/session/body-limit rejections,
+    # redirects, static files and /mcp.
+    app.add_middleware(_SecurityHeadersMiddleware)
 
     return app
 

@@ -272,12 +272,41 @@ def _geo_from_check(persona):
     }
 
 
+_REAL_IP_TIMEOUT_S = 8.0
+
+
 def _geo_from_real_ip():
-    """Resolve geo of this machine's own exit (no-proxy ip mode)."""
+    """Resolve geo of this machine's own exit (no-proxy ip mode).
+
+    Bounded: camoufox ``public_ip`` tries 6 URLs x 5s, so an
+    unbounded call on the launch path could stall ~30s on a dead
+    network. The lookup runs in a daemon thread; a timeout
+    returns None and the caller falls back to stored-tz
+    derivation (logged there), never to a silent host identity.
+    """
     try:
         from camoufox.ip import public_ip
         from src.proxy.geoip import lookup
-        ip = public_ip()
+        box = {}
+
+        def _lookup():
+            try:
+                box["ip"] = public_ip()
+            except Exception as exc:  # surfaced below
+                box["error"] = exc
+
+        worker = threading.Thread(target=_lookup, daemon=True,
+                                  name="real-ip-geo")
+        worker.start()
+        worker.join(timeout=_REAL_IP_TIMEOUT_S)
+        if worker.is_alive():
+            log.warning("[GEO] real-IP lookup timed out after %.0fs; "
+                        "falling back to stored timezone derivation",
+                        _REAL_IP_TIMEOUT_S)
+            return None
+        if "error" in box:
+            raise box["error"]
+        ip = box.get("ip")
         geo = lookup(ip) if ip else None
     except Exception as exc:
         log.warning("[GEO] real-IP geo lookup failed: %s", exc)

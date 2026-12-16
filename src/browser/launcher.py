@@ -420,6 +420,215 @@ def _prefetch_geoip_background() -> bool:
 _real_ip_cache = {"at": 0.0, "value": (None, None)}
 _REAL_IP_TTL_S = 300.0
 
+#: Explicit Playwright launch timeout (ms). Without it the launch
+#: inherits Playwright's implicit 180s default, so a wedged launch
+#: hangs the profile (and Stop) for three minutes before failing.
+#: 90s is generous for a slow Windows first launch with session
+#: restore, and is logged on every launch.
+LAUNCH_TIMEOUT_MS = 90_000
+
+#: Bound for the exit-IP lookup on the launch path. Camoufox's
+#: ``public_ip`` tries 6 URLs x 5s (~30s, through a dead proxy
+#: worse); launch must never stall that long on geo derivation.
+GEOIP_LOOKUP_TIMEOUT_S = 8.0
+
+
+def _bounded_public_ip(proxy_str=None,
+                       timeout=GEOIP_LOOKUP_TIMEOUT_S) -> str:
+    """``camoufox.ip.public_ip`` with a hard launch-path bound.
+
+    Runs in a daemon thread (a late result still fills Camoufox's
+    TTL cache); raises TimeoutError past ``timeout`` seconds.
+    """
+    import threading
+    from camoufox.ip import public_ip
+    box = {}
+
+    def _lookup():
+        try:
+            box["ip"] = public_ip(proxy_str) if proxy_str \
+                else public_ip()
+        except Exception as exc:  # re-raised on the caller thread
+            box["error"] = exc
+
+    worker = threading.Thread(target=_lookup, daemon=True,
+                              name="geoip-public-ip")
+    worker.start()
+    worker.join(timeout=timeout)
+    if worker.is_alive():
+        raise TimeoutError(
+            "public_ip lookup exceeded %.0fs" % timeout)
+    if "error" in box:
+        raise box["error"]
+    return box["ip"]
+
+
+def _languages_for_locale(persona, locale) -> list:
+    """Accept-Language list for the PRESENTED ``locale``.
+
+    Single source: the header/navigator.languages list is derived
+    from the exact locale the browser will present (exit-derived,
+    custom, or stored fallback), never re-derived from the stored
+    timezone. An explicit persona list is honoured only when its
+    head already is that locale (derive_languages drops stale).
+    """
+    from src.fingerprint.client_hints import derive_languages
+    merged = dict(persona or {}, locale=locale,
+                  language_mode="custom")
+    explicit = merged.get("languages")
+    # Ip mode: an explicit list written for another language is
+    # stale vs the exit locale -- drop it whole instead of
+    # rebasing its tail behind the exit language. (Custom mode
+    # keeps derive_languages' intentional-fallback rebase.)
+    if explicit and str((persona or {}).get("language_mode")
+                        or "ip").lower() == "ip" \
+            and str(explicit[0]).strip() != locale:
+        merged.pop("languages", None)
+    return derive_languages(merged)
+
+
+def _locale_country(locale):
+    parts = str(locale or "").replace("_", "-").split("-")
+    for part in reversed(parts):
+        if len(part) == 2 and part.isalpha():
+            return part.upper()
+    return None
+
+
+def _coherent_stored_geo(persona):
+    """(locale, timezone) from the stored persona, mutually coherent.
+
+    Effective-persona derivation first (ip mode: locale from the
+    stored timezone's country); a missing side is derived from
+    the other (locale country -> primary timezone), so the
+    fallback pair never splits locale from timezone and never
+    silently becomes en-US + host timezone.
+    """
+    locale = timezone = None
+    try:
+        from src.fingerprint.effective import (
+            resolve_effective_persona)
+        eff = resolve_effective_persona(persona)
+        locale, timezone = eff.get("locale"), eff.get("timezone")
+    except Exception:
+        pass
+    locale = locale or (persona or {}).get("locale")
+    timezone = timezone or (persona or {}).get("timezone")
+    if not locale and timezone:
+        try:
+            from src.proxy.geosync import (
+                country_from_timezone, suggest_locale)
+            locale = suggest_locale(country_from_timezone(timezone))
+        except Exception:
+            pass
+    locale = locale or "en-US"
+    if not timezone:
+        try:
+            from src.proxy.geosync import suggest_timezone
+            timezone = suggest_timezone(_locale_country(locale))
+        except Exception:
+            pass
+    return locale, timezone
+
+
+def _finalize_geoip_kwargs(persona, kwargs, lookup=None) -> dict:
+    """Resolve ``geoip=True`` ourselves, bounded, before launch.
+
+    Passing geoip=True through let Camoufox call ``public_ip``
+    unbounded (6 URLs x 5s) inside the launch, and on failure it
+    silently continued with NO locale/timezone spoofing -- the
+    browser presented en-US + the host timezone while our
+    Accept-Language pref said something else entirely (the
+    fr/en-US split). Here the exit IP is resolved through the
+    launch proxy (the relay, when relayed) with a hard bound:
+
+    * success: ``geoip=<exit ip>`` (Camoufox then only reads its
+      local MMDB), and locale/timezone/Accept-Language are all
+      set explicitly from that same exit geo;
+    * failure/timeout: ``geoip=False`` and locale/timezone/
+      Accept-Language come coherently from the stored persona,
+      with a loud log + ``_geoip_warning`` -- never en-US/host.
+
+    Custom language/timezone choices are never overridden; a
+    ``real`` timezone stays unset (host zone by design).
+    ``lookup`` is injectable for tests: ``lookup(proxy_str) -> ip``.
+    """
+    if kwargs.get("geoip") is not True:
+        return kwargs
+    from src.fingerprint.effective import language_mode, timezone_mode
+    lang_mode = language_mode(persona)
+    tz_mode = timezone_mode(persona)
+    name = (persona or {}).get("name", "?")
+    proxy = kwargs.get("proxy") or {}
+    proxy_str = None
+    if proxy.get("server"):
+        try:
+            from camoufox.ip import Proxy
+            proxy_str = Proxy(**proxy).as_string()
+        except Exception:
+            proxy_str = proxy["server"]
+    geo_locale = geo_tz = None
+    try:
+        ip = lookup(proxy_str) if lookup is not None else \
+            _bounded_public_ip(proxy_str)
+        from camoufox.geolocation import get_geolocation
+        geo = get_geolocation(ip)
+        loc = geo.locale
+        if loc and loc.language and loc.region:
+            geo_locale = "%s-%s" % (loc.language, loc.region)
+        geo_tz = geo.timezone or None
+    except Exception as exc:
+        stored_locale, stored_tz = _coherent_stored_geo(persona)
+        kwargs["geoip"] = False
+        if "locale" not in kwargs:
+            kwargs["locale"] = stored_locale
+        if tz_mode != "real" and "timezone_id" not in kwargs \
+                and stored_tz:
+            kwargs["timezone_id"] = stored_tz
+        warning = ("GeoIP exit lookup failed (%s): presenting "
+                   "stored locale/timezone (%s / %s), which may "
+                   "not match the proxy exit"
+                   % (exc, kwargs.get("locale"),
+                      kwargs.get("timezone_id")))
+        persona["_geoip_warning"] = warning
+        print("[GEOIP] WARNING profile '%s': %s" % (name, warning),
+              flush=True)
+    else:
+        kwargs["geoip"] = ip
+        filled_from_stored = []
+        if "locale" not in kwargs:
+            if geo_locale:
+                kwargs["locale"] = geo_locale
+            else:
+                kwargs["locale"] = _coherent_stored_geo(persona)[0]
+                filled_from_stored.append("locale")
+        if tz_mode != "real" and "timezone_id" not in kwargs:
+            if geo_tz:
+                kwargs["timezone_id"] = geo_tz
+            else:
+                stored_tz = _coherent_stored_geo(persona)[1]
+                if stored_tz:
+                    kwargs["timezone_id"] = stored_tz
+                    filled_from_stored.append("timezone")
+        print("[GEOIP] profile '%s': exit ip=%s locale=%s tz=%s"
+              % (name, ip, kwargs.get("locale"),
+                 kwargs.get("timezone_id")), flush=True)
+        if filled_from_stored:
+            warning = ("GeoIP database had no %s for exit %s: "
+                       "presenting stored value, which may not "
+                       "match the exit"
+                       % ("/".join(filled_from_stored), ip))
+            persona["_geoip_warning"] = warning
+            print("[GEOIP] WARNING profile '%s': %s"
+                  % (name, warning), flush=True)
+    # Accept-Language from the final presented locale, always.
+    locale = kwargs.get("locale")
+    if locale:
+        kwargs.setdefault("firefox_user_prefs", {})[
+            "intl.accept_languages"] = ",".join(
+                _languages_for_locale(persona, locale))
+    return kwargs
+
 
 def _detect_from_real_ip() -> tuple:
     """Detect (locale, timezone_id) from the real (no-proxy) IP via GeoIP.
@@ -435,29 +644,16 @@ def _detect_from_real_ip() -> tuple:
             and _real_ip_cache["value"] != (None, None):
         return _real_ip_cache["value"]
     try:
-        from camoufox.ip import public_ip
         from camoufox.geolocation import get_geolocation
         # F14: bounded — public_ip tries 6 URLs x 5s; never block
-        # the owner thread ~30s on a dead network. The lookup runs
-        # in a daemon thread; a timeout launches with derived
-        # values and the late result fills the TTL cache.
-        box = {}
-        def _lookup():
-            try:
-                box["ip"] = public_ip()
-            except Exception as exc:
-                box["error"] = exc
-        import threading
-        worker = threading.Thread(target=_lookup, daemon=True,
-                                  name="real-ip-lookup")
-        worker.start()
-        worker.join(timeout=8.0)
-        if worker.is_alive() or "ip" not in box:
+        # the owner thread ~30s on a dead network.
+        try:
+            ip = _bounded_public_ip()
+        except Exception:
             print("[LAUNCH] real-IP lookup timed out/failed; "
-                  "launching with derived locale/timezone",
+                  "launching with stored locale/timezone",
                   flush=True)
             return None, None
-        ip = box["ip"]
         geo = get_geolocation(ip)
         loc = geo.locale
         locale = None
@@ -507,6 +703,8 @@ def build_launch_kwargs(persona: dict, headless: bool = False,
     kwargs = {
         "headless": headless,
         "os": [_map_os(persona["os"])],
+        # Explicit bound instead of Playwright's implicit 180s.
+        "timeout": LAUNCH_TIMEOUT_MS,
     }
     # Pinned identity (plan #1): same device every launch. Geo fields
     # are stripped from the pin, so geoip/locale/timezone below stay
@@ -554,16 +752,22 @@ def build_launch_kwargs(persona: dict, headless: bool = False,
     # "Based on IP" with no proxy: detect once from the REAL IP so stale
     # saved values can't survive (they caused IP/locale mismatches).
     real_locale = real_tz = None
+    real_ip_failed = False
     if not proxy and geoip_possible and (
             language_mode == "ip" or timezone_mode == "ip"):
         real_locale, real_tz = _detect_from_real_ip()
+        # Total failure: do NOT defer to a second unbounded-ish
+        # Camoufox geoip attempt that silently lands on en-US +
+        # host timezone. Fall back to the stored persona below,
+        # coherently and loudly.
+        real_ip_failed = real_locale is None and real_tz is None
     if language_mode == "custom" and locale:
         kwargs["locale"] = locale
     elif language_mode == "ip" and real_locale:
         kwargs["locale"] = real_locale
-    elif language_mode == "ip" and geoip_possible:
-        # Proxy geoip, or real-IP detection failed -> leave unset so
-        # Camoufox derives it from the exit IP.
+    elif language_mode == "ip" and geoip_possible \
+            and not real_ip_failed:
+        # Proxy geoip derives it from the exit IP at finalize.
         pass
     elif not geoip_active:
         # No geoip possible (package/DB missing): effective-derived
@@ -588,9 +792,9 @@ def build_launch_kwargs(persona: dict, headless: bool = False,
         pass  # don't spoof: leave unset -> real system timezone
     elif timezone_mode == "ip" and real_tz:
         kwargs["timezone_id"] = real_tz
-    elif timezone_mode == "ip" and geoip_possible:
-        # Proxy geoip, or real-IP detection failed -> leave unset,
-        # Camoufox derives it.
+    elif timezone_mode == "ip" and geoip_possible \
+            and not real_ip_failed:
+        # Proxy geoip derives it from the exit IP at finalize.
         pass
     elif not geoip_active and timezone:
         kwargs["timezone_id"] = timezone
@@ -633,7 +837,7 @@ def build_launch_kwargs(persona: dict, headless: bool = False,
         if str(persona.get("location_perm") or "ask").lower() == "allow":
             kwargs["permissions"] = ["geolocation"]
     elif loc_mode == "ip" and geo and not proxy \
-            and not geoip_possible:
+            and (not geoip_possible or real_ip_failed):
         # No geoip possible: stored coordinates are the only
         # location available; present them rather than nothing.
         kwargs["geoip"] = False
@@ -657,12 +861,45 @@ def build_launch_kwargs(persona: dict, headless: bool = False,
                 persona["_geoip_warning"] = (
                     "geoip unavailable (maxminddb missing): locale/"
                     "timezone may not match the proxy exit")
-    elif (language_mode, timezone_mode).count("ip") and geoip_possible:
-        # "Based on IP" with no proxy: derive locale/timezone from the
-        # REAL IP via Camoufox geoip (public_ip lookup is non-fatal since
-        # the vendored patch — launch continues if it fails).
+    elif (language_mode, timezone_mode).count("ip") \
+            and geoip_possible and not real_ip_failed:
+        # "Based on IP" with no proxy: real-IP detection already
+        # pinned locale/timezone above; geoip (finalized bounded
+        # at launch) supplies geolocation from the same exit.
         kwargs["geoip"] = True
     # else: neither proxy nor geolocation -> leave geoip unset entirely
+
+    if kwargs.get("geoip") is not True:
+        # No exit derivation will run: locale/timezone must both
+        # be explicit and coherent, or the browser silently
+        # presents en-US + the HOST timezone. Fill any missing
+        # side from the stored persona (derived from the other
+        # side when needed) and say so loudly. A "real" timezone
+        # is the one deliberate host-zone exception.
+        filled = []
+        if "locale" not in kwargs:
+            kwargs["locale"] = _coherent_stored_geo(persona)[0]
+            filled.append("locale=%s" % kwargs["locale"])
+        if timezone_mode != "real" and "timezone_id" not in kwargs:
+            stored_tz = _coherent_stored_geo(persona)[1]
+            if stored_tz:
+                kwargs["timezone_id"] = stored_tz
+                filled.append("timezone=%s" % stored_tz)
+        if real_ip_failed:
+            warning = ("real-IP GeoIP lookup failed: presenting "
+                       "stored locale/timezone (%s / %s)"
+                       % (kwargs.get("locale"),
+                          kwargs.get("timezone_id")))
+            persona["_geoip_warning"] = warning
+            print("[GEOIP] WARNING profile '%s': %s"
+                  % (name, warning), flush=True)
+        elif filled:
+            warning = ("no GeoIP derivation: presenting stored "
+                       "persona %s (not en-US/host timezone)"
+                       % ", ".join(filled))
+            persona.setdefault("_geoip_warning", warning)
+            print("[GEOIP] WARNING profile '%s': %s"
+                  % (name, warning), flush=True)
 
     kwargs.update(_build_proxy_kwargs(proxy))
     # WebRTC policy from the persona's webrtc_mode (default "proxy":
@@ -736,20 +973,28 @@ def build_launch_kwargs(persona: dict, headless: bool = False,
     # host despite the pin; the config value is authoritative).
     kwargs["firefox_user_prefs"].setdefault("dom.w3c_touch_events.enabled", 0)
     kwargs["config"] = {"navigator.maxTouchPoints": 0}
-    # Lane3 wiring: DNT pref mirrors the persona toggle (pin heal
-    # already presents navigator.doNotTrack; the wire header must
-    # agree), and Accept-Language/navigator.languages expand to
-    # [locale, base, en-US, en] instead of a single-entry tell.
+    # DNT presents via Camoufox config (vendor turns it into the
+    # pref that drives navigator.doNotTrack, the worker getter
+    # and the DNT header together; it OVERWRITES a pref we set
+    # alone, and fpgen does not map the pin value). The pin is
+    # never written with DNT, so toggling it cannot churn the
+    # identity salt and redraw GPU/fonts/audio.
+    # Accept-Language derives from the PRESENTED locale only:
+    # when geoip will derive that locale from the exit IP, the
+    # pref is deferred to _finalize_geoip_kwargs instead of
+    # being guessed here from the stored timezone (fr exit +
+    # en-US header split).
     try:
-        from src.fingerprint.client_hints import (
-            derive_languages, parse_bool)
+        from src.fingerprint.client_hints import parse_bool
+        dnt = bool(parse_bool(persona.get("do_not_track")))
+        kwargs["config"]["navigator.doNotTrack"] = \
+            "1" if dnt else "unspecified"
         kwargs["firefox_user_prefs"][
-            "privacy.donottrackheader.enabled"] = bool(
-                parse_bool(persona.get("do_not_track")))
-        languages = derive_languages(persona)
-        if languages:
+            "privacy.donottrackheader.enabled"] = dnt
+        if kwargs.get("locale"):
             kwargs["firefox_user_prefs"][
-                "intl.accept_languages"] = ",".join(languages)
+                "intl.accept_languages"] = ",".join(
+                    _languages_for_locale(persona, kwargs["locale"]))
     except Exception:
         pass
     # Lane3 wiring: persona GPU edit applied via recorded pair.
@@ -1213,6 +1458,15 @@ def launch_profile(persona: dict, headless: bool = False) -> LaunchedProfile:
         local_proxy, relay = relay_for(persona["proxy"], dns_plan=plan)
         kwargs.update(_build_proxy_kwargs(local_proxy))
         print("[LAUNCH] proxy relayed via 127.0.0.1:%s" % relay.port)
+    # Bounded exit-geo resolution (through the relay when relayed)
+    # so locale/timezone/Accept-Language share one source and a
+    # GeoIP failure falls back to the stored persona loudly.
+    _finalize_geoip_kwargs(persona, kwargs)
+    print("[LAUNCH] profile='%s' launch_timeout=%dms geoip=%s "
+          "locale=%s timezone=%s"
+          % (_pname, kwargs.get("timeout", LAUNCH_TIMEOUT_MS),
+             kwargs.get("geoip"), kwargs.get("locale"),
+             kwargs.get("timezone_id")), flush=True)
     camoufox = Camoufox(**kwargs)
     try:
         browser = camoufox.__enter__()
@@ -1511,6 +1765,13 @@ def launch_profile_on(playwright, persona: dict, headless: bool = False) -> Shar
     if relay_needed(persona.get("proxy"), plan):
         local_proxy, relay = relay_for(persona["proxy"], dns_plan=plan)
         kwargs.update(_build_proxy_kwargs(local_proxy))
+    _finalize_geoip_kwargs(persona, kwargs)
+    print("[LAUNCH] profile='%s' launch_timeout=%dms geoip=%s "
+          "locale=%s timezone=%s"
+          % (persona.get("name", "?"),
+             kwargs.get("timeout", LAUNCH_TIMEOUT_MS),
+             kwargs.get("geoip"), kwargs.get("locale"),
+             kwargs.get("timezone_id")), flush=True)
     try:
         browser = NewBrowser(playwright, **kwargs)
     except Exception:

@@ -97,7 +97,10 @@ def _verdict_rank(verdict_row):
     if not verdict_row:
         return _RANK[None]
     if verdict_row.get("verdict") == "unstable" \
-            and verdict_row.get("reason") == "rotating_exit":
+            and verdict_row.get("reason") in ("rotating_exit",
+                                              "exit_unverified"):
+        # Tunnel proven (rotating exits, or neutral-probe ok with
+        # echo sites blocked): ranks above never-checked.
         return 1
     return _RANK.get(verdict_row.get("verdict"), 2)
 
@@ -369,6 +372,7 @@ class BulkProxyTools:
             except Exception:
                 direct = None
         successes, latencies, exits, last_error = 0, [], [], None
+        tunnel_successes = 0  # ok incl. neutral-probe (no exit IP)
         transparent = False
         attempts_run = 0
         for _ in range(attempts):
@@ -379,18 +383,19 @@ class BulkProxyTools:
                 result = {"ok": False, "error": str(exc)[:200]}
             if result.get("transparent_xff"):
                 transparent = True
-            if result.get("ok") and result.get("exit_ip"):
-                successes += 1
-                exits.append(str(result["exit_ip"]).split(",")[0].strip())
+            if result.get("ok"):
+                # Neutral-probe ok (exit_ip None): the tunnel is
+                # PROVEN, only the exit is unverified. It must
+                # never be counted as a dead/failed attempt.
+                tunnel_successes += 1
                 if result.get("latency_ms") is not None:
                     latencies.append(int(result["latency_ms"]))
+                if result.get("exit_ip"):
+                    successes += 1
+                    exits.append(
+                        str(result["exit_ip"]).split(",")[0].strip())
             else:
-                # Neutral-probe ok without exit_ip lands here:
-                # tunnel works but exit unverified, so it is not
-                # a bulk-verdict success; keep its note as reason.
-                last_error = (result.get("error")
-                              or result.get("note")
-                              or "check failed")
+                last_error = result.get("error") or "check failed"
             # M6 early exit: two successes with DIFFERENT exits
             # already decide unstable/rotating_exit whatever a
             # third attempt does; don't burn another probe.
@@ -408,6 +413,13 @@ class BulkProxyTools:
             verdict = "working"
         elif successes == attempts:
             verdict, reason = "unstable", "rotating_exit"
+        elif tunnel_successes == attempts:
+            # Every attempt tunnelled; echo sites blocked the
+            # exit IP (neutral probe). Working tunnel, exit/geo
+            # unverified — unstable, never failed/unreachable.
+            verdict, reason = "unstable", "exit_unverified"
+        elif tunnel_successes and not successes:
+            verdict, reason = "unstable", "exit_unverified"
         elif successes:
             verdict, reason = "unstable", _classify_reason(last_error)
         else:
@@ -419,6 +431,8 @@ class BulkProxyTools:
             "reason": reason,
             "attempts": attempts,
             "successes": successes,
+            "tunnel_successes": tunnel_successes,
+            "exit_verified": bool(exits),
             "latency_ms": (sorted(latencies)[len(latencies) // 2]
                            if latencies else None),
             "exit_ip": exits[-1] if exits else None,
@@ -1095,7 +1109,9 @@ def parse_proxy_lines(text, default_type="http"):
     """Parse pasted proxy lines into proxy dicts (invalid lines skipped).
 
     Reuses :meth:`ProxyManager.parse_proxy_line` (host:port,
-    host:port:user:pass, type://user:pass@host:port). Returns
+    host:port:user:pass, type://user:pass@host:port,
+    socks5:host:port). Scheme-less lines take ``default_type``
+    — a socks5 paste must not silently become http. Returns
     ``(proxies, invalid_count)``.
     """
     from src.proxy.manager import ProxyManager
@@ -1103,7 +1119,8 @@ def parse_proxy_lines(text, default_type="http"):
     for line in str(text or "").splitlines():
         if not line.strip() or line.strip().startswith("#"):
             continue
-        parsed = ProxyManager.parse_proxy_line(line)
+        parsed = ProxyManager.parse_proxy_line(
+            line, default_type=default_type)
         if parsed is None:
             invalid += 1
             continue

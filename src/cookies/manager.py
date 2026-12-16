@@ -1454,6 +1454,84 @@ def apply_storage_state(context, cookies, origins, engine_name="camoufox",
         [o for o in clean_origins
          if o["localStorage"] or o.get("indexedDB")])
 
+    # Lane5 rollback snapshot: every destructive step below
+    # (set_storage_state replace, clear_cookies) used to run with
+    # no way back — a mid-apply failure wiped the existing jar /
+    # origins and the fallback then failed on top of the empty
+    # state. Snapshot the current state FIRST; a clear import
+    # whose existing state cannot even be read is refused before
+    # anything is touched.
+    _snapshot = None
+    if clear or clean_origins:
+        if clear and profile_name and allow_navigation:
+            # Make the snapshot complete: Firefox reports only
+            # origins loaded this launch (L6-02), so materialise
+            # disk origins before snapshotting a clear import.
+            # If any cannot be materialised, refuse the clear —
+            # proceeding could wipe origins we cannot restore.
+            try:
+                _cands = (_firefox_profile_origins(profile_name)
+                          if engine_name == "camoufox"
+                          else _chromium_profile_origins(profile_name))
+                _known = {o["origin"] for o in
+                          _read_storage_state(context)["origins"]}
+                _todo = [o for o in _cands if o not in _known]
+                if len(_todo) > 500:
+                    raise RuntimeError(
+                        "too many stored origins to enumerate safely")
+                _att, _failed = _materialise_origins(
+                    context, _todo, allow_navigation=True)
+                if _failed:
+                    raise RuntimeError(
+                        "stored origins could not be enumerated: %s"
+                        % ", ".join(_failed[:5]))
+            except Exception as exc:
+                raise RuntimeError(
+                    "refusing clear import: existing storage could "
+                    "not be snapshotted for rollback (%s)" % exc)
+        try:
+            _snapshot = _read_storage_state(context)
+        except Exception:
+            _snapshot = None
+        if clear and _snapshot is None:
+            raise RuntimeError(
+                "refusing clear import: existing cookies could "
+                "not be read for rollback")
+
+    def _rollback():
+        """Restore the pre-import snapshot; True when restored."""
+        if _snapshot is None:
+            return False
+        if hasattr(context, "set_storage_state"):
+            try:
+                state, _made = _merge_state(
+                    _snapshot, [], [], engine_name)
+                context.set_storage_state(state)
+                return True
+            except Exception:
+                pass
+        # Cookie restore (known-good old cookies go back), then
+        # best-effort localStorage replay when navigation is
+        # allowed. IndexedDB cannot be replayed this way.
+        try:
+            context.clear_cookies()
+            old_entries, _made = _to_add_cookies(
+                _snapshot.get("cookies") or [], engine_name)
+            if old_entries:
+                context.add_cookies(old_entries)
+        except Exception:
+            return False
+        if allow_navigation:
+            try:
+                _replay_local_storage(
+                    context,
+                    [o for o in _snapshot.get("origins") or []
+                     if o.get("localStorage")])
+            except Exception:
+                pass
+        return True
+
+    _set_attempted = False
     if (clean_origins or clear) and hasattr(context, "set_storage_state"):
         try:
             current = {"cookies": [], "origins": []} if clear \
@@ -1487,6 +1565,7 @@ def apply_storage_state(context, cookies, origins, engine_name="camoufox",
                     current = _read_storage_state(context)
             state, made = _merge_state(current, clean_cookies,
                                        clean_origins, engine_name)
+            _set_attempted = True
             context.set_storage_state(state)
             counts["cookies_applied"] = sum(
                 1 for c in clean_cookies
@@ -1504,26 +1583,53 @@ def apply_storage_state(context, cookies, origins, engine_name="camoufox",
                 context, clean_cookies)
             return counts
         except Exception as exc:
+            if _set_attempted:
+                # The replacing write itself failed, possibly
+                # after wiping the old state: restore the
+                # snapshot before any fallback touches the jar.
+                # (Failures before the write leave state intact
+                # and must NOT trigger a replacing rollback —
+                # L6-02 partial-origin view.)
+                if not _rollback():
+                    raise RuntimeError(
+                        "cookie import failed (%s) and restoring "
+                        "the previous cookies/storage also failed"
+                        % exc)
+                counts["rollback_restored"] = True
             # Fall through to add_cookies + replay (never wipes
             # other origins); say why the replacing path was skipped.
             counts["origins_merge_note"] = (
                 "set_storage_state merge skipped (%s); applied via "
                 "add_cookies/origin-replay instead" % exc)
 
+    entries, made = _to_add_cookies(clean_cookies, engine_name)
     if clear:
+        # Add-then-swap: the new batch is applied (validated by
+        # the engine) BEFORE anything is cleared, so a rejected
+        # batch leaves the existing jar untouched. Then clear and
+        # re-add the known-good batch; any failure there rolls
+        # back to the snapshot instead of leaving an empty jar.
         try:
+            if entries:
+                context.add_cookies(entries)
             context.clear_cookies()
             counts["cleared"] = True
-        except Exception:
-            counts["cleared"] = False
+            if entries:
+                context.add_cookies(entries)
+        except Exception as exc:
+            if _rollback():
+                counts["rollback_restored"] = True
+            raise RuntimeError(
+                "clear cookie import failed; previous cookies %s"
+                % ("restored" if counts.get("rollback_restored")
+                   else "could not be restored")) from exc
         # No set_storage_state: localStorage/IndexedDB cannot be
         # cleared here — say so instead of reporting full success.
         counts["storage_cleared"] = False
         counts["clear_note"] = (
             "cookies cleared; localStorage/IndexedDB NOT cleared "
             "(set_storage_state unavailable on this context)")
-    entries, made = _to_add_cookies(clean_cookies, engine_name)
-    if entries:
+    elif entries:
         context.add_cookies(entries)
     counts["cookies_applied"] = len(entries)
     counts["session_cookies_made_persistent"] = made
@@ -1653,6 +1759,7 @@ def import_cookies(profile_name, path, clear=False, profile_manager=None,
               "cookies_invalid": state.get("invalid", 0)}
     for _k in ("cookies_verified", "cookies_dropped_expired",
                "cleared", "storage_cleared", "clear_note",
+               "rollback_restored",
                "origins_applied", "localstorage_items_applied",
                "indexeddb_origins_applied", "origins_merge_note",
                "session_cookies_made_persistent", "origins_skipped"):

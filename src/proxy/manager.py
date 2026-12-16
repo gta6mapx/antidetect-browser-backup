@@ -363,42 +363,110 @@ class ProxyManager:
         return result["ok"]
 
     @staticmethod
-    def parse_proxy_line(line: str) -> dict | None:
+    def parse_proxy_line(line: str, default_type: str = "http") \
+            -> dict | None:
         """Parse one proxy line into {host, port, type[, auth]}.
 
         Accepts: ``host:port``, ``type://host:port``,
-        ``host:port:user:pass`` (password may contain ``:``),
+        ``host:port:user:pass`` (password may contain ``:`` and
+        ``@``; username may be an email / percent-encoded),
         ``type://user:pass@host:port`` (auth percent-decoded,
-        password may contain ``:``), and IPv6 hosts bracketed or
-        bare in the ``host:port`` forms. ``https://`` stays
-        ``https`` (Phase 3 / B6: it used to silently downgrade to
-        plain ``http``). Returns None for blank/invalid lines.
+        password may contain ``:``), scheme-less type prefixes
+        (``socks5:host:port[:user:pass]``), and IPv6 hosts
+        bracketed or bare in the ``host:port`` forms.
+        ``https://`` stays ``https`` (Phase 3 / B6: it used to
+        silently downgrade to plain ``http``). A scheme-less line
+        takes ``default_type`` (never silently ``http`` when the
+        caller said socks5); an explicit scheme/prefix wins.
+        A percent-encoded username that decodes to contain ``:``
+        is refused (None) rather than silently split into a
+        different username/password pair downstream. Returns
+        None for blank/invalid lines.
         """
         from urllib.parse import unquote
         line = (line or "").strip()
         if not line or line.startswith("#"):
             return None
-        ptype = "http"
+        _aliases = {"socks4a": "socks4", "socks5h": "socks5"}
+        ptype = str(default_type or "http").strip().lower()
+        ptype = _aliases.get(ptype, ptype)
+        if ptype not in _PROXY_TYPES:
+            return None
         rest = line
         if "://" in line:
             scheme, rest = line.split("://", 1)
-            scheme = scheme.lower()
-            if scheme in ("http", "https"):
+            scheme = _aliases.get(scheme.lower(), scheme.lower())
+            if scheme in _PROXY_TYPES:
                 ptype = scheme
-            elif scheme in ("socks4", "socks4a"):
-                ptype = "socks4"
-            elif scheme in ("socks5", "socks5h"):
-                ptype = "socks5"
             else:
                 return None
+        else:
+            # Scheme-less type prefix: "socks5:host:port:user:pass"
+            # (a common provider paste). Only when what follows is
+            # itself host:port-shaped, so a host literally named
+            # e.g. "socks5" in "socks5:1080" still parses as host.
+            head, sep, tail = line.partition(":")
+            kind = _aliases.get(head.strip().lower(),
+                                head.strip().lower())
+            if sep and kind in _PROXY_TYPES and ":" in tail:
+                ptype, rest = kind, tail.strip()
+            else:
+                # "socks5 host:port" space-separated prefix.
+                word, sep2, tail2 = line.partition(" ")
+                kind2 = _aliases.get(word.strip().lower(),
+                                     word.strip().lower())
+                if sep2 and kind2 in _PROXY_TYPES and ":" in tail2:
+                    ptype, rest = kind2, tail2.strip()
+
+        def _colon_format(text):
+            """host:port:user:pass shape (vs user:pass@host:port).
+
+            The numeric second field is the tell: in
+            ``user:pass@host:port`` the second field carries the
+            ``@host`` and is never a bare port. Recognising the
+            colon form FIRST keeps ``@`` inside its password (or
+            an email username) from being mistaken for the
+            userinfo separator.
+            """
+            if text.startswith("["):
+                end = text.find("]")
+                if end < 0 or not text[end + 1:].startswith(":"):
+                    return False
+                tail = text[end + 2:].split(":")
+                return len(tail) >= 3 and tail[0].strip().isdigit()
+            parts = text.split(":")
+            return (len(parts) >= 4
+                    and parts[1].strip().isdigit()
+                    and "@" not in parts[0])
+
+        def _decode_user(user):
+            """Percent-decode a username; None if it would mangle.
+
+            ``user%40dom`` is ``user@dom``. ``user%3Aname``
+            decodes to a ``:`` the ``user:pass`` auth string
+            cannot represent — refuse instead of silently
+            shifting the password boundary.
+            """
+            if "%" in user:
+                user = unquote(user)
+            if ":" in user or any(ord(c) < 0x20 or ord(c) == 0x7F
+                                  for c in user):
+                return None
+            return user
+
         auth = ""
-        if "@" in rest:
+        if "@" in rest and not _colon_format(rest):
             auth, rest = rest.rsplit("@", 1)
             if ":" in auth:
                 user, _, pw = auth.partition(":")
-                auth = "%s:%s" % (unquote(user), unquote(pw))
+                user = _decode_user(user)
+                if user is None:
+                    return None
+                auth = "%s:%s" % (user, unquote(pw))
             else:
-                auth = unquote(auth)
+                auth = _decode_user(auth)
+                if auth is None:
+                    return None
         host = port_s = None
         if rest.startswith("["):
             # [IPv6]:port[:user:pass...]
@@ -409,17 +477,24 @@ class ProxyManager:
             tail = rest[end + 2:].split(":")
             port_s = tail[0]
             if len(tail) >= 3 and not auth:
-                auth = "%s:%s" % (tail[1], ":".join(tail[2:]))
+                user = _decode_user(tail[1])
+                if user is None:
+                    return None
+                auth = "%s:%s" % (user, ":".join(tail[2:]))
             elif len(tail) not in (1, 2) and not auth:
                 return None
             elif len(tail) == 2 and not auth:
                 return None
         else:
             parts = rest.split(":")
-            if len(parts) >= 4:  # host:port:user:pass:with:colons
+            if len(parts) >= 4 and not auth:
+                # host:port:user:pass:with:colons (auth already
+                # split off means a bare IPv6 host instead, below)
                 host, port_s = parts[0], parts[1]
-                if not auth:
-                    auth = "%s:%s" % (parts[2], ":".join(parts[3:]))
+                user = _decode_user(parts[2])
+                if user is None:
+                    return None
+                auth = "%s:%s" % (user, ":".join(parts[3:]))
             elif len(parts) == 2:
                 host, port_s = parts
             elif len(parts) > 2 and auth:
@@ -522,8 +597,11 @@ class ProxyManager:
         ``timeout`` is a TOTAL monotonic budget for the primary
         attempt incl. check-target fallback (lane5 MED-6: per-recv
         timeouts let a slow-drip target hold a check for 15x the
-        stated timeout); credential-free type auto-detect gets one
-        further equal budget, capped — never 3 unbounded attempts.
+        stated timeout). The HTTPS-443 leg, neutral probe and
+        credential-free type auto-detect share ONE further equal
+        budget under a hard cap: the whole check, TCP probe
+        included, never exceeds ~2x ``timeout`` (the legs used to
+        stack to 3-4x).
         Chunked replies are decoded. Type handling is exact (M9);
         auto-detect runs ONLY credential-free and https is never
         downgraded. Password-only auth is refused (MED-10).
@@ -562,15 +640,21 @@ class ProxyManager:
             budget = 10.0
         targets = ([(check_host, int(check_port or 80))]
                    if check_host else list(self._CHECK_TARGETS))
+        # Hard total cap: primary budget + ONE shared extra budget
+        # for TLS/neutral/auto-detect legs (see docstring).
+        hard_deadline = time.monotonic() + 2 * budget
 
         def _remaining(deadline):
             return deadline - time.monotonic()
 
         def _tcp_ok():
+            left = _remaining(hard_deadline)
+            if left <= 0.05:
+                return False
             try:
                 with socket.create_connection(
                         (host, port),
-                        timeout=max(0.2, min(2.0, budget))):
+                        timeout=min(2.0, budget, left)):
                     return True
             except Exception:
                 return False
@@ -777,6 +861,7 @@ class ProxyManager:
             plain_err = None    # first port-80 leg failure
             tls_err = None      # last HTTPS-443 echo failure
             neutral_err = None  # neutral probe failure
+            plain_tls_worthy = False  # a plain failure TLS may fix
 
             def _combined():
                 # Distinguish the legs in the final error: an
@@ -798,23 +883,27 @@ class ProxyManager:
                 msg += ")"
                 return (None, msg, last[2], last[3], last[4], None)
 
-            def _queue_tls():
-                nonlocal tls_tried, deadline
-                tls_tried = True
+            def _extend():
+                # One extra equal budget for the fallback legs,
+                # shared and hard-capped at 2x timeout total —
+                # TLS and neutral must not each add a budget.
+                nonlocal deadline
                 if extend_for_tls:
-                    # One extra equal budget for the TLS leg,
-                    # like credential-free auto-detect.
-                    deadline = max(deadline,
-                                   time.monotonic() + budget)
+                    deadline = min(
+                        hard_deadline,
+                        max(deadline, time.monotonic() + budget))
+
+            def _queue_tls():
+                nonlocal tls_tried
+                tls_tried = True
+                _extend()
                 return [(h, p, "tls")
                         for h, p in self._TLS_CHECK_TARGETS]
 
             def _queue_neutral():
-                nonlocal neutral_tried, deadline
+                nonlocal neutral_tried
                 neutral_tried = True
-                if extend_for_tls:
-                    deadline = max(deadline,
-                                   time.monotonic() + budget)
+                _extend()
                 h, p = self._NEUTRAL_PROBE
                 return [(h, p, "neutral")]
 
@@ -867,21 +956,27 @@ class ProxyManager:
                 # Provider ruleset/reset refusal (Decodo + IPRoyal
                 # 0x02, Dec 16): plain HTTP and IP-echo sites are
                 # refused while normal HTTPS browsing works.
+                # SOCKS 0x05 (general failure / connection refused
+                # BY THE PROXY for that target) is the same class:
+                # the port-80 target is refused, 443 may tunnel.
                 port_blocked = any(marker in err_text for marker in (
-                    "not allowed by ruleset", "0x02",
+                    "not allowed by ruleset", "0x02", "0x05",
                     "forcibly closed", "10054",
                     "connection reset", "reset by peer"))
                 if mode == "plain":
-                    if target_side:
-                        if not queue and status_code == 403 \
-                                and not tls_tried and not check_host:
-                            # Both port-80 targets 403: an HTTP
-                            # proxy ruleset refusing plain HTTP
-                            # looks exactly like this.
-                            queue = _queue_tls()
-                        continue
-                    if port_blocked and not tls_tried \
+                    if target_side or port_blocked:
+                        plain_tls_worthy = True
+                    if target_side and queue:
+                        continue  # next port-80 echo target
+                    if plain_tls_worthy and not tls_tried \
                             and not check_host:
+                        # Port-80 echo exhausted/refused (403,
+                        # 429, 502/5xx, unparseable 2xx, ruleset
+                        # or SOCKS 0x05): an HTTP proxy ruleset
+                        # refusing plain HTTP looks exactly like
+                        # this, while CONNECT+TLS may work. Auth
+                        # (407) already failed fast above; a
+                        # pinned check_host stays single-target.
                         queue = _queue_tls()
                         continue
                     break
@@ -930,8 +1025,10 @@ class ProxyManager:
                            transparent=transparent, note=note)
         primary = (err, head, elapsed)
         if not auth and ptype != "https" and _tcp_ok():
-            # Auto-detect shares ONE extra budget across all alts.
-            alt_deadline = time.monotonic() + budget
+            # Auto-detect shares the ONE extra budget (hard cap)
+            # across all alts; it does not add a third/fourth.
+            alt_deadline = min(hard_deadline,
+                               time.monotonic() + budget)
             for alt in ("http", "https", "socks5", "socks4"):
                 if alt == ptype or _remaining(alt_deadline) <= 0:
                     continue

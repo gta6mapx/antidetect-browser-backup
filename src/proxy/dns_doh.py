@@ -28,7 +28,10 @@ died NS_ERROR_NET_EMPTY_RESPONSE. Resolution now walks a chain
 Google LAST, the old Singapore-leak resolver: browsing alive and
 logged beats a dead profile), all still through the upstream
 proxy, still fail-closed if EVERY provider fails. A failed
-provider cools down 30s; per-attempt ~6s, total budget ~15s.
+provider cools down 30s; per-attempt ~6s capped by an equal
+share of the remaining ~15s total budget (hanging providers
+cannot starve Google last), primary retried first after
+cooldown via a single half-open probe (lane1).
 NXDOMAIN and private-only answers are authoritative (no
 fallback); REFUSED (Quad9 refuses French exits, court order)
 falls back like any provider failure.
@@ -155,6 +158,22 @@ class _NxDomainError(_AuthoritativeDnsError):
     pass
 
 
+class _NoDataError(_AuthoritativeDnsError):
+    """NOERROR with no A and no AAAA answer (lane1 #4): the name
+    exists but has no address records. Authoritative like
+    NXDOMAIN — walking the chain only cools down every healthy
+    provider for one address-less hostname."""
+
+
+class _ResponseMismatchError(OSError):
+    """Response does not match the query (wrong question name /
+    txid / answer owner outside the CNAME chain, lane1 #4).
+    Another provider may answer correctly, so fall back — but
+    this is a per-response fault, not provider ill-health, so
+    it must NOT put providers in cooldown (one bad hostname
+    would otherwise brick the next 30s for every host)."""
+
+
 def _provider_label(host):
     """Short provider name for log lines (never a visited host)."""
     h = str(host or "").lower()
@@ -175,6 +194,10 @@ def _doh_error_kind(exc):
     """Coarse failure kind for logs/status; no hostnames, no raw
     exception text (it can embed the visited hostname)."""
     if exc is None:
+        return "no_answer"
+    if isinstance(exc, _ResponseMismatchError):
+        return "response_mismatch"
+    if isinstance(exc, _NoDataError):
         return "no_answer"
     if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
         return "timeout"
@@ -567,7 +590,7 @@ def _parse_answers(data, qtype, txid=None, qname=None):
         raise OSError("DoH response too short")
     rtxid, flags, qd, an, _ns, _ar = struct.unpack(">HHHHHH", data[:12])
     if txid is not None and rtxid != txid:
-        raise OSError("DoH response txid mismatch")
+        raise _ResponseMismatchError("DoH response txid mismatch")
     if not flags & 0x8000:
         raise OSError("DoH response QR bit clear (not a response)")
     if flags & 0x0200:
@@ -594,10 +617,11 @@ def _parse_answers(data, qtype, txid=None, qname=None):
         if i == 0:
             question_name = name
             if qqtype != qtype or qqclass != 1:
-                raise OSError("DoH response question mismatch")
+                raise _ResponseMismatchError("DoH response question mismatch")
     expected = str(qname or question_name or "").lower().rstrip(".")
     if qname and question_name != expected:
-        raise OSError("DoH response question name mismatch")
+        raise _ResponseMismatchError(
+                "DoH response question name mismatch")
     # Owners allowed: qname plus every CNAME target chained from it.
     allowed = {expected}
     records = []
@@ -625,7 +649,8 @@ def _parse_answers(data, qtype, txid=None, qname=None):
         if rtype != qtype:
             continue
         if owner not in allowed:
-            raise OSError("DoH answer owner outside CNAME chain")
+            raise _ResponseMismatchError(
+                    "DoH answer owner outside CNAME chain")
         if rclass != 1 or rdlen != want_rdlen:
             raise OSError("DoH answer class/rdlen mismatch")
         ips.append(str(ipaddress.ip_address(rdata)))
@@ -753,7 +778,10 @@ async def _dial_upstream(proxy, host, port, timeout=10.0):
                     break
         else:
             raise OSError("unsupported upstream proxy type %r" % ptype)
-    except Exception:
+    except BaseException:
+        # BaseException: a cancelled dial (attempt budget /
+        # caller cancel) must close the half-open upstream
+        # connection too, not leak it (lane1 #2).
         try:
             writer.close()
         except Exception:
@@ -778,7 +806,13 @@ def _provider_state(label, url):
             "port": parts.port or (443 if scheme == "https" else 80),
             "path": parts.path or "/dns-query",
             "query": parts.query, "pool": [],
-            "cooldown_until": 0.0}
+            "cooldown_until": 0.0,
+            # lane1 #6 half-open probe: after a failure the
+            # provider needs one probe resolution before normal
+            # parallel traffic resumes; probe_claimed marks that
+            # probe in flight so concurrent resolutions use the
+            # fallback instead of stampeding the recovery.
+            "needs_probe": False, "probe_claimed": False}
 
 
 class DohResolver:
@@ -794,8 +828,11 @@ class DohResolver:
     (30s cooldown per failed provider, ~6s per attempt, ~15s
     total). Without ``chain`` the single ``doh_url`` is the whole
     chain (old behaviour, dev/test endpoints). The last provider
-    that worked is tried first while the primary cools down, so
-    a dead primary costs one failure, not one per hostname.
+    that worked is tried first ONLY while the primary cools
+    down; after cooldown the primary leads again (one probe
+    resolution first), so a dead primary costs one failure,
+    not one per hostname, and a recovered country pin is
+    never permanently displaced by a fallback.
     """
 
     def __init__(self, proxy, doh_url=None, timeout=_ATTEMPT_TIMEOUT_S,
@@ -830,22 +867,34 @@ class DohResolver:
         self._fail_logged = {}  # error kind -> last log time
         self._fallback_logged = {}  # (from,to) -> last log time
 
-    def _log_failure(self, exc, provider=None):
+    def _log_failure(self, exc, provider=None, tried=None,
+                     not_tried=None):
         """One clear console/log line per provider+error-kind,
         deduped. Fail-closed used to be silent: pages died with
         NS_ERROR_NET_EMPTY_RESPONSE and the console showed nothing
-        (Dec 16). Never logs the visited hostname."""
+        (Dec 16). Lane1 #3: the line names only providers that
+        were ACTUALLY tried (with error class) and lists the
+        rest as not_tried — the old line blamed order[-1]
+        (Google) even when the budget died before reaching it.
+        Never logs the visited hostname."""
         kind = _doh_error_kind(exc)
+        label = (provider or {}).get("label") \
+            or _provider_label(self._host)
+        tried_str = ",".join("%s:%s" % (lbl, k)
+                              for lbl, k in (tried or [])) \
+            or "%s:%s" % (label, kind)
+        not_tried_str = ",".join(not_tried or []) or "-"
+        key = (label, kind, tried_str)
         now = time.time()
-        if now - self._fail_logged.get(kind, 0) \
+        if now - self._fail_logged.get(key, 0) \
                 < _FAIL_LOG_INTERVAL_S:
             return
-        self._fail_logged[kind] = now
+        self._fail_logged[key] = now
         _log.warning("[DNS] DoH query failed provider=%s error=%s "
+                     "tried=%s not_tried=%s "
                      "(fail-closed: page connections will fail "
                      "until the proxy/DoH path recovers)",
-                     (provider or {}).get("label")
-                     or _provider_label(self._host), kind)
+                     label, kind, tried_str, not_tried_str)
 
     def _log_fallback(self, failed, exc, nxt):
         """Provider-switch lines (Dec 16 spec), deduped per
@@ -872,6 +921,14 @@ class DohResolver:
     def doh_hosts(self):
         """Every chain provider hostname (relay bypass check)."""
         return {p["host"] for p in self._providers if p["host"]}
+
+    @property
+    def doh_endpoints(self):
+        """Exact (host, port) DoH endpoints (relay bypass check,
+        lane1 #7: bypass is per-endpoint, never per-host on
+        arbitrary ports)."""
+        return {(str(p["host"]).lower().rstrip("."), int(p["port"]))
+                for p in self._providers if p["host"]}
 
     @property
     def dns_providers(self):
@@ -905,6 +962,10 @@ class DohResolver:
         cached = self._cache.get(key)
         if cached and cached[1] > now:
             return list(cached[0])
+        if cached:
+            self._cache.pop(key, None)  # expired: don't accumulate
+        if self._negative.get(key, 0) <= now:
+            self._negative.pop(key, None)
         if self._negative.get(key, 0) > now:
             raise OSError("DoH resolution failed for %s "
                           "(recent failure, negative cache)" % host)
@@ -921,63 +982,149 @@ class DohResolver:
         return list(await asyncio.shield(task))
 
     def _provider_order(self):
-        """Providers to try now: last-good first (a dead primary
-        must not cost a failure per hostname), then chain order,
-        skipping providers in cooldown. If ALL are cooling down,
-        try only the one whose cooldown expires soonest — one
-        bounded attempt beats bricking browsing for 30s."""
+        """(providers to try now, probe claims held by caller).
+
+        Lane1 #1: the primary (country pin) returns to FIRST
+        place once its cooldown expires — last-good only leads
+        while the primary is still cooling down, it must not
+        permanently win over a recovered primary. Lane1 #6:
+        a provider recovering from cooldown is half-open — the
+        first resolution claims the probe and concurrent
+        resolutions skip it while alternatives are ready, so
+        recovery is tested by one query, not a stampede. If
+        ALL are cooling down, try only the one whose cooldown
+        expires soonest — one bounded attempt beats bricking
+        browsing for 30s (sole option: no probe claim, there
+        is no alternative to divert to)."""
         now = time.monotonic()
-        ordered = []
-        if self._last_good is not None:
-            ordered.append(self._last_good)
-        ordered += [p for p in self._providers
-                    if p is not self._last_good]
+        primary = self._providers[0]
+        if self._last_good is not None \
+                and self._last_good is not primary \
+                and primary["cooldown_until"] > now:
+            ordered = [self._last_good] + [
+                p for p in self._providers
+                if p is not self._last_good]
+        else:
+            ordered = list(self._providers)
         ready = [p for p in ordered if p["cooldown_until"] <= now]
-        if ready:
-            return ready
-        return [min(ordered, key=lambda p: p["cooldown_until"])]
+        if not ready:
+            return [min(ordered,
+                        key=lambda p: p["cooldown_until"])], []
+        order, claimed = [], []
+        for provider in ready:
+            if provider["needs_probe"] \
+                    and provider["probe_claimed"] \
+                    and len(ready) > 1:
+                continue  # probe in flight; use alternatives
+            if provider["needs_probe"] \
+                    and not provider["probe_claimed"]:
+                provider["probe_claimed"] = True
+                claimed.append(provider)
+            order.append(provider)
+        if not order:
+            # Every ready provider is being probed by someone
+            # else; one bounded attempt on the last ready
+            # provider beats failing this host outright.
+            order = [ready[-1]]
+        return order, claimed
+
+    def _store_negative(self, host):
+        """Bounded negative cache (lane1 #5): fixed TTL, expired
+        entries purged, size hard-capped at _MAX_CACHE with
+        oldest-first eviction on EVERY insert path (the
+        authoritative path used to insert uncapped)."""
+        now = time.time()
+        for key in [k for k, exp in self._negative.items()
+                    if exp <= now]:
+            self._negative.pop(key, None)
+        self._negative.pop(host, None)
+        while len(self._negative) >= _MAX_CACHE:
+            self._negative.pop(next(iter(self._negative)))
+        self._negative[host] = now + _NEGATIVE_TTL_S
 
     async def _resolve_uncached(self, host):
         async with self._sem:
             deadline = time.monotonic() + self._total_budget
-            order = self._provider_order()
+            order, claimed = self._provider_order()
+            tried = []  # (provider, error-kind), actually tried
             last_exc = None
-            for index, provider in enumerate(order):
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                try:
-                    ips, ttl = await self._resolve_via(
-                        provider, host, remaining)
-                except _AuthoritativeDnsError as exc:
-                    # NXDOMAIN / private-only: authoritative, the
-                    # next provider would answer the same. No
-                    # fallback, no cooldown (provider is healthy).
+            last_provider = None
+            try:
+                for index, provider in enumerate(order):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    # Lane1 #3: reserve an equal share of the
+                    # remaining budget for every provider still
+                    # to come, so hanging early providers cannot
+                    # starve the later chain (incl. Google last)
+                    # out of the total budget. Fast failures hand
+                    # their unused share to the next provider.
+                    budget = min(self._timeout,
+                                 remaining / (len(order) - index))
+                    try:
+                        ips, ttl = await self._resolve_via(
+                            provider, host, budget)
+                    except _AuthoritativeDnsError as exc:
+                        # NXDOMAIN / NODATA / private-only:
+                        # authoritative, the next provider would
+                        # answer the same. No fallback, no
+                        # cooldown (provider is healthy).
+                        self._last_good = provider
+                        provider["needs_probe"] = False
+                        provider["cooldown_until"] = 0.0
+                        self._store_negative(host)
+                        raise OSError(
+                            "DoH resolution failed for %s: %s"
+                            % (host, exc)) from exc
+                    except _ResponseMismatchError as exc:
+                        # Lane1 #4: fall back, but no cooldown —
+                        # a wrong-hostname response must not
+                        # cool down every provider.
+                        tried.append((provider,
+                                      _doh_error_kind(exc)))
+                        last_exc, last_provider = exc, provider
+                        nxt = order[index + 1] \
+                            if index + 1 < len(order) else None
+                        if nxt is not None and \
+                                deadline - time.monotonic() > 0:
+                            self._log_fallback(provider, exc, nxt)
+                        continue
+                    except Exception as exc:
+                        tried.append((provider,
+                                      _doh_error_kind(exc)))
+                        last_exc, last_provider = exc, provider
+                        provider["cooldown_until"] = \
+                            time.monotonic() + self._cooldown
+                        provider["needs_probe"] = True
+                        nxt = order[index + 1] \
+                            if index + 1 < len(order) else None
+                        if nxt is not None and \
+                                deadline - time.monotonic() > 0:
+                            self._log_fallback(provider, exc, nxt)
+                        continue
                     self._last_good = provider
-                    self._negative[host] = \
-                        time.time() + _NEGATIVE_TTL_S
-                    raise OSError(
-                        "DoH resolution failed for %s: %s"
-                        % (host, exc)) from exc
-                except Exception as exc:
-                    last_exc = exc
-                    provider["cooldown_until"] = \
-                        time.monotonic() + self._cooldown
-                    nxt = order[index + 1] \
-                        if index + 1 < len(order) else None
-                    if nxt is not None:
-                        self._log_fallback(provider, exc, nxt)
-                    continue
-                self._last_good = provider
-                provider["cooldown_until"] = 0.0
-                self._store(host, ips, ttl)
-                return ips
-            self._negative[host] = time.time() + _NEGATIVE_TTL_S
-            if len(self._negative) > _MAX_CACHE:
-                self._negative.pop(next(iter(self._negative)))
-            self._log_failure(last_exc, order[-1] if order else None)
-            raise OSError("DoH resolution failed for %s: %s"
-                          % (host, last_exc or "no A/AAAA answer"))
+                    provider["needs_probe"] = False
+                    provider["cooldown_until"] = 0.0
+                    self._store(host, ips, ttl)
+                    return ips
+                self._store_negative(host)
+                tried_ids = {id(p) for p, _k in tried}
+                self._log_failure(
+                    last_exc, last_provider,
+                    tried=[(p["label"], k) for p, k in tried],
+                    not_tried=[p["label"]
+                               for p in self._providers
+                               if id(p) not in tried_ids])
+                raise OSError("DoH resolution failed for %s: %s"
+                              % (host, last_exc
+                                 or "no A/AAAA answer"))
+            finally:
+                # Release half-open probe claims on every path
+                # (success, failure, authoritative, cancel) so
+                # a claim can never wedge a provider shut.
+                for provider in claimed:
+                    provider["probe_claimed"] = False
 
     async def _resolve_via(self, provider, host, budget):
         """One provider attempt: race A/AAAA (LOW-15), A preferred.
@@ -986,11 +1133,14 @@ class DohResolver:
         failure (caller falls back)."""
         token = _current_provider.set(provider)
         try:
-            attempt = max(0.1, min(self._timeout, budget))
+            attempt = min(self._timeout, budget)
+            if attempt <= 0:
+                raise asyncio.TimeoutError(
+                    "DoH attempt budget exhausted")
             tasks = {qtype: asyncio.ensure_future(asyncio.wait_for(
                 self._query(host, qtype), attempt))
                 for qtype in (1, 28)}
-            results, errors = {}, {}
+            results, errors, nodata = {}, {}, set()
             pending = set(tasks.values())
             try:
                 while pending:
@@ -1013,6 +1163,8 @@ class DohResolver:
                                 errors[qtype] = _AuthoritativeDnsError(
                                     "only private/reserved answers "
                                     "(rebinding blocked)")
+                            else:
+                                nodata.add(qtype)  # NOERROR, empty
                         except Exception as exc:
                             errors[qtype] = exc
                     if 1 in results:
@@ -1021,6 +1173,13 @@ class DohResolver:
                 for task in tasks.values():
                     if not task.done():
                         task.cancel()
+                # Lane1 #2: AWAIT the cancelled queries so their
+                # connections are actually closed/released before
+                # returning — fire-and-forget cancel left pooled
+                # and in-flight connections to die whenever the
+                # loop got around to it (or never, on shutdown).
+                await asyncio.gather(*tasks.values(),
+                                     return_exceptions=True)
             for qtype in (1, 28):
                 if qtype in results:
                     return results[qtype]
@@ -1031,6 +1190,14 @@ class DohResolver:
                 if isinstance(errors.get(qtype),
                               _AuthoritativeDnsError):
                     raise errors[qtype]
+            for qtype in (1, 28):
+                if isinstance(errors.get(qtype),
+                              _ResponseMismatchError):
+                    raise errors[qtype]
+            if nodata == {1, 28}:
+                # Lane1 #4: both qtypes NOERROR-empty is an
+                # authoritative NODATA, not provider failure.
+                raise _NoDataError("no A/AAAA answer (NODATA)")
             raise errors.get(1) or errors.get(28) or OSError(
                 "no A/AAAA answer")
         finally:
@@ -1070,7 +1237,9 @@ class DohResolver:
                     self._timeout)
                 writer._transport = new_transport
                 reader._transport = new_transport
-        except Exception:
+        except BaseException:
+            # Cancelled TLS handshake must not leak the dialed
+            # upstream connection (lane1 #2).
             try:
                 writer.close()
             except Exception:
@@ -1080,10 +1249,20 @@ class DohResolver:
 
     async def _release(self, provider, reader, writer, reusable):
         if reusable and not writer.is_closing():
-            async with self._pool_lock:
-                if len(provider["pool"]) < _MAX_POOL:
-                    provider["pool"].append((reader, writer))
-                    return
+            try:
+                async with self._pool_lock:
+                    if len(provider["pool"]) < _MAX_POOL:
+                        provider["pool"].append((reader, writer))
+                        return
+            except BaseException:
+                # Cancelled while waiting for the pool lock:
+                # close rather than leak a connection that is
+                # neither pooled nor closed (lane1 #2).
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+                raise
         try:
             writer.close()
         except Exception:
@@ -1101,6 +1280,7 @@ class DohResolver:
         # out dead (provider closed idle keep-alive).
         for attempt in (0, 1):
             reader, writer, pooled = await self._acquire(provider)
+            reusable = False
             try:
                 request = (
                     "GET %s HTTP/1.1\r\nHost: %s\r\n"
@@ -1110,14 +1290,36 @@ class DohResolver:
                 writer.write(request)
                 await writer.drain()
                 body, reusable = await self._read_response(reader)
-            except Exception as exc:
-                await self._release(provider, reader, writer, False)
+                # Parse BEFORE pooling: a mismatched/malformed
+                # body means this connection's byte stream can
+                # no longer be trusted for the next query.
+                result = _parse_answers(body, qtype, txid=txid,
+                                        qname=host)
+            except _AuthoritativeDnsError:
+                # NXDOMAIN/NODATA body was fully read; the
+                # keep-alive connection stays usable.
+                await self._release(provider, reader, writer,
+                                    reusable)
+                raise
+            except BaseException as exc:
+                # Lane1 #2: CancelledError is BaseException —
+                # the old `except Exception` leaked the pooled/
+                # in-flight connection on every cancellation.
+                # Close synchronously; awaiting a release here
+                # could itself be cancelled and re-leak.
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
                 last_exc = exc
-                if pooled and attempt == 0:
+                if pooled and attempt == 0 and not isinstance(
+                        exc, _ResponseMismatchError):
                     continue
                 raise
             await self._release(provider, reader, writer, reusable)
-            return _parse_answers(body, qtype, txid=txid, qname=host)
+            return result
         raise OSError("DoH query failed: %s" % last_exc)
 
     async def _read_response(self, reader):

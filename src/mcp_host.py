@@ -83,10 +83,28 @@ class _BearerGuardMiddleware:
             except Exception:
                 record = None
         if record is None:
+            # Same failure throttle as /api/v1 (lane6), shared
+            # counters: in the dashboard app the Bearer-bypass
+            # middleware answers invalid keys before this guard runs,
+            # so this only bites when the MCP app is mounted alone.
+            # Verify-first above means a valid key is never throttled.
+            status = 401
+            if auth.lower().startswith("bearer "):
+                try:
+                    from src import api as _api_pkg
+                    client = scope.get("client") or ("?",)
+                    if _api_pkg._bearer_throttled(client[0]):
+                        status = 429
+                    else:
+                        _api_pkg._bearer_failed(client[0])
+                except Exception:
+                    status = 401
             resp = JSONResponse(
-                {"error": "invalid or missing API key "
+                {"error": "too many invalid API key attempts; "
+                          "retry in 60s" if status == 429 else
+                          "invalid or missing API key "
                           "(Authorization: Bearer <key>)"},
-                status_code=401)
+                status_code=status)
             await resp(scope, receive, send)
             return
         token = _current_key.set(record)
@@ -125,20 +143,34 @@ async def _run(scope: str, fn, *args):
     try:
         result = await anyio.to_thread.run_sync(lambda: fn(*args))
     except HTTPException as exc:
-        raise RuntimeError(str(exc.detail)) from exc
+        # Redact credential-shaped text a downstream message may
+        # carry; never echo a submitted secret back (lane6).
+        raise RuntimeError(
+            _v1.redact_error_text(exc.detail)) from None
     except ValidationError as exc:
         # Field/msg only — never echo submitted input (cookie
         # values rode the raw ValidationError, lane1).
-        parts = ["%s: %s" % (".".join(str(x) for x in e.get("loc", ())),
-                             e.get("msg", "invalid"))
-                 for e in exc.errors()]
         raise RuntimeError("invalid request: %s"
-                           % "; ".join(parts)) from None
+                           % _v1.safe_validation_text(exc)) from None
     return json.dumps(result, indent=1)
 
 
+def _make_body(model, **kwargs):
+    """Build a v1 request body, sanitising validation errors.
+
+    Tool functions construct bodies outside :func:`_run`; a raw
+    ValidationError there echoes ``input_value`` (proxy password,
+    typed text, storage items) into the MCP client transcript.
+    """
+    try:
+        return model(**kwargs)
+    except ValidationError as exc:
+        raise RuntimeError("invalid request: %s"
+                           % _v1.safe_validation_text(exc)) from None
+
+
 async def _drive(name: str, cmd: dict):
-    body = _v1.DriveCommandBody(**cmd)
+    body = _make_body(_v1.DriveCommandBody, **cmd)
     return await _run(_keys.SCOPE_DRIVE, _v1.v1_drive_cmd, name, body)
 
 
@@ -197,7 +229,7 @@ def build_mcp_server() -> FastMCP:
                              client_tag: str = "") -> str:
         """Create a new profile. proxy_name optionally attaches a saved
         proxy."""
-        body = _v1.ProfileCreateBody(
+        body = _make_body(_v1.ProfileCreateBody,
             name=name, os=os,
             proxy_name=proxy_name or None,
             client_tag=client_tag or None)
@@ -220,10 +252,7 @@ def build_mcp_server() -> FastMCP:
             raise RuntimeError("fields_json is not valid JSON: %s" % exc)
         if not isinstance(fields, dict):
             raise RuntimeError("fields_json must be a JSON object")
-        try:
-            body = _v1.ProfileEditBody(**fields)
-        except ValidationError as exc:
-            raise RuntimeError("invalid edit fields: %s" % exc)
+        body = _make_body(_v1.ProfileEditBody, **fields)
         return await _run(_keys.SCOPE_WRITE, _v1.v1_edit_profile,
                           name, body)
 
@@ -269,7 +298,7 @@ def build_mcp_server() -> FastMCP:
             proxy_names = json.loads(proxy_names_json or "[]")
         except ValueError as exc:
             raise RuntimeError("proxy_names_json is not valid JSON: %s" % exc)
-        body = _v1.BulkCreateBody(
+        body = _make_body(_v1.BulkCreateBody,
             pattern=pattern, count=count, os=os, engine=engine or None,
             client_tag=client_tag or None, proxy_names=proxy_names,
             proxy_mode=proxy_mode)
@@ -282,7 +311,7 @@ def build_mcp_server() -> FastMCP:
         """Clone a profile's configuration with a FRESH fingerprint
         identity. Cookies/startup tabs are never copied and the
         source proxy is not shared unless proxy_name is given."""
-        body = _v1.CloneBody(new_name=new_name,
+        body = _make_body(_v1.CloneBody, new_name=new_name,
                              proxy_name=proxy_name or None)
         return await _run(_keys.SCOPE_WRITE, _v1.v1_clone_profile,
                           name, body)
@@ -306,7 +335,7 @@ def build_mcp_server() -> FastMCP:
         except ValueError as exc:
             raise RuntimeError("profiles/proxy_names must be JSON lists: %s"
                                % exc)
-        body = _v1.SetProxiesBody(profiles=profiles,
+        body = _make_body(_v1.SetProxiesBody, profiles=profiles,
                                   proxy_names=proxy_names, mode=mode)
         return await _run(_keys.SCOPE_WRITE, _v1.v1_set_proxies, body)
 
@@ -351,7 +380,7 @@ def build_mcp_server() -> FastMCP:
         exists and never overwrites. The result is counts only (tabs /
         cookies / sites) — session values are never returned. Some
         sites may still ask the user to verify again afterwards."""
-        body = _v1.FullSessionImportBody(
+        body = _make_body(_v1.FullSessionImportBody,
             profile_id=profile_id or None,
             profile_no=profile_no or None)
         return await _run(_keys.SCOPE_WRITE,
@@ -606,7 +635,7 @@ def build_mcp_server() -> FastMCP:
         (fmt: cookie-editor|netscape|playwright). Returns the file name
         only — cookie values are credentials and never returned.
         Profile must be stopped."""
-        body = _v1.CookieExportBody(fmt=fmt)
+        body = _make_body(_v1.CookieExportBody, fmt=fmt)
         return await _run(_keys.SCOPE_WRITE, _v1.v1_cookie_export,
                           name, body)
 
@@ -622,16 +651,8 @@ def build_mcp_server() -> FastMCP:
             except ValueError as exc:
                 raise RuntimeError(
                     "cookies_json is not valid JSON: %s" % exc)
-        try:
-            body = _v1.CookieImportBody(cookies=cookies,
-                                        text=text or None,
-                                        clear=clear)
-        except ValidationError as exc:
-            parts = ["%s: %s" % (
-                ".".join(str(x) for x in e.get("loc", ())),
-                e.get("msg", "invalid")) for e in exc.errors()]
-            raise RuntimeError("invalid cookie import: %s"
-                               % "; ".join(parts)) from None
+        body = _make_body(_v1.CookieImportBody, cookies=cookies,
+                          text=text or None, clear=clear)
         return await _run(_keys.SCOPE_WRITE, _v1.v1_cookie_import,
                           name, body)
 
@@ -639,7 +660,7 @@ def build_mcp_server() -> FastMCP:
     async def warmup_run(name: str, scenario: str = "youtube") -> str:
         """Start a warm-up scenario (youtube|ecommerce|crypto|finance)
         for a stopped profile. Poll warmup_status."""
-        body = _v1.WarmupRunBody(scenario=scenario)
+        body = _make_body(_v1.WarmupRunBody, scenario=scenario)
         return await _run(_keys.SCOPE_DRIVE, _v1.v1_warmup_run, name, body)
 
     @tool("warmup_status")

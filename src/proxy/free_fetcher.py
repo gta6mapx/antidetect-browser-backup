@@ -110,6 +110,11 @@ def fetch_and_test(max_proxies=20, workers=10, timeout=5, checker=None,
     """
     import concurrent.futures
     candidates = fetch_free_proxies(max_per_source=100)[:MAX_CANDIDATES]
+    # Capture BEFORE defaulting: the transparency branch below
+    # used to test `checker is None` after this assignment, so
+    # on the real path it was dead code and the direct-IP leak
+    # filter never ran.
+    injected_checker = checker is not None
     if checker is None:
         from src.proxy.manager import ProxyManager
         manager = ProxyManager()
@@ -157,7 +162,10 @@ def fetch_and_test(max_proxies=20, workers=10, timeout=5, checker=None,
             transparency_checked = direct is not None
         except Exception:
             direct = None
-    elif checker is None:
+    elif not injected_checker:
+        # Real path: actually resolve the direct IP so a
+        # transparent/bypassed proxy (exit == direct) is dropped
+        # in check() above, not handed out as verified.
         direct = _direct_ip()
         transparency_checked = direct is not None
     verified = []

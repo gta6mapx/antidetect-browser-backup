@@ -237,7 +237,7 @@ def _clamp_window(pin):
 
 def _heal_pin_to_persona(pin, persona):
     """Align pin with persona edits (F3): screen, cores, colorDepth,
-    viewport, DPR, UA, DNT.
+    viewport, DPR, UA. (DNT excluded: see below.)
 
     GPU/fonts are NOT healed into the pin: fpgen.yml does not map
     pin gpu/allFonts to the presented identity (vendor samples GPU
@@ -294,13 +294,12 @@ def _heal_pin_to_persona(pin, persona):
             if isinstance(headers, dict) \
                     and isinstance(headers.get("user-agent"), list):
                 headers["user-agent"] = [ua]
-    try:
-        from src.fingerprint.client_hints import parse_bool
-        dnt = parse_bool(persona.get("do_not_track"))
-    except Exception:
-        dnt = bool(persona.get("do_not_track"))
-    pin.setdefault("navigator", {})["doNotTrack"] = \
-        "1" if dnt else "unspecified"
+    # DNT is deliberately NOT healed into the pin: fpgen.yml does
+    # not map navigator.doNotTrack (the launcher presents it via
+    # Camoufox config + pref), but the vendor identity salt hashes
+    # the WHOLE pin, so writing the toggle here redrew the sampled
+    # GPU/fonts/audio seed on a DNT flip. An existing pin value is
+    # frozen byte-identical; a pin without one stays without.
     _sanitize_plugins_fonts(pin)
     return _clamp_window(pin)
 
@@ -896,8 +895,27 @@ def regenerate_fingerprint_fields(persona: dict, profile_dir: str = None,
                     "width": screen["width"],
                     "height": max(400, screen["height"] - 86),
                 }
+    # Explicit languages must not go stale vs the regenerated
+    # locale: the stored list was written for the old language,
+    # and merging these fields would otherwise keep it verbatim
+    # (validator-incoherent, old language presented as fallback).
+    # A list already headed by the new locale is left untouched.
+    explicit = persona.get("languages")
+    if explicit and fields.get("locale") \
+            and str(explicit[0]).strip() != fields["locale"]:
+        from src.fingerprint.client_hints import derive_languages
+        fields["languages"] = derive_languages(
+            {"locale": fields["locale"], "language_mode": "custom"})
     # Belt-and-braces: regeneration never persists None identity.
     return {k: v for k, v in fields.items() if v is not None}
+
+
+def _persona_dnt(persona) -> bool:
+    try:
+        from src.fingerprint.client_hints import parse_bool
+        return bool(parse_bool((persona or {}).get("do_not_track")))
+    except Exception:
+        return bool((persona or {}).get("do_not_track"))
 
 
 def pin_health_expected(persona: dict, profile_dir: str) -> dict:
@@ -941,6 +959,8 @@ def pin_health_expected(persona: dict, profile_dir: str) -> dict:
         "languages": eff.get("languages"),
         "timezone": None if eff.get("_timezone_real")
                     else eff.get("timezone"),
-        "doNotTrack": "1" if display.get("do_not_track")
+        # DNT presents from the persona toggle (launcher config),
+        # never from the pin -- the pin value is frozen/inert.
+        "doNotTrack": "1" if _persona_dnt(persona)
                       else "unspecified",
     }
