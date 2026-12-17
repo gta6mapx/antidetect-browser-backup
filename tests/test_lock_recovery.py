@@ -211,8 +211,8 @@ def test_external_browser_death_stop_then_delete(gui, monkeypatch):
     assert _delete(srv, endpoints, "kill-p") == {"deleted": True}
 
 
-def test_relay_death_watchdog_close_releases_lock(gui, monkeypatch,
-                                                  capsys):
+def test_relay_death_watchdog_never_auto_closes(gui, monkeypatch,
+                                               capsys):
     srv, endpoints = gui
     monkeypatch.setattr(srv, "WATCH_POLL_TIMEOUT_S", 0.2)
     monkeypatch.setattr(srv, "WATCH_REPROBE_DELAY_S", 0.05)
@@ -231,12 +231,22 @@ def test_relay_death_watchdog_close_releases_lock(gui, monkeypatch,
                                 engine="patchright")
     endpoints[("POST", "/api/profiles/{name}/launch")](
         srv._v1_request(), "relay-p")
+    assert _wait_for(lambda: srv._v1_status("relay-p") == "running")
+    # Dec 17: relay death surfaces an error but NEVER auto-closes
+    # the user's browser (fail-closed behind the dead relay).
+    assert _wait_for(
+        lambda: bool(srv._running["relay-p"].get("error")),
+        timeout=15)
+    assert "relay confirmed dead" in capsys.readouterr().out
+    assert srv._v1_status("relay-p") == "running"
+    assert not launched.closed
+    # Manual stop still works and releases the lock.
+    endpoints[("POST", "/api/profiles/{name}/stop")](
+        srv._v1_request(), "relay-p")
     assert _wait_for(lambda: srv._v1_status("relay-p") == "stopped",
                      timeout=15)
     from src.profiles.locks import read_lock
     assert _wait_for(lambda: read_lock("relay-p") is None)
-    assert "[RELAY] watchdog closed profile 'relay-p'" \
-        in capsys.readouterr().out
     assert _delete(srv, endpoints, "relay-p") == {"deleted": True}
 
 

@@ -430,7 +430,7 @@ LAUNCH_TIMEOUT_MS = 90_000
 #: Bound for the exit-IP lookup on the launch path. Camoufox's
 #: ``public_ip`` tries 6 URLs x 5s (~30s, through a dead proxy
 #: worse); launch must never stall that long on geo derivation.
-GEOIP_LOOKUP_TIMEOUT_S = 8.0
+GEOIP_LOOKUP_TIMEOUT_S = 15.0
 
 
 def _bounded_public_ip(proxy_str=None,
@@ -579,22 +579,58 @@ def _finalize_geoip_kwargs(persona, kwargs, lookup=None) -> dict:
         geo_tz = geo.timezone or None
     except Exception as exc:
         stored_locale, stored_tz = _coherent_stored_geo(persona)
+        # Dec 17: lookup timeout on a slow DE proxy presented the
+        # stored en-IE/Europe/Dublin pair. Last VERIFIED exit geo
+        # (or the proxy's known country) wins over stored persona
+        # in ip modes; custom choices still win via kwargs below.
+        fallback_locale = fallback_tz = None
+        fallback_source = "stored"
+        if lang_mode == "ip" or tz_mode == "ip":
+            try:
+                from src.fingerprint.effective import (
+                    last_known_exit_geo)
+                known = last_known_exit_geo(persona) or {}
+            except Exception:
+                known = {}
+            country = str(known.get("country") or "").upper() \
+                or str((persona.get("proxy") or {})
+                       .get("country") or "").upper()
+            if len(country) == 2 and country.isalpha():
+                from src.proxy.geosync import (
+                    suggest_locale, suggest_timezone)
+                fallback_locale = suggest_locale(country) \
+                    or "en-%s" % country
+                fallback_tz = known.get("timezone") \
+                    or suggest_timezone(country)
+                fallback_source = "last-known exit" if known \
+                    else "proxy country"
         kwargs["geoip"] = False
         if "locale" not in kwargs:
-            kwargs["locale"] = stored_locale
-        if tz_mode != "real" and "timezone_id" not in kwargs \
-                and stored_tz:
-            kwargs["timezone_id"] = stored_tz
+            kwargs["locale"] = fallback_locale \
+                if lang_mode == "ip" and fallback_locale \
+                else stored_locale
+        if tz_mode != "real" and "timezone_id" not in kwargs:
+            tz_value = fallback_tz \
+                if tz_mode == "ip" and fallback_tz else stored_tz
+            if tz_value:
+                kwargs["timezone_id"] = tz_value
         warning = ("GeoIP exit lookup failed (%s): presenting "
-                   "stored locale/timezone (%s / %s), which may "
+                   "%s locale/timezone (%s / %s), which may "
                    "not match the proxy exit"
-                   % (exc, kwargs.get("locale"),
+                   % (exc, fallback_source, kwargs.get("locale"),
                       kwargs.get("timezone_id")))
         persona["_geoip_warning"] = warning
         print("[GEOIP] WARNING profile '%s': %s" % (name, warning),
               flush=True)
     else:
         kwargs["geoip"] = ip
+        try:
+            from src.fingerprint.effective import remember_exit_geo
+            remember_exit_geo(persona, {
+                "country": _locale_country(geo_locale),
+                "timezone": geo_tz, "exit_ip": ip})
+        except Exception:
+            pass
         filled_from_stored = []
         if "locale" not in kwargs:
             if geo_locale:
@@ -933,11 +969,15 @@ def build_launch_kwargs(persona: dict, headless: bool = False,
         # WORKAROUND: Since address bar search is broken in Camoufox binary,
         # set homepage to Google so users can search from there.
         "browser.startup.homepage": "https://www.google.com",
-        # 3 = restore previous session in ONE window. (Was 1 = homepage,
-        # which made Firefox open BOTH the homepage window AND the
-        # restored-session window = 2 windows per launch.) With 3, a
-        # fresh profile (no session) still opens the homepage above.
-        "browser.startup.page": 3,
+        # ONE window only (Dec 17: separate windows auto-opened).
+        # Native session restore (startup.page=3) reopened every
+        # window from the last session on top of the launch window,
+        # while tabs.json ALSO restored the same tabs. Tabs are
+        # restored by tabs.json into this single window instead;
+        # native restore stays off so windows never multiply.
+        "browser.startup.page": 1,
+        "browser.sessionstore.resume_from_crash": False,
+        "browser.sessionstore.resume_session_once": False,
     }
     kwargs["firefox_user_prefs"].update(webrtc_prefs)
     if persona.get("hardware_acceleration") is False:
@@ -1557,13 +1597,16 @@ def launch_profile(persona: dict, headless: bool = False) -> LaunchedProfile:
                     save_tabs(kwargs["user_data_dir"], merged)
             except Exception:
                 pass
-            for extra in existing[1:]:
+            # Dec 17: keep non-loopback restored pages OPEN. Closing
+            # them here and reopening from tabs.json made windows
+            # close/reopen by themselves; the tabs helper claims
+            # already-open pages by URL instead of duplicating.
+            for extra in list(existing[1:]):
                 try:
-                    # Also check extras for 127.0.0.1 before closing.
                     eu = extra.url or ""
-                    if "127.0.0.1" in eu:
+                    if "127.0.0.1" in eu or "localhost" in eu:
                         print("[LAUNCH] closing restored 127.0.0.1 tab: %s" % eu[:80])
-                    extra.close()
+                        extra.close()
                 except Exception:
                     pass
         else:
@@ -1809,9 +1852,12 @@ def launch_profile_on(playwright, persona: dict, headless: bool = False) -> Shar
                             + extra_urls)))
             except Exception:
                 pass
-            for extra in existing[1:]:
+            # Keep non-loopback restored pages (see main launch).
+            for extra in list(existing[1:]):
                 try:
-                    extra.close()
+                    eu = extra.url or ""
+                    if "127.0.0.1" in eu or "localhost" in eu:
+                        extra.close()
                 except Exception:
                     pass
         else:

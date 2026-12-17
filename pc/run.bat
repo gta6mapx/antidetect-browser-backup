@@ -88,7 +88,7 @@ echo.
 python -m src.gui.server
 set SERVER_RC=%ERRORLEVEL%
 if not "%SERVER_RC%"=="0" echo.
-if not "%SERVER_RC%"=="0" echo  Dashboard error ke sath band hua (code %SERVER_RC%). Upar wala error screenshot bhejo.
+echo  Dashboard band ho gaya (exit code %SERVER_RC%). Agar tum ne band nahi kiya to upar wala error screenshot bhejo.
 pause
 exit /b %SERVER_RC%
 

@@ -1342,8 +1342,10 @@ class RelayMonitor:
             self._relay, "_check_host", None)
         check_port = self._check_port or getattr(
             self._relay, "_check_port", None)
+        # Dec 17: 5s was too short on slow Decodo exits — probes
+        # timed out and a working proxy read "proxy dead".
         return _probe_upstream_proxy(
-            dict(proxy), check_host, check_port, timeout=5.0)
+            dict(proxy), check_host, check_port, timeout=10.0)
 
     def _check_upstream(self, now):
         if now - self._last_probe < self.probe_interval_s:
@@ -1362,17 +1364,19 @@ class RelayMonitor:
             self._upstream_failures = 0
         elif probe is False or relay_dead_verdict:
             self._upstream_failures += 1
-        # Two consecutive real-probe failures surface upstream
-        # death; one transient failure reads "proxy degraded",
-        # never a false green (H2).
-        dead = self._upstream_failures >= 2
+        # Three consecutive real-probe failures surface upstream
+        # death (Dec 17: two 5s timeouts false-flagged slow but
+        # working Decodo exits); fewer reads "proxy degraded",
+        # never a false green (H2). Probe failure never closes
+        # the browser or backend — status surface only.
+        dead = self._upstream_failures >= 3
         if dead and not self._upstream_dead:
             self._upstream_dead = True
             self._set_proxy_status(
                 "proxy dead",
-                "proxy upstream failed real through-proxy probes "
-                "(auth/exit dead); pages will fail until it "
-                "recovers (browser stays fail-closed, never direct)")
+                "proxy upstream not answering through-proxy "
+                "probes (slow or dead exit); retrying — browser "
+                "stays open and fail-closed, never direct")
             print("[RELAY] upstream dead for profile proxy %s; "
                   "surfaced as proxy_status='proxy dead'"
                   % (status.get("upstream"),), flush=True)
@@ -1385,10 +1389,11 @@ class RelayMonitor:
         elif not self._upstream_dead:
             if probe is True:
                 self._set_proxy_status("proxy OK", None)
-            elif self._upstream_failures == 1:
+            elif self._upstream_failures in (1, 2):
                 self._set_proxy_status(
                     "proxy degraded",
-                    "one through-proxy probe failed; confirming")
+                    "through-proxy probe failed; confirming "
+                    "(slow proxy? browser stays open)")
 
     def _record_traffic(self):
         try:
@@ -1400,8 +1405,12 @@ class RelayMonitor:
             pass
 
     def _on_relay_dead(self):
-        reason = ("proxy relay died; browser closed to avoid direct "
-                  "browsing (real IP leak protection)")
+        # Dec 17: never auto-close the user's browser. The browser
+        # proxy points at the dead loopback relay, so connections
+        # fail closed (no direct browsing, no real-IP leak) while
+        # the window stays for the user to stop/relaunch himself.
+        reason = ("proxy relay died; browsing is blocked "
+                  "(fail-closed), browser left open")
         try:
             self._launched.relay_dead_reason = reason
         except Exception:
@@ -1409,32 +1418,8 @@ class RelayMonitor:
         self._set_proxy_status("proxy dead", reason)
         self._record_traffic()
         print("[RELAY] monitor: relay confirmed dead %s "
-              "(fail-closed)" % (self._relay.death_state(),),
-              flush=True)
-        if getattr(self._launched, "_owner_watchdog", False):
-            # GUI/drive owner loop closes on its own thread and
-            # surfaces the reason in dashboard status.
-            return
-        tree = self._capture_tree()
-        if tree is not None and not tree.uncertain:
-            try:
-                # Descendants only: killing the driver root wedges
-                # owner close() (experiment-proven); browser death
-                # is the fail-closed act, driver teardown stays
-                # with the owner.
-                tree.finish_descendants(grace_s=2.0)
-                return
-            except Exception as exc:
-                print("[RELAY] monitor: tree finish unconfirmed: %s"
-                      % exc, flush=True)
-        # Uncertain tree: nothing may be signalled by PID. Best
-        # effort close() — Playwright objects are thread-affine so
-        # this may fail, but the mark above keeps status honest and
-        # the browser remains fail-closed behind the dead relay.
-        try:
-            self._launched.close()
-        except Exception:
-            pass
+              "(fail-closed, browser left open)"
+              % (self._relay.death_state(),), flush=True)
 
     def _run(self):
         # Capture the owned tree early (root pid resolvable right

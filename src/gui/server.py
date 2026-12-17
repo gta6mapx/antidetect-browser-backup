@@ -1559,6 +1559,44 @@ def _status_buckets(names, live):
     return buckets
 
 
+def _reconcile_dead_entries():
+    """Clear stale live entries whose browser is proven dead.
+
+    Dec 17: browsers closed by themselves but dashboard still
+    showed Close (stale running). On every status read, an entry
+    whose pinned process tree is dead — or whose owner thread
+    already returned — is finalized stopped so the dashboard
+    shows Launch again. Uncertain trees are never guessed dead.
+    """
+    with _running_lock:
+        items = [(n, e) for n, e in _running.items()
+                 if e.get("status") in LIVE_STATUSES]
+    for name, entry in items:
+        tree = entry.get("process_tree")
+        owner_done = entry.get("owner_done")
+        proven_dead = False
+        try:
+            proven_dead = bool(
+                tree is not None and not tree.uncertain
+                and tree.is_dead())
+        except Exception:
+            proven_dead = False
+        if not proven_dead and owner_done is not None \
+                and owner_done.is_set() \
+                and entry.get("status") == "running":
+            proven_dead = True
+        if proven_dead:
+            with _running_lock:
+                if _running.get(name) is entry and \
+                        not entry.get("stop_reason"):
+                    entry["stop_reason"] = "window_closed"
+                entry["exit_verified"] = True
+            print("[WATCH] profile '%s': browser proven dead; "
+                  "reconciling stale %s -> stopped"
+                  % (name, entry.get("status")), flush=True)
+            _finalize_stop(name, entry)
+
+
 def _live_status_map(names=None):
     """``{name: {"status": ..., "error": ...}}`` from the _running
     registry, overlaid with drive sessions (#5).
@@ -1573,6 +1611,7 @@ def _live_status_map(names=None):
     A drive-held profile counts as running even though it has no
     _running entry.
     """
+    _reconcile_dead_entries()
     with _running_lock:
         out = {name: {"status": entry.get("status", "stopped"),
                       "error": entry.get("error"),
@@ -2116,21 +2155,22 @@ def _launch_watchdog(name, entry):
     allowed immediate relaunch while the worker was still launching
     on the profile dir (relaunch then died on the lock with a
     misleading message). Now the entry stays honestly "starting"
-    (relaunch refused, Stop cancels), the error says it timed out
-    and is still starting, and cancel is set so the worker closes
-    the browser if it ever comes up. Status leaves "starting" only
-    when the worker actually exits.
+    (relaunch refused, Stop cancels) and the error says it timed
+    out and is still starting. Dec 17: the watchdog no longer
+    CANCELS the launch — a slow proxy launch (geo + DNS + tab
+    restore) crossed 180s, the browser opened, then was closed
+    as "late-arriving" by itself. Only the user's Stop cancels.
+    Status leaves "starting" only when the worker actually exits.
     """
     if entry["done"].wait(LAUNCH_START_TIMEOUT):
         return
     with _running_lock:
         if _running.get(name) is not entry or entry["status"] != "starting":
             return
-        error = ("launch timed out after %ds — still starting; "
+        error = ("launch taking over %ds — still starting; "
                  "Stop to cancel" % LAUNCH_START_TIMEOUT)
         entry["error"] = error
         entry["launch_timed_out"] = True
-        entry["cancel"].set()
     print("[LAUNCH TIMEOUT] profile '%s': %s" % (name, error))
 
 
@@ -2283,6 +2323,8 @@ def _launch_worker(name, persona):
         else:
             still_wanted = True
             entry["status"] = "running"
+            if entry.get("launch_timed_out"):
+                entry["error"] = None  # slow launch arrived fine
             entry["launched"] = launched
             entry["identity_health"] = getattr(
                 launched, "identity_health", None)
@@ -2385,6 +2427,7 @@ def _session_owner_loop(name, entry, launched):
     from src.proxy.relay import RelayDeathWatchdog
     relay_watchdog = RelayDeathWatchdog()
     relay_suspect_logged = False
+    relay_dead_logged = False
 
     def _log_probe_error(exc):
         message = "%s: %s" % (type(exc).__name__, exc)
@@ -2458,20 +2501,19 @@ def _session_owner_loop(name, entry, launched):
                   % (name, relay.death_state()), flush=True)
         elif relay_verdict == "ok":
             relay_suspect_logged = False
-        if relay_verdict == "dead":
+            relay_dead_logged = False
+        if relay_verdict == "dead" and not relay_dead_logged:
+            # Dec 17: surface only, never auto-close. Proxy points
+            # at the dead loopback relay = fail-closed browsing.
+            relay_dead_logged = True
             with _running_lock:
-                if _running.get(name) is not entry \
-                        or entry.get("status") != "running":
-                    return
-                entry["error"] = (
-                    "proxy relay died; browser closed to avoid "
-                    "direct browsing (real IP leak protection)")
-            print("[RELAY] watchdog closed profile '%s': relay "
-                  "confirmed dead %s (fail-closed)"
+                if _running.get(name) is entry:
+                    entry["error"] = (
+                        "proxy relay died; browsing blocked "
+                        "(fail-closed), browser left open")
+            print("[RELAY] profile '%s': relay confirmed dead %s "
+                  "(fail-closed, browser left open)"
                   % (name, relay.death_state()), flush=True)
-            _begin_stop(name, entry, reason="relay_died")
-            _close_on_owner_thread()
-            return
         # --- active probe on the owner thread -----------------------
         gone = False
         try:
@@ -2914,12 +2956,27 @@ def create_app() -> FastAPI:
         # The hosted MCP server (mounted at the end of create_app) needs
         # its streamable-HTTP session manager running for the app's
         # whole lifetime — a mounted sub-app's own lifespan never runs.
+        # Dec 17: an MCP session-manager failure must NEVER take the
+        # whole dashboard (and every browser) down with it.
         mcp_server = getattr(app.state, "mcp_server", None)
-        if mcp_server is not None:
-            async with mcp_server.session_manager.run():
+        yielded = False
+        try:
+            if mcp_server is not None:
+                async with mcp_server.session_manager.run():
+                    yielded = True
+                    yield
+            else:
+                yielded = True
                 yield
-        else:
-            yield
+        except Exception as exc:
+            print("[SHUTDOWN] MCP lifespan failed (%s: %s); "
+                  "dashboard stays up without MCP"
+                  % (type(exc).__name__, exc), flush=True)
+            if not yielded:
+                yield
+        print("[SHUTDOWN] dashboard lifespan ending; closing "
+              "browsers (Ctrl+C / console close / process signal)",
+              flush=True)
         _close_all_running()
 
     # Phase 5 / E17: rotating file log in the data home
@@ -7329,5 +7386,48 @@ if __name__ == "__main__":
                   "port free karo, phir dobara chalao.", flush=True)
         raise SystemExit(1)
     _probe.close()
-    uvicorn.run(create_app(), host="127.0.0.1", port=8765,
-                proxy_headers=False)
+    # Dec 17: backend exited by itself and the terminal closed,
+    # hiding the cause. Log every exit path (signal / crash /
+    # clean) to antidetect.log + console before dying.
+    import faulthandler
+    import signal as _signal
+    import traceback as _traceback
+    try:
+        from src import paths as _paths
+        _crash_path = os.path.join(_paths.data_dir(), "logs",
+                                   "crash.log")
+        os.makedirs(os.path.dirname(_crash_path), exist_ok=True)
+        _crash_fh = open(_crash_path, "a", encoding="utf-8")
+        faulthandler.enable(file=_crash_fh)
+    except Exception:
+        pass
+
+    def _log_signal(signum, _frame):
+        msg = ("[SHUTDOWN] signal %s received; dashboard exiting"
+               % signum)
+        print(msg, flush=True)
+        logger.error(msg)
+        raise KeyboardInterrupt(msg)
+
+    for _sig in ("SIGBREAK", "SIGTERM"):
+        _num = getattr(_signal, _sig, None)
+        if _num is not None:
+            try:
+                _signal.signal(_num, _log_signal)
+            except Exception:
+                pass
+    try:
+        uvicorn.run(create_app(), host="127.0.0.1", port=8765,
+                    proxy_headers=False)
+    except KeyboardInterrupt:
+        print("[SHUTDOWN] KeyboardInterrupt (Ctrl+C / console "
+              "signal); dashboard exiting", flush=True)
+        logger.error("[SHUTDOWN] KeyboardInterrupt; exiting")
+        raise
+    except BaseException:
+        print("[SHUTDOWN] dashboard crashed:\n%s"
+              % _traceback.format_exc(), flush=True)
+        logger.exception("[SHUTDOWN] dashboard crashed")
+        raise
+    print("[SHUTDOWN] dashboard exited cleanly", flush=True)
+    logger.error("[SHUTDOWN] dashboard exited cleanly")

@@ -146,7 +146,11 @@ _FAIL_LOG_INTERVAL_S = 60.0
 #: walk has a total budget so launch/page loads cannot stall.
 _PROVIDER_COOLDOWN_S = 30.0
 _ATTEMPT_TIMEOUT_S = 6.0
-_TOTAL_BUDGET_S = 15.0
+# Dec 17: 15s total gave each of 6 providers only ~2.5s; on a
+# slow residential proxy every provider timed out and browsing
+# died until the upstream recovered. 30s total = ~5s share each,
+# Google still reachable, worst case bounded + negative-cached.
+_TOTAL_BUDGET_S = 30.0
 
 
 class _AuthoritativeDnsError(OSError):

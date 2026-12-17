@@ -322,6 +322,84 @@ def _geo_from_real_ip():
     }
 
 
+_LAST_KNOWN_TTL_S = 7 * 24 * 3600
+
+
+def _exit_geo_key(persona):
+    persona = persona or {}
+    proxy = persona.get("proxy") or {}
+    import hashlib
+    cred = hashlib.sha256(("%s\0%s" % (proxy.get("username") or "",
+                                       proxy.get("password") or "")
+                           ).encode()).hexdigest()[:16]
+    return (persona.get("name"), proxy.get("host"), proxy.get("port"),
+            proxy.get("type"), cred)
+
+
+def _last_known_path():
+    from src import paths as _paths
+    import os
+    return os.path.join(_paths.data_dir(), "exit-geo-cache.json")
+
+
+def _last_known_id(persona):
+    import hashlib
+    return hashlib.sha256(
+        repr(_exit_geo_key(persona)).encode()).hexdigest()
+
+
+def remember_exit_geo(persona, geo):
+    """Persist last-known exit geo per profile+proxy (Dec 17).
+
+    A slow proxy can make the launch-time lookup time out; the
+    fallback must then be the last VERIFIED exit (e.g. DE/Berlin),
+    never a stale stored persona from another country (en-IE/
+    Dublin on a Frankfurt exit). Only country/timezone/coords/
+    exit_ip are stored — never credentials (key is a hash).
+    """
+    if not geo or not geo.get("country"):
+        return
+    try:
+        import json
+        import os
+        path = _last_known_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        data = {}
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh) or {}
+        except Exception:
+            data = {}
+        data[_last_known_id(persona)] = {
+            "at": time.time(),
+            "geo": {k: geo.get(k) for k in
+                    ("country", "timezone", "latitude",
+                     "longitude", "exit_ip")}}
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        os.replace(tmp, path)
+    except Exception as exc:
+        log.warning("[GEO] last-known exit geo save failed: %s", exc)
+
+
+def last_known_exit_geo(persona):
+    """Last verified exit geo for this profile+proxy, or None."""
+    try:
+        import json
+        with open(_last_known_path(), encoding="utf-8") as fh:
+            data = json.load(fh) or {}
+        entry = data.get(_last_known_id(persona)) or {}
+        geo = entry.get("geo") or {}
+        if geo.get("country") and \
+                time.time() - float(entry.get("at") or 0) \
+                < _LAST_KNOWN_TTL_S:
+            return dict(geo)
+    except Exception:
+        pass
+    return None
+
+
 def resolve_exit_geo(persona, checker=None):
     """Best-effort exit geo for ip modes; None when unresolvable.
 
@@ -335,15 +413,7 @@ def resolve_exit_geo(persona, checker=None):
     """
     persona = persona or {}
     proxy = persona.get("proxy") or {}
-    # Credentials are part of the exit identity on rotating gateways
-    # (M9: same host:port, new user = new exit country, stale geo).
-    # Hash them; never cache raw secrets.
-    import hashlib
-    cred = hashlib.sha256(("%s\0%s" % (proxy.get("username") or "",
-                                       proxy.get("password") or "")
-                           ).encode()).hexdigest()[:16]
-    key = (persona.get("name"), proxy.get("host"), proxy.get("port"),
-           proxy.get("type"), cred)
+    key = _exit_geo_key(persona)
     now = time.time()
     with _cache_lock:
         hit = _cache.get(key)
@@ -362,6 +432,19 @@ def resolve_exit_geo(persona, checker=None):
         log.warning("[GEO] profile=%r exit geo resolution raised: %s",
                     persona.get("name"), exc)
         geo = None
+    if geo and geo.get("country"):
+        remember_exit_geo(persona, geo)
+    elif proxy.get("host"):
+        # Lookup failed/timed out (slow proxy): last VERIFIED exit
+        # beats a stale stored persona from another country.
+        known = last_known_exit_geo(persona)
+        if known:
+            log.warning(
+                "[GEO] profile=%r exit lookup failed; using "
+                "last-known exit geo %s/%s",
+                persona.get("name"), known.get("country"),
+                known.get("timezone"))
+            geo = known
     with _cache_lock:
         _cache[key] = (now, geo)
     return geo
