@@ -1078,6 +1078,7 @@ def _profile_view(persona, totp_names=None):
             if entry is not None else None
         exit_verified = entry.get("exit_verified") \
             if entry is not None else None
+        phase = entry.get("phase") if entry is not None else None
     if status in ("stopped", "failed") \
             and persona["name"] in _drive_active_names():
         status = "running"  # drive-session overlay (#5)
@@ -1149,6 +1150,7 @@ def _profile_view(persona, totp_names=None):
         "has_totp": persona.get("name") in (
             _totp_names() if totp_names is None else totp_names),
         "status": status,
+        "phase": phase,
         "held_by": held_by,
         "last_used": last_used,
         "error": error,
@@ -1582,9 +1584,25 @@ def _reconcile_dead_entries():
         except Exception:
             proven_dead = False
         if not proven_dead and owner_done is not None \
-                and owner_done.is_set() \
-                and entry.get("status") == "running":
+                and owner_done.is_set():
+            # Owner thread returned: no browser can still be
+            # starting/running under this entry (Dec 20 stale
+            # Close on queued/starting profiles).
             proven_dead = True
+        if not proven_dead and entry.get("status") == "running" \
+                and entry.get("launched") is not None:
+            # Uncertain process tree (Windows capture) must not
+            # pin Close forever: if the lock recorded browser
+            # pids and every one is dead, exit is proven.
+            try:
+                from src.profiles.locks import (
+                    browser_processes_alive, read_lock)
+                info = read_lock(name)
+                if info and info.get("browser_processes") \
+                        and not browser_processes_alive(info):
+                    proven_dead = True
+            except Exception:
+                pass
         if proven_dead:
             with _running_lock:
                 if _running.get(name) is entry and \
@@ -2419,6 +2437,7 @@ def _session_owner_loop(name, entry, launched):
     """
     cmds = entry.get("cmds")
     empty_polls = 0
+    probe_fail_polls = 0
     seen_errors = set()
     try:
         launched._owner_watchdog = True
@@ -2518,6 +2537,7 @@ def _session_owner_loop(name, entry, launched):
         gone = False
         try:
             launched.browser.cookies()
+            probe_fail_polls = 0
         except Exception as exc:
             _log_probe_error(exc)
             # One immediate re-probe: a single transient failure must
@@ -2528,8 +2548,13 @@ def _session_owner_loop(name, entry, launched):
                 launched.browser.cookies()
             except Exception as exc2:
                 _log_probe_error(exc2)
-                gone = True
-        if not gone:
+                # Dec 20: one poll cycle of TargetClosedError must
+                # not close a live browser; require consecutive
+                # failing cycles before declaring it gone.
+                probe_fail_polls += 1
+                if probe_fail_polls >= 2:
+                    gone = True
+        if not gone and probe_fail_polls == 0:
             try:
                 pages = launched.browser.pages
             except Exception as exc:

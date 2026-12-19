@@ -1,1 +1,1 @@
-2026-12-20 GeoIP DB-not-ready fix: online exit-geo fallback + cache seed (Berlin/de not Dublin/ie, DNS DE dnsforge), bulk Launch confirm with names, launch-request logging; tests passed Linux, design/Create Profile untouched; Windows test pending
+2026-12-20 Auto-launch + stale Close fix: bulk Launch always confirm names + selection clear, pending waves cancellable by Stop, queued shows Cancel not Close, reconcile dead owner/lock pids, WATCH 2-cycle; tests passed Linux, design/Create Profile untouched; Windows test pending

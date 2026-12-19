@@ -666,7 +666,7 @@ function renderTable() {
     const stopping = p.status === "stopping";
     const exitUnconfirmed = p.status === "exit_unconfirmed";
     const actionBtn = starting
-      ? `<button class="ps-btn ghost sm" disabled>${dl ? "Downloading…" : "Starting…"}</button> <button class="ps-btn danger sm" data-act="stop">⏹ Close</button>`
+      ? `<button class="ps-btn ghost sm" disabled>${dl ? "Downloading…" : (p.phase === "queued" ? "Queued…" : "Starting…")}</button> <button class="ps-btn danger sm" data-act="stop">⏹ Cancel</button>`
       : running
         ? `<button class="ps-btn danger sm" data-act="stop">⏹ Close</button>`
         : stopping
@@ -811,18 +811,28 @@ async function bulkLaunch() {
   // selection persists across pages/filters, so an accidental
   // bulk Launch click starts every selected profile in waves.
   // Confirm with the exact names first; single Open never asks.
-  if (names.length > 1 && !(await psConfirm({
+  if (!(await psConfirm({
     title: `Launch ${names.length} profiles?`,
     body: names.slice(0, 10).join(", ")
       + (names.length > 10 ? ` and ${names.length - 10} more` : ""),
     confirmLabel: "Launch all",
   }))) return;
+  // Dec 20: pending waves must be cancellable — Stop bumps the
+  // generation and no further wave launches ("bake kud hote han
+  // 1 by 1" was waves + server queue starting profiles long
+  // after the click, with no way to cancel).
+  const gen = (window._bulkLaunchGen = (window._bulkLaunchGen || 0) + 1);
+  state.selected.clear(); renderBulkBar();
   // Smart: stagger launches to avoid overwhelming the system.
   // Launch in waves of 3 with 2s delay between waves.
   const WAVE = 3, DELAY_MS = 2000;
   let ok = 0, failed = [];
   toast(`Launching ${names.length} profiles in waves...`, "info");
   for (let i = 0; i < names.length; i += WAVE) {
+    if (gen !== window._bulkLaunchGen) {
+      toast("Bulk launch cancelled — remaining profiles not started", "info");
+      break;
+    }
     const wave = names.slice(i, i + WAVE);
     const results = await Promise.allSettled(
       wave.map(n => api.launch(n).then(() => n).catch(e => { throw {name: n, err: e}; }))
@@ -840,6 +850,8 @@ async function bulkLaunch() {
 }
 
 async function bulkStop() {
+  // Cancel any pending bulk-launch waves first.
+  window._bulkLaunchGen = (window._bulkLaunchGen || 0) + 1;
   const names = selectedNames();
   if (names.length === 0) { toast("No profiles selected", "error"); return; }
   // Smart: stop all in parallel (fast).
@@ -2524,6 +2536,7 @@ async function onAction(name, act, evt) {
       await api.launch(name);
       toast(`Launching "${name}"…`, "success");
     } else if (act === "stop") {
+      window._bulkLaunchGen = (window._bulkLaunchGen || 0) + 1;
       await api.stop(name);
       toast(`Stopped "${name}".`, "success");
     } else if (act === "delete") {
