@@ -134,14 +134,46 @@ def assess_geo(persona: dict, exit_ip, geo) -> dict:
     return result
 
 
+def _online_geo_lookup(ip):
+    """Country/timezone for a KNOWN exit IP via ip-api (Dec 20).
+
+    The local GeoLite2 DB may be missing/stale on the user's PC
+    (``no GeoIP data for exit IP``) while the exit IP itself was
+    resolved through the proxy fine. Querying that exit IP
+    explicitly (the service geosync used before) beats presenting
+    a stale stored persona from another country. Bounded 6s;
+    returns a geoip.lookup-shaped dict or None. Only the exit IP
+    is sent — never credentials, never visited hostnames.
+    """
+    try:
+        import json
+        import urllib.request
+        url = ("http://ip-api.com/json/%s?fields=status,"
+               "countryCode,country,city,timezone,lat,lon" % ip)
+        with urllib.request.urlopen(url, timeout=6) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        if data.get("status") != "success" \
+                or not data.get("countryCode"):
+            return None
+        return {"country_code": data["countryCode"],
+                "country": data.get("country"),
+                "city": data.get("city"),
+                "timezone": data.get("timezone"),
+                "latitude": data.get("lat"),
+                "longitude": data.get("lon")}
+    except Exception:
+        return None
+
+
 def check_profile_geo(persona: dict, proxy_checker=None,
-                      geo_lookup=None) -> dict:
+                      geo_lookup=None, online_lookup=None) -> dict:
     """Resolve the profile proxy's exit IP and cross-check geo.
 
     ``proxy_checker(proxy_dict) -> {ok, exit_ip, latency_ms, error}``
     and ``geo_lookup(ip) -> dict|None`` are injectable for tests; the
-    defaults use ProxyManager.check_endpoint + the local GeoIP DB.
-    Never returns proxy credentials.
+    defaults use ProxyManager.check_endpoint + the local GeoIP DB,
+    with an online lookup of the known exit IP when the local DB
+    has no country for it. Never returns proxy credentials.
     """
     persona = persona or {}
     proxy = persona.get("proxy")
@@ -174,7 +206,32 @@ def check_profile_geo(persona: dict, proxy_checker=None,
             geo = geo_lookup(exit_ip)
         except Exception:
             geo = None
+        if not (geo or {}).get("country_code"):
+            # Local DB missing/stale (Dec 20): online lookup of the
+            # already-resolved exit IP, never the machine's IP.
+            try:
+                online = (online_lookup or _online_geo_lookup)(
+                    exit_ip)
+            except Exception:
+                online = None
+            if (online or {}).get("country_code"):
+                geo = online
     result = assess_geo(persona, exit_ip, geo)
+    if check.get("ok") and exit_ip and result.get("country"):
+        # Seed last-known cache on ANY successful resolution so a
+        # later slow/failed lookup falls back to this verified
+        # exit, not a stale stored persona.
+        try:
+            from src.fingerprint.effective import remember_exit_geo
+            remember_exit_geo(persona, {
+                "country": result["country"],
+                "timezone": result.get("geo_timezone")
+                or result.get("expected_timezone"),
+                "latitude": result.get("latitude"),
+                "longitude": result.get("longitude"),
+                "exit_ip": exit_ip})
+        except Exception:
+            pass
     result["proxy_ok"] = bool(check.get("ok"))
     # Verified = exit resolved through the proxy AND country known.
     result["verified"] = bool(

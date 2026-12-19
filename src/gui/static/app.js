@@ -807,6 +807,16 @@ function bulkFailText(failed) {
 async function bulkLaunch() {
   const names = selectedNames();
   if (names.length === 0) { toast("No profiles selected", "error"); return; }
+  // Dec 20: other profiles seemed to start by themselves. The
+  // selection persists across pages/filters, so an accidental
+  // bulk Launch click starts every selected profile in waves.
+  // Confirm with the exact names first; single Open never asks.
+  if (names.length > 1 && !(await psConfirm({
+    title: `Launch ${names.length} profiles?`,
+    body: names.slice(0, 10).join(", ")
+      + (names.length > 10 ? ` and ${names.length - 10} more` : ""),
+    confirmLabel: "Launch all",
+  }))) return;
   // Smart: stagger launches to avoid overwhelming the system.
   // Launch in waves of 3 with 2s delay between waves.
   const WAVE = 3, DELAY_MS = 2000;

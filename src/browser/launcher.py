@@ -785,6 +785,37 @@ def build_launch_kwargs(persona: dict, headless: bool = False,
               "launching without geoip (background download started)"
               % name, flush=True)
     geoip_active = bool(proxy) and geoip_possible
+    # Dec 20: DB not ready + empty last-known cache presented the
+    # stored en-IE/Dublin pair on a Frankfurt exit. Resolve the
+    # exit geo through the proxy instead (cached resolve_exit_geo:
+    # check_endpoint + local DB, online exit-IP lookup when the
+    # local DB has no country; seeds last-known cache). Bounded
+    # by the check/online timeouts; failure keeps the loud stored
+    # fallback below — never a silent mismatched launch claim.
+    exit_geo_resolved = None
+    if proxy and not geoip_possible and (
+            language_mode == "ip" or timezone_mode == "ip"):
+        try:
+            from src.fingerprint.effective import resolve_exit_geo
+            exit_geo_resolved = resolve_exit_geo(persona)
+        except Exception:
+            exit_geo_resolved = None
+        country = str((exit_geo_resolved or {}).get("country")
+                      or "").upper()
+        if len(country) == 2 and country.isalpha():
+            persona["_effective_country"] = country
+            print("[GEOIP] profile '%s': GeoIP DB not ready; "
+                  "presenting resolved exit geo %s/%s"
+                  % (name, country,
+                     exit_geo_resolved.get("timezone")),
+                  flush=True)
+            persona.pop("_geoip_warning", None)
+        else:
+            exit_geo_resolved = None
+            print("[GEOIP] WARNING profile '%s': exit geo could "
+                  "not be resolved and GeoIP DB not ready; "
+                  "stored locale/timezone may not match the "
+                  "proxy exit" % name, flush=True)
     # "Based on IP" with no proxy: detect once from the REAL IP so stale
     # saved values can't survive (they caused IP/locale mismatches).
     real_locale = real_tz = None
@@ -799,6 +830,11 @@ def build_launch_kwargs(persona: dict, headless: bool = False,
         real_ip_failed = real_locale is None and real_tz is None
     if language_mode == "custom" and locale:
         kwargs["locale"] = locale
+    elif language_mode == "ip" and exit_geo_resolved:
+        from src.proxy.geosync import suggest_locale
+        kwargs["locale"] = suggest_locale(
+            exit_geo_resolved["country"]) \
+            or "en-%s" % exit_geo_resolved["country"]
     elif language_mode == "ip" and real_locale:
         kwargs["locale"] = real_locale
     elif language_mode == "ip" and geoip_possible \
@@ -826,6 +862,12 @@ def build_launch_kwargs(persona: dict, headless: bool = False,
         kwargs["timezone_id"] = timezone
     elif timezone_mode == "real":
         pass  # don't spoof: leave unset -> real system timezone
+    elif timezone_mode == "ip" and exit_geo_resolved:
+        from src.proxy.geosync import suggest_timezone
+        tz_value = exit_geo_resolved.get("timezone") \
+            or suggest_timezone(exit_geo_resolved["country"])
+        if tz_value:
+            kwargs["timezone_id"] = tz_value
     elif timezone_mode == "ip" and real_tz:
         kwargs["timezone_id"] = real_tz
     elif timezone_mode == "ip" and geoip_possible \

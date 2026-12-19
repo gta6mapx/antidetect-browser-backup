@@ -4369,6 +4369,11 @@ def create_app() -> FastAPI:
                               "process_tree": None,
                               "stop_confirmed": threading.Event(),
                               "starting_since": None}
+        # Dec 20: name every launch request in the console so a
+        # profile starting "by itself" is attributable (single
+        # Open vs bulk wave vs API) from the log alone.
+        print("[LAUNCH] requested profile='%s' actor=%s"
+              % (name, _actor(request)), flush=True)
         threading.Thread(target=_launch_worker, args=(name, persona),
                          daemon=True).start()
         _activity_log.record(_actor(request), "profile.launch", name)
