@@ -205,12 +205,21 @@ def _doh_error_kind(exc):
         return "no_answer"
     if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
         return "timeout"
-    if isinstance(exc, ConnectionResetError):
-        return "connection_reset"
+    if isinstance(exc, AssertionError):
+        # pproxy raises bare AssertionError when the upstream
+        # refuses the SOCKS CONNECT (Decodo ruleset, Dec 20).
+        return "upstream_refused"
+    if isinstance(exc, asyncio.IncompleteReadError):
+        return "connection_closed"
+    if isinstance(exc, (ConnectionResetError, ConnectionAbortedError)):
+        return "connection_reset" if isinstance(
+            exc, ConnectionResetError) else "connection_closed"
     if isinstance(exc, ConnectionRefusedError):
         return "connection_refused"
     if isinstance(exc, ssl.SSLError):
         return "tls_error"
+    if getattr(exc, "errno", None) in (10054, 104):
+        return "connection_reset"
     text = str(exc).lower()
     if "10054" in text or "forcibly closed" in text \
             or "connection reset" in text:
@@ -1046,6 +1055,37 @@ class DohResolver:
             self._negative.pop(next(iter(self._negative)))
         self._negative[host] = now + _NEGATIVE_TTL_S
 
+    async def _resolve_via_retry_once(self, provider, host,
+                                      budget, deadline):
+        """One fresh-dial retry on transient upstream refusal.
+
+        Dec 20: every provider failed query_failed/timeout through
+        Decodo and the upstream refused IP CONNECTs — a single
+        ruleset/reset refusal must not cool down the whole chain
+        and brick browsing when a fresh connection would pass.
+        Authoritative/mismatch answers are never retried."""
+        try:
+            return await self._resolve_via(provider, host, budget)
+        except (_AuthoritativeDnsError, _ResponseMismatchError):
+            raise
+        except Exception as exc:
+            if _doh_error_kind(exc) not in (
+                    "connect_refused", "upstream_refused",
+                    "connection_closed", "connection_reset"):
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.5:
+                raise
+            # Fresh connection: drop pooled streams for provider.
+            for _reader, writer in provider.get("pool") or []:
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+            provider["pool"] = []
+            return await self._resolve_via(
+                provider, host, min(budget, remaining))
+
     async def _resolve_uncached(self, host):
         async with self._sem:
             deadline = time.monotonic() + self._total_budget
@@ -1067,8 +1107,8 @@ class DohResolver:
                     budget = min(self._timeout,
                                  remaining / (len(order) - index))
                     try:
-                        ips, ttl = await self._resolve_via(
-                            provider, host, budget)
+                        ips, ttl = await self._resolve_via_retry_once(
+                            provider, host, budget, deadline)
                     except _AuthoritativeDnsError as exc:
                         # NXDOMAIN / NODATA / private-only:
                         # authoritative, the next provider would

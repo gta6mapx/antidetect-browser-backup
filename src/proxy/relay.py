@@ -493,10 +493,11 @@ class LocalProxyRelay:
                                   "to a resolved IP (%s); some "
                                   "providers (e.g. Bright Data "
                                   "SOCKS5) accept hostname targets "
-                                  "only and cannot use relay DoH "
-                                  "— set this profile's DNS mode "
-                                  "to 'proxy' if pages keep "
-                                  "failing" % type(exc).__name__)
+                                  "only, or the upstream ruleset "
+                                  "is refusing right now — browsing "
+                                  "stays fail-closed; retry shortly "
+                                  "before changing DNS mode"
+                                  % type(exc).__name__)
                         raise
                     # First answer refused/unreachable: fresh
                     # upstream connection, next answer. Still

@@ -16,6 +16,7 @@ import datetime
 import logging
 import os
 import queue
+import re
 import secrets
 import shutil
 import string
@@ -393,6 +394,98 @@ def _actor(request) -> str:
     if isinstance(user, dict):
         return user.get("username", "unknown")
     return getattr(user, "username", "unknown") or "unknown"
+
+
+# -- static asset versioning (Dec 20 stale-app.js fix) -------------
+_STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "static")
+_asset_version_cache = {"key": None, "version": "dev"}
+
+
+def _static_asset_version() -> str:
+    """Content hash of the dashboard assets.
+
+    index.html used to pin app.js?v=20261215a forever, so after an
+    update the browser could keep running the CACHED old app.js
+    (bulk-launch waves without confirm/cancel) while the backend
+    was new — Husnain: "1 open karta hon, bake kud launch ho jate
+    han" with only one [LAUNCH] requested in the log. The version
+    now follows the file contents automatically.
+    """
+    import hashlib
+    key = []
+    for name in ("app.js", "style.css", "index.html"):
+        try:
+            st = os.stat(os.path.join(_STATIC_DIR, name))
+            key.append((name, st.st_mtime_ns, st.st_size))
+        except OSError:
+            key.append((name, 0, 0))
+    key = tuple(key)
+    if _asset_version_cache["key"] != key:
+        digest = hashlib.sha256()
+        for name, _mtime, _size in key:
+            try:
+                with open(os.path.join(_STATIC_DIR, name),
+                          "rb") as fh:
+                    digest.update(fh.read())
+            except OSError:
+                pass
+        _asset_version_cache.update(
+            {"key": key, "version": digest.hexdigest()[:12]})
+    return _asset_version_cache["version"]
+
+
+def _index_html() -> str:
+    """index.html with asset URLs stamped with the content hash."""
+    with open(os.path.join(_STATIC_DIR, "index.html"),
+              encoding="utf-8") as fh:
+        html = fh.read()
+    version = _static_asset_version()
+    html = re.sub(r'(app\.js|style\.css)\?v=[^"\']*',
+                  r"\1?v=" + version, html)
+    return html
+
+
+# -- bulk-launch confirm tokens (Dec 20) ---------------------------
+# A dashboard bulk launch must present a token the server issued
+# for the exact confirmed names; a stray/cached bulk wave without
+# one is refused instead of starting profiles 1 by 1.
+_bulk_confirm_tokens = {}
+_bulk_confirm_lock = threading.Lock()
+_BULK_CONFIRM_TTL_S = 600
+
+
+def _issue_bulk_confirm(names, actor) -> str:
+    token = secrets.token_urlsafe(24)
+    now = time.time()
+    with _bulk_confirm_lock:
+        for old in [t for t, v in _bulk_confirm_tokens.items()
+                    if v["expires"] < now]:
+            del _bulk_confirm_tokens[old]
+        _bulk_confirm_tokens[token] = {
+            "names": set(names), "actor": actor,
+            "expires": now + _BULK_CONFIRM_TTL_S}
+    return token
+
+
+def _bulk_confirm_ok(token, name) -> bool:
+    if not token:
+        return False
+    with _bulk_confirm_lock:
+        entry = _bulk_confirm_tokens.get(token)
+        return bool(entry and entry["expires"] >= time.time()
+                    and name in entry["names"])
+
+
+def _launch_source(request) -> str:
+    headers = getattr(request, "headers", None) or {}
+    try:
+        source = headers.get("x-launch-source") or ""
+    except Exception:
+        source = ""
+    source = str(source).strip().lower()
+    return source if source in ("single", "bulk", "api",
+                                "queue") else "single"
 
 # running[name] = {"status": "starting"|"running"|"stopped"|"failed"|...,
 #                  "launched": LaunchedProfile|None,
@@ -853,7 +946,12 @@ def _security_header_list(scope):
                         b"max-age=31536000"))
     path = scope.get("path") or ""
     if path.startswith("/api/") or path == "/mcp" \
-            or path.startswith("/mcp/") or path == "/login":
+            or path.startswith("/mcp/") or path in (
+                "/login", "/", "/index.html", "/app.js",
+                "/style.css"):
+        # Dec 20: the shell/assets must never be cached — a stale
+        # app.js (old bulk-launch waves) kept running after updates
+        # because index.html pinned ?v=20261215a forever.
         headers.append((b"cache-control", b"no-store"))
     return headers
 
@@ -2552,7 +2650,7 @@ def _session_owner_loop(name, entry, launched):
                 # not close a live browser; require consecutive
                 # failing cycles before declaring it gone.
                 probe_fail_polls += 1
-                if probe_fail_polls >= 2:
+                if probe_fail_polls >= 3:
                     gone = True
         if not gone and probe_fail_polls == 0:
             try:
@@ -2566,6 +2664,25 @@ def _session_owner_loop(name, entry, launched):
                 empty_polls += 1
                 if empty_polls >= 2:
                     gone = True
+        if gone:
+            # Dec 20: never auto-close a browser whose recorded
+            # process tree is still alive — cookies() can fail
+            # while the window lives (driver stall); keep
+            # watching instead of closing the user's browser.
+            try:
+                from src.profiles.locks import (
+                    browser_processes_alive, read_lock)
+                _info = read_lock(name)
+                if _info and _info.get("browser_processes") \
+                        and browser_processes_alive(_info):
+                    print("[WATCH] profile '%s': probe failing "
+                          "but browser processes alive; not "
+                          "closing" % name, flush=True)
+                    probe_fail_polls = 0
+                    empty_polls = 0
+                    gone = False
+            except Exception:
+                pass
         if not gone:
             continue
         # --- window-closed path -------------------------------------
@@ -3143,6 +3260,19 @@ def create_app() -> FastAPI:
             pass
         return {"app": "antidetect-browser", "build": build,
                 "pid": os.getpid()}
+
+    @app.api_route("/", methods=["GET", "HEAD"],
+                   include_in_schema=False)
+    @app.api_route("/index.html", methods=["GET", "HEAD"],
+                   include_in_schema=False)
+    def index_page():
+        """Dashboard shell, never cached, assets content-stamped
+        so an update always loads the new app.js/style.css."""
+        from fastapi.responses import HTMLResponse
+        resp = HTMLResponse(_index_html())
+        resp.headers["Cache-Control"] = (
+            "no-store, no-cache, must-revalidate")
+        return resp
 
     @app.api_route("/login", methods=["GET", "HEAD"],
                    include_in_schema=False)
@@ -4276,6 +4406,17 @@ def create_app() -> FastAPI:
     @app.post("/api/profiles/{name}/launch")
     def launch_profile_endpoint(request: Request, name: str):
         """Start the profile's browser (visible window) in a daemon thread."""
+        source = _launch_source(request)
+        if source == "bulk":
+            headers = getattr(request, "headers", None) or {}
+            token = headers.get("x-bulk-confirm")
+            if not _bulk_confirm_ok(token, name):
+                print("[LAUNCH] refused bulk launch profile='%s' "
+                      "actor=%s: no valid confirm token"
+                      % (name, _actor(request)), flush=True)
+                raise HTTPException(
+                    403, "bulk launch requires a confirm token "
+                         "for '%s'" % name)
         persona = _require_live_profile(name)
         # Opt-in geo gate (Lane G): only when the operator enabled
         # geo_refuse_launch does a definite timezone-vs-exit-country
@@ -4397,8 +4538,8 @@ def create_app() -> FastAPI:
         # Dec 20: name every launch request in the console so a
         # profile starting "by itself" is attributable (single
         # Open vs bulk wave vs API) from the log alone.
-        print("[LAUNCH] requested profile='%s' actor=%s"
-              % (name, _actor(request)), flush=True)
+        print("[LAUNCH] requested profile='%s' actor=%s source=%s"
+              % (name, _actor(request), source), flush=True)
         threading.Thread(target=_launch_worker, args=(name, persona),
                          daemon=True).start()
         _activity_log.record(_actor(request), "profile.launch", name)
@@ -4589,11 +4730,28 @@ def create_app() -> FastAPI:
         names = [str(n) for n in names]
         return names[:500], max(0, len(names) - 500)
 
+    @app.post("/api/profiles/bulk-launch-confirm")
+    def profiles_bulk_launch_confirm(request: Request, body: dict):
+        """Issue a short-lived token for the exact names the user
+        confirmed in the bulk-launch dialog. Bulk-wave launches
+        must present it; without it they are refused."""
+        names, _trunc = _bulk_names(body)
+        if not names:
+            raise HTTPException(400, "names must not be empty")
+        token = _issue_bulk_confirm(names, _actor(request))
+        print("[LAUNCH] bulk confirm issued actor=%s names=%s"
+              % (_actor(request), ",".join(names)), flush=True)
+        return {"confirm_token": token, "names": names,
+                "expires_in_s": _BULK_CONFIRM_TTL_S}
+
     @app.post("/api/profiles/bulk-launch")
     def profiles_bulk_launch(request: Request, body: dict):
         """Launch many profiles; starts are throttled (#28) so a bulk
         launch queues instead of thrashing the machine. Per-item
         results; one failure never stops the batch."""
+        print("[LAUNCH] bulk-launch endpoint actor=%s source=bulk-api"
+              % _actor(request), flush=True)
+
         def _one(name):
             return launch_profile_endpoint(request, name)
         _names, _trunc = _bulk_names(body)

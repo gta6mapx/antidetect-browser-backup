@@ -22,7 +22,8 @@ async function req(method, path, body, opts = {}) {
       method,
       body,
       signal: ctrl.signal,
-      ...(opts.raw ? {} : { headers: { "Content-Type": "application/json" } }),
+      headers: { ...(opts.raw ? {} : { "Content-Type": "application/json" }),
+                 ...(opts.headers || {}) },
     });
   } catch (e) {
     if (e && e.name === "AbortError")
@@ -75,7 +76,16 @@ const api = {
   deleteProfile: (name) => req("DELETE", "/api/profiles/" + encodeURIComponent(name)),
   getProfile: (name) => req("GET", "/api/profiles/" + encodeURIComponent(name)).then(d => d.profile),
   updateProfile: (name, data) => req("PUT", "/api/profiles/" + encodeURIComponent(name), JSON.stringify(data)),
-  launch: (name) => req("POST", "/api/profiles/" + encodeURIComponent(name) + "/launch"),
+  // Dec 20: every launch is source-tagged; bulk waves must carry
+  // the server-issued confirm token for the confirmed names.
+  launch: (name, source, token) => req(
+    "POST", "/api/profiles/" + encodeURIComponent(name) + "/launch",
+    undefined,
+    { headers: { "X-Launch-Source": source || "single",
+                 ...(token ? { "X-Bulk-Confirm": token } : {}) } }),
+  bulkLaunchConfirm: (names) => req(
+    "POST", "/api/profiles/bulk-launch-confirm",
+    JSON.stringify({ names })),
   stop: (name) => req("POST", "/api/profiles/" + encodeURIComponent(name) + "/stop"),
   health: (name) => req("GET", "/api/profiles/" + encodeURIComponent(name) + "/health"),
   warmupScenarios: () => req("GET", "/api/warmup/scenarios").then(d => d.scenarios || []),
@@ -821,6 +831,18 @@ async function bulkLaunch() {
   // generation and no further wave launches ("bake kud hote han
   // 1 by 1" was waves + server queue starting profiles long
   // after the click, with no way to cancel).
+  let confirmToken = null;
+  try {
+    const issued = await api.bulkLaunchConfirm(names);
+    confirmToken = issued && issued.confirm_token;
+  } catch (e) {
+    toast("Bulk launch refused — " + (e.message || e), "error");
+    return;
+  }
+  if (!confirmToken) {
+    toast("Bulk launch refused — no confirm token", "error");
+    return;
+  }
   const gen = (window._bulkLaunchGen = (window._bulkLaunchGen || 0) + 1);
   state.selected.clear(); renderBulkBar();
   // Smart: stagger launches to avoid overwhelming the system.
@@ -835,7 +857,7 @@ async function bulkLaunch() {
     }
     const wave = names.slice(i, i + WAVE);
     const results = await Promise.allSettled(
-      wave.map(n => api.launch(n).then(() => n).catch(e => { throw {name: n, err: e}; }))
+      wave.map(n => api.launch(n, "bulk", confirmToken).then(() => n).catch(e => { throw {name: n, err: e}; }))
     );
     for (const r of results) {
       if (r.status === "fulfilled") ok++;
@@ -2533,7 +2555,7 @@ async function onAction(name, act, evt) {
   }
   try {
     if (act === "launch") {
-      await api.launch(name);
+      await api.launch(name, "single");
       toast(`Launching "${name}"…`, "success");
     } else if (act === "stop") {
       window._bulkLaunchGen = (window._bulkLaunchGen || 0) + 1;
