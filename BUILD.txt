@@ -1,1 +1,1 @@
-2026-12-20 DNS concurrency cap + refusal backoff + persistent hashed cache, identity language normalize; tests passed Linux, design/Create Profile untouched; Windows test pending
+2026-12-20 DNS detailed analysis: A-first, adaptive hedge, refusal gate cap, queue budget; tests passed Linux, design/Create Profile untouched; Windows test pending

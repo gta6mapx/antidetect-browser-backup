@@ -149,7 +149,7 @@ _MAX_ATTEMPT_TIMEOUT_S = 12.0
 # upstream refused CONNECTs and every provider timed out. Cap
 # host resolutions, hedged providers per host, and total DoH
 # queries in flight -- pooled keep-alive makes 2 hosts plenty.
-_MAX_PARALLEL = 2
+_MAX_PARALLEL = 4  # A-first: 4 hosts x 1 query = query cap
 _MAX_DOH_QUERIES = 4
 _MAX_HEDGED_PROVIDERS = 2
 _REFUSAL_BACKOFF_BASE_S = 0.5
@@ -1050,7 +1050,7 @@ class DohResolver:
             parent = os.path.dirname(
                 os.path.abspath(self._cache_path))
             os.makedirs(parent, exist_ok=True)
-            tmp = self._cache_path + ".tmp-%d" % os.getpid()
+            tmp = self._cache_path + ".tmp-%d-%s" % (os.getpid(), secrets.token_hex(4))
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(data, fh)
             try:
@@ -1125,6 +1125,8 @@ class DohResolver:
         if self._negative.get(key, 0) <= now:
             self._negative.pop(key, None)
         if self._negative.get(key, 0) > now:
+            if cached and len(cached) > 2 and cached[2] > now:
+                return list(cached[0])  # stale beats negative brick
             raise OSError("DoH resolution failed for %s "
                           "(recent failure, negative cache)" % host)
         task = self._inflight.get(key)
@@ -1201,7 +1203,8 @@ class DohResolver:
         self._negative[host] = now + ttl
 
     async def _resolve_via_retry_once(self, provider, host,
-                                      budget, deadline):
+                                      budget, deadline,
+                                      allow_retry=True):
         """One fresh-dial retry on transient upstream refusal.
 
         Dec 20: every provider failed query_failed/timeout through
@@ -1219,7 +1222,7 @@ class DohResolver:
             if remaining <= 0.5:
                 raise asyncio.TimeoutError(
                     "DoH refusal backoff exceeds budget")
-            await asyncio.sleep(min(wait, remaining - 0.1))
+            await asyncio.sleep(min(wait, 1.0, remaining - 0.1))
         try:
             return await self._resolve_via(provider, host, budget)
         except (_AuthoritativeDnsError, _ResponseMismatchError):
@@ -1228,6 +1231,15 @@ class DohResolver:
             if _doh_error_kind(exc) not in (
                     "connect_refused", "upstream_refused",
                     "connection_closed", "connection_reset"):
+                raise
+            if not allow_retry:
+                # Fallback provider is already a fresh dial;
+                # retrying every provider doubles refusal load.
+                self._refusal_streak += 1
+                self._refused_until = time.monotonic() + min(
+                    _REFUSAL_BACKOFF_CAP_S,
+                    _REFUSAL_BACKOFF_BASE_S
+                    * (2 ** min(self._refusal_streak, 3)))
                 raise
             remaining = deadline - time.monotonic()
             if remaining <= 0.5:
@@ -1277,12 +1289,30 @@ class DohResolver:
         instead of bricking a known host; fail-closed otherwise,
         hostname never handed to the upstream resolver.
         """
-        async with self._host_sem():
+        sem = self._host_sem()
+        try:
+            await asyncio.wait_for(sem.acquire(),
+                                   self._total_budget)
+        except (asyncio.TimeoutError, TimeoutError):
+            cached = self._cache.get(host)
+            if cached and len(cached) > 2 \
+                    and cached[2] > time.time():
+                return list(cached[0])
+            raise OSError(
+                "DoH resolution queued too long for %s" % host)
+        try:
             deadline = time.monotonic() + self._total_budget
             order, claimed = self._provider_order()
             hedge = min(self._hedge_delay,
                         self._total_budget / (len(order) + 1)) \
                 if len(order) > 1 else self._hedge_delay
+            _ema = order[0].get("latency_ema") if order else None
+            if _ema:
+                # Slow-but-healthy primary: hedging at 2.5s fired
+                # fallback for every host (80 queries/20 hosts in
+                # simulation). Wait ~1.5x known latency first.
+                hedge = max(hedge, min(1.5 * _ema,
+                                       self._total_budget / 2))
             tried = []
             last_exc = None
             last_provider = None
@@ -1310,7 +1340,9 @@ class DohResolver:
                         task = asyncio.ensure_future(
                             self._resolve_via_retry_once(
                                 provider, host,
-                                deadline - now, deadline))
+                                deadline - now, deadline,
+                                allow_retry=(
+                                    next_index == len(order) - 1)))
                         tasks[task] = (next_index, provider, now)
                         next_index += 1
                         hedge_at = now + hedge
@@ -1430,6 +1462,8 @@ class DohResolver:
             finally:
                 for provider in claimed:
                     provider["probe_claimed"] = False
+        finally:
+            sem.release()
 
     async def _resolve_via(self, provider, host, budget):
         """One provider attempt: race A/AAAA (LOW-15), A preferred.
@@ -1449,71 +1483,41 @@ class DohResolver:
                 raise asyncio.TimeoutError(
                     "DoH attempt budget exhausted")
             async def _bounded(qtype):
+                # Semaphore wait is queueing, not attempt time:
+                # it must not eat the attempt timeout.
                 async with self._query_semaphore():
-                    return await self._query(host, qtype)
-            tasks = {qtype: asyncio.ensure_future(asyncio.wait_for(
-                _bounded(qtype), attempt))
-                for qtype in (1, 28)}
-            results, errors, nodata = {}, {}, set()
-            pending = set(tasks.values())
+                    return await asyncio.wait_for(
+                        self._query(host, qtype), attempt)
+            # A first only: AAAA result was never used when A
+            # existed, yet doubled every upstream dial (detailed
+            # simulation: 40 queries/20 hosts fast, 80 slow).
+            # AAAA only when A is NODATA/private-only (v6-only).
+            a_error = None
             try:
-                while pending:
-                    grace = 0.3 if results.get(28) else None
-                    done, pending = await asyncio.wait(
-                        pending, timeout=grace,
-                        return_when=asyncio.FIRST_COMPLETED)
-                    if not done:
-                        break  # AAAA won, A grace expired
-                    for task in done:
-                        qtype = next(q for q, t in tasks.items()
-                                     if t is task)
-                        try:
-                            raw_ips, ttl = task.result()
-                            ips = [ip for ip in raw_ips
-                                   if _is_global_ip(ip)]
-                            if ips:
-                                results[qtype] = (ips, ttl)
-                            elif raw_ips:
-                                errors[qtype] = _AuthoritativeDnsError(
-                                    "only private/reserved answers "
-                                    "(rebinding blocked)")
-                            else:
-                                nodata.add(qtype)  # NOERROR, empty
-                        except Exception as exc:
-                            errors[qtype] = exc
-                    if 1 in results:
-                        break
-            finally:
-                for task in tasks.values():
-                    if not task.done():
-                        task.cancel()
-                # Lane1 #2: AWAIT the cancelled queries so their
-                # connections are actually closed/released before
-                # returning — fire-and-forget cancel left pooled
-                # and in-flight connections to die whenever the
-                # loop got around to it (or never, on shutdown).
-                await asyncio.gather(*tasks.values(),
-                                     return_exceptions=True)
-            for qtype in (1, 28):
-                if qtype in results:
-                    return results[qtype]
-            # Authoritative beats provider-error: NXDOMAIN on one
-            # qtype is a real answer even if the other qtype's
-            # query died on the wire.
-            for qtype in (1, 28):
-                if isinstance(errors.get(qtype),
-                              _AuthoritativeDnsError):
-                    raise errors[qtype]
-            for qtype in (1, 28):
-                if isinstance(errors.get(qtype),
-                              _ResponseMismatchError):
-                    raise errors[qtype]
-            if nodata == {1, 28}:
-                # Lane1 #4: both qtypes NOERROR-empty is an
-                # authoritative NODATA, not provider failure.
-                raise _NoDataError("no A/AAAA answer (NODATA)")
-            raise errors.get(1) or errors.get(28) or OSError(
-                "no A/AAAA answer")
+                raw_ips, ttl = await _bounded(1)
+                ips = [ip for ip in raw_ips if _is_global_ip(ip)]
+                if ips:
+                    return ips, ttl
+                a_error = _AuthoritativeDnsError(
+                    "only private/reserved answers "
+                    "(rebinding blocked)") if raw_ips else None
+            except _AuthoritativeDnsError:
+                raise
+            except Exception as exc:
+                raise exc
+            # A empty/private: try AAAA before giving up.
+            try:
+                raw_ips, ttl = await _bounded(28)
+            except _AuthoritativeDnsError:
+                raise
+            ips = [ip for ip in raw_ips if _is_global_ip(ip)]
+            if ips:
+                return ips, ttl
+            if raw_ips or a_error is not None:
+                raise _AuthoritativeDnsError(
+                    "only private/reserved answers "
+                    "(rebinding blocked)")
+            raise _NoDataError("no A/AAAA answer (NODATA)")
         finally:
             if budget_token is not None:
                 _attempt_budget.reset(budget_token)
@@ -1523,6 +1527,8 @@ class DohResolver:
         # LOW-15: honour short TTLs instead of flooring at 30s
         # (stale IPs after a fast rotation); ttl 0 = do not cache.
         if not ttl:
+            self._cache.pop(host, None)
+            self._disk_cache.pop(self._host_hash(host), None)
             return
         expiry = time.time() + min(ttl, 3600)
         entry = (list(ips), expiry, expiry + _STALE_IF_ERROR_S)

@@ -300,9 +300,10 @@ def test_a_aaaa_race_not_serialized():
     started = time.time()
     ips = asyncio.run(resolver.resolve_all("example.com"))
     elapsed = time.time() - started
-    # AAAA wins + 0.3s A-grace, well under serialized 0.65s+.
-    assert ips == ["2606:4700:4700::1111"]
-    assert elapsed < 0.55, elapsed
+    # Dec 20 detailed: A-first only (AAAA doubled upstream dials
+    # and was never used when A existed); A answer wins.
+    assert ips == ["93.184.216.34"]
+    assert elapsed < 0.9, elapsed
 
 
 # MED-6/7/8 capture: fake HTTP proxy --------------------------------------

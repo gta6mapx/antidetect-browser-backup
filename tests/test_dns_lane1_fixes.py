@@ -300,10 +300,9 @@ def test_cancelled_resolution_closes_inflight_and_no_cooldown():
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        # In-flight A/AAAA connections closed before the
-        # cancellation finished propagating (awaited, not
-        # fire-and-forget).
-        assert len(closed) == 2
+        # In-flight A connection closed before cancellation
+        # finished propagating (A-first since Dec 20 detailed).
+        assert len(closed) == 1
 
     asyncio.run(run())
     # Cancellation is not provider failure: no cooldown, no
