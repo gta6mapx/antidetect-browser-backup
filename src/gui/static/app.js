@@ -815,8 +815,20 @@ function bulkFailText(failed) {
     ? `; and ${failed.length - 5} more` : "");
 }
 async function bulkLaunch() {
+  // Re-entry guard: a second click while waves run must not start
+  // a second set of waves.
+  if (window._bulkLaunching) return;
   const names = selectedNames();
   if (names.length === 0) { toast("No profiles selected", "error"); return; }
+  window._bulkLaunching = true;
+  try {
+    await bulkLaunchWaves(names);
+  } finally {
+    window._bulkLaunching = false;
+  }
+}
+
+async function bulkLaunchWaves(names) {
   // Dec 20: other profiles seemed to start by themselves. The
   // selection persists across pages/filters, so an accidental
   // bulk Launch click starts every selected profile in waves.
@@ -826,6 +838,7 @@ async function bulkLaunch() {
     body: names.slice(0, 10).join(", ")
       + (names.length > 10 ? ` and ${names.length - 10} more` : ""),
     confirmLabel: "Launch all",
+    focusCancel: true,
   }))) return;
   // Dec 20: pending waves must be cancellable — Stop bumps the
   // generation and no further wave launches ("bake kud hote han
@@ -844,6 +857,9 @@ async function bulkLaunch() {
     return;
   }
   const gen = (window._bulkLaunchGen = (window._bulkLaunchGen || 0) + 1);
+  // Remember the wave names: selection is cleared below, but Stop
+  // must still be able to cancel server-queued launches by name.
+  window._bulkLaunchNames = names.slice();
   state.selected.clear(); renderBulkBar();
   // Smart: stagger launches to avoid overwhelming the system.
   // Launch in waves of 3 with 2s delay between waves.
@@ -874,7 +890,11 @@ async function bulkLaunch() {
 async function bulkStop() {
   // Cancel any pending bulk-launch waves first.
   window._bulkLaunchGen = (window._bulkLaunchGen || 0) + 1;
-  const names = selectedNames();
+  // Include the running wave's names (selection was cleared when
+  // the waves started) so queued launches get cancelled too.
+  const names = [...new Set([
+    ...selectedNames(), ...(window._bulkLaunchNames || [])])];
+  window._bulkLaunchNames = [];
   if (names.length === 0) { toast("No profiles selected", "error"); return; }
   // Smart: stop all in parallel (fast).
   const results = await Promise.allSettled(names.map(n => api.stop(n)));
@@ -3389,7 +3409,7 @@ document.addEventListener("keydown", (e) => {
  * the app's one styled replacement for the native browser dialog.
  * Resolves true on confirm, false on cancel / backdrop click / Escape. */
 let _confirmSettle = null;
-function psConfirm({ title, body, confirmLabel, danger } = {}) {
+function psConfirm({ title, body, confirmLabel, danger, focusCancel } = {}) {
   const bd = $("modal-confirm");
   if (!bd) return Promise.resolve(false);
   if (_confirmSettle) _confirmSettle(false); // never stack two dialogs
@@ -3400,7 +3420,9 @@ function psConfirm({ title, body, confirmLabel, danger } = {}) {
   ok.className = "ps-btn " + (danger ? "danger" : "primary");
   bd.hidden = false;
   // Focus the safe choice on destructive dialogs, the action otherwise.
-  (danger ? $("confirm-cancel") : ok).focus();
+  // focusCancel: multi-profile launch — a stray Enter/Space must
+  // not confirm starting many profiles.
+  ((danger || focusCancel) ? $("confirm-cancel") : ok).focus();
   return new Promise((resolve) => { _confirmSettle = resolve; });
 }
 function _settleConfirm(v) {

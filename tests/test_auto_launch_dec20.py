@@ -19,7 +19,7 @@ APP_JS = os.path.join(os.path.dirname(__file__), "..",
 
 def _bulk_launch_src():
     src = open(APP_JS, encoding="utf-8").read()
-    m = re.search(r"async function bulkLaunch\(\) \{.*?\n\}\n",
+    m = re.search(r"async function bulkLaunchWaves\(names\) \{.*?\n\}\n",
                   src, re.S)
     assert m
     return m.group(0)

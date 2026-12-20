@@ -468,13 +468,30 @@ def _issue_bulk_confirm(names, actor) -> str:
     return token
 
 
-def _bulk_confirm_ok(token, name) -> bool:
+def _bulk_confirm_ok(token, name, actor=None) -> bool:
     if not token:
         return False
     with _bulk_confirm_lock:
         entry = _bulk_confirm_tokens.get(token)
         return bool(entry and entry["expires"] >= time.time()
-                    and name in entry["names"])
+                    and name in entry["names"]
+                    and (actor is None
+                         or entry.get("actor") == actor))
+
+
+def _bulk_confirm_consume(token, name) -> None:
+    """Spend one confirmed name: a token launches each confirmed
+    profile at most once (Dec 20 late: tokens were replayable for
+    the whole 10-minute TTL, so a stray wave could relaunch the
+    same names without a fresh confirm)."""
+    if not token:
+        return
+    with _bulk_confirm_lock:
+        entry = _bulk_confirm_tokens.get(token)
+        if entry is not None:
+            entry["names"].discard(name)
+            if not entry["names"]:
+                del _bulk_confirm_tokens[token]
 
 
 def _launch_source(request) -> str:
@@ -484,8 +501,61 @@ def _launch_source(request) -> str:
     except Exception:
         source = ""
     source = str(source).strip().lower()
+    # Dec 20 late: a missing/unknown source used to default to
+    # "single", so a stale cached dashboard tab (pre-guard app.js
+    # sends no header) ran its bulk waves straight past the
+    # confirm-token guard. Unknown is now refused with a refresh
+    # remedy; the current dashboard always tags its launches.
     return source if source in ("single", "bulk", "api",
-                                "queue") else "single"
+                                "bulk-api", "queue") else "unknown"
+
+
+def _request_with_source(request, source):
+    """Copy of ``request`` with the launch source forced, so an
+    internal bulk/API call is attributed truthfully in the log
+    instead of masquerading as a dashboard single Open."""
+    import types
+    headers = {}
+    try:
+        for key, value in dict(
+                getattr(request, "headers", None) or {}).items():
+            headers[str(key).lower()] = value
+    except Exception:
+        pass
+    headers["x-launch-source"] = source
+    return types.SimpleNamespace(
+        state=getattr(request, "state", None),
+        headers=headers,
+        client=getattr(request, "client", None))
+
+
+# Burst guard for dashboard "single" launches (Dec 20 late): a
+# human clicking Open cannot start 4 different profiles inside
+# 5 seconds, but a bulk wave / script / second tab can. Confirmed
+# bulk (token) and API-key launches are exempt — they are explicit.
+_SINGLE_BURST_WINDOW_S = 5.0
+_SINGLE_BURST_MAX_DISTINCT = 3
+_single_launch_burst = {}  # actor -> [(ts, name), ...]
+_single_burst_lock = threading.Lock()
+
+
+def _single_burst_refused(actor, name) -> bool:
+    """True when this single launch would exceed the burst cap.
+    Records the launch when allowed; call only once the launch is
+    actually being published."""
+    now = time.time()
+    with _single_burst_lock:
+        recent = [(ts, n) for ts, n
+                  in _single_launch_burst.get(actor, [])
+                  if now - ts < _SINGLE_BURST_WINDOW_S]
+        distinct = {n for _ts, n in recent}
+        if name not in distinct \
+                and len(distinct) >= _SINGLE_BURST_MAX_DISTINCT:
+            _single_launch_burst[actor] = recent
+            return True
+        recent.append((now, name))
+        _single_launch_burst[actor] = recent
+        return False
 
 # running[name] = {"status": "starting"|"running"|"stopped"|"failed"|...,
 #                  "launched": LaunchedProfile|None,
@@ -1605,8 +1675,10 @@ def _v1_request():
                                     or record.get("id"))
     except Exception:
         pass
-    return types.SimpleNamespace(state=types.SimpleNamespace(
-        user={"username": actor, "role": "api"}))
+    return types.SimpleNamespace(
+        state=types.SimpleNamespace(
+            user={"username": actor, "role": "api"}),
+        headers={"x-launch-source": "api"}, client=None)
 
 
 def _v1_status(name):
@@ -4407,10 +4479,19 @@ def create_app() -> FastAPI:
     def launch_profile_endpoint(request: Request, name: str):
         """Start the profile's browser (visible window) in a daemon thread."""
         source = _launch_source(request)
+        if source == "unknown":
+            print("[LAUNCH] refused launch profile='%s' actor=%s: "
+                  "no launch source (stale dashboard?)"
+                  % (name, _actor(request)), flush=True)
+            raise HTTPException(
+                403, "dashboard is out of date — hard refresh "
+                     "(Ctrl+Shift+R) and open the profile again")
+        bulk_token = None
         if source == "bulk":
             headers = getattr(request, "headers", None) or {}
-            token = headers.get("x-bulk-confirm")
-            if not _bulk_confirm_ok(token, name):
+            bulk_token = headers.get("x-bulk-confirm")
+            if not _bulk_confirm_ok(bulk_token, name,
+                                    actor=_actor(request)):
                 print("[LAUNCH] refused bulk launch profile='%s' "
                       "actor=%s: no valid confirm token"
                       % (name, _actor(request)), flush=True)
@@ -4522,6 +4603,21 @@ def create_app() -> FastAPI:
                 raise HTTPException(
                     409, "profile '%s' is already %s"
                     % (name, entry["status"]))
+            if source == "single" and _single_burst_refused(
+                    _actor(request), name):
+                profile_lock.release()
+                print("[LAUNCH] refused burst launch profile='%s' "
+                      "actor=%s: more than %d distinct single "
+                      "launches in %.0fs (bulk needs confirm)"
+                      % (name, _actor(request),
+                         _SINGLE_BURST_MAX_DISTINCT,
+                         _SINGLE_BURST_WINDOW_S), flush=True)
+                raise HTTPException(
+                    429, "too many profiles opened at once — "
+                         "use bulk Launch (with confirm) or wait "
+                         "a few seconds")
+            if source == "bulk":
+                _bulk_confirm_consume(bulk_token, name)
             _running[name] = {"status": "downloading" if not binary_ok else "starting",
                               "phase": "downloading",
                               "launched": None, "error": None,
@@ -4753,7 +4849,8 @@ def create_app() -> FastAPI:
               % _actor(request), flush=True)
 
         def _one(name):
-            return launch_profile_endpoint(request, name)
+            return launch_profile_endpoint(
+                _request_with_source(request, "bulk-api"), name)
         _names, _trunc = _bulk_names(body)
         out = _bulk_results(_names, _one)
         out["truncated"] = _trunc
