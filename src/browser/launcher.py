@@ -93,6 +93,30 @@ def _clean_profile_cache(user_data_dir: str) -> None:
                         pass
 
 
+def _assert_no_live_profile_browser(user_data_dir: str) -> None:
+    """Abort launch when a live browser already owns this profile dir.
+
+    Dec 21: the log showed ONE launch request yet baqi windows khud
+    khul gaye — a previous session's Camoufox survived detached, the
+    stale-lock check printed "browser for this profile still
+    running; keeping lock" and launch proceeded anyway, so Firefox
+    remoted into the orphan instance and opened new + session-restore
+    windows. A second launch on a live profile dir is never correct:
+    refuse loudly with the recovery action. The orphan is never
+    signalled and no profile data is touched.
+    """
+    from src.profiles.locks import live_browser_processes
+    live = live_browser_processes(user_data_dir)
+    if live:
+        pids = ", ".join(str(p["pid"]) for p in live)
+        print("[LOCK] browser for this profile still running "
+              "(pid %s); refusing second launch" % pids, flush=True)
+        raise RuntimeError(
+            "profile browser window from a previous session is "
+            "still running (pid %s) — close that window first, "
+            "then open the profile again" % pids)
+
+
 def _clear_stale_locks(user_data_dir: str) -> None:
     """Remove stale Firefox profile lock files left by crashed instances.
 
@@ -1571,6 +1595,7 @@ def launch_profile(persona: dict, headless: bool = False) -> LaunchedProfile:
     persona = resolve_launch_persona(persona)
     kwargs = _prepare_launch_kwargs(persona, headless=headless)
     os.makedirs(kwargs["user_data_dir"], exist_ok=True)
+    _assert_no_live_profile_browser(kwargs["user_data_dir"])
     _clear_stale_locks(kwargs["user_data_dir"])
     _fix_broken_search_engine(kwargs["user_data_dir"])
     # NOTE: Do NOT clear session restore data here.
@@ -1911,6 +1936,7 @@ def launch_profile_on(playwright, persona: dict, headless: bool = False) -> Shar
     kwargs = _prepare_launch_kwargs(persona, headless=headless)
     os.makedirs(kwargs["user_data_dir"], exist_ok=True)
     # M12 parity with launch_profile: stale locks + search fix.
+    _assert_no_live_profile_browser(kwargs["user_data_dir"])
     _clear_stale_locks(kwargs["user_data_dir"])
     _fix_broken_search_engine(kwargs["user_data_dir"])
     # Same authenticated-SOCKS relay as launch_profile (see there).

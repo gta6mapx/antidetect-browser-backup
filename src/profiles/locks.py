@@ -261,6 +261,88 @@ def pid_alive(pid, create_time=None) -> bool:
     return True
 
 
+#: Cmdline flags that pin a browser process to a profile dir:
+#: Firefox/Camoufox ``-profile <dir>``, Chromium
+#: ``--user-data-dir=<dir>``.
+_PROFILE_DIR_FLAGS = ("-profile", "--profile", "--user-data-dir",
+                      "-user-data-dir")
+
+#: One process-table scan serves every staleness check for this
+#: long (dashboard list polls call _is_stale per profile).
+_LIVE_SCAN_TTL_S = 2.0
+_live_scan_cache = {"at": 0.0, "by_dir": {}}
+
+
+def _live_scan_cache_clear():
+    _live_scan_cache.update({"at": 0.0, "by_dir": {}})
+
+
+def _norm_dir(path):
+    return os.path.normcase(os.path.normpath(str(path)))
+
+
+def _scan_live_browser_dirs():
+    """{norm profile dir: [{pid, create_time}]} from the process table.
+
+    Dec 21 orphan hole: recorded browser identities can be dead or
+    empty while the actual Camoufox window process survives a
+    dashboard exit (detached; driver root died, window child lived).
+    The lock then looked stale, startup swept it, and the next launch
+    on the same user_data_dir remoted into the orphan Firefox,
+    opening new + session-restore windows — "ak profile open karta
+    hon, baqi khud open ho jate hain" with only ONE launch request in
+    the log. Exact-dir cmdline evidence is the ground truth recorded
+    identities missed. AccessDenied cmdlines are skipped (unknown,
+    never guessed live here); nothing is ever signalled.
+    """
+    now = time.monotonic()
+    if now - _live_scan_cache["at"] < _LIVE_SCAN_TTL_S:
+        return _live_scan_cache["by_dir"]
+    by_dir = {}
+    try:
+        import psutil
+        for proc in psutil.process_iter(
+                ["pid", "cmdline", "create_time"]):
+            pid = proc.info.get("pid")
+            if not pid or pid == os.getpid():
+                continue
+            cmdline = proc.info.get("cmdline")
+            if not cmdline:
+                continue
+            parts = [str(p).strip('"') for p in cmdline]
+            dirs = []
+            for i, part in enumerate(parts):
+                flag, sep, value = part.partition("=")
+                if flag in _PROFILE_DIR_FLAGS:
+                    if sep and value:
+                        dirs.append(value)
+                    elif i + 1 < len(parts):
+                        dirs.append(parts[i + 1])
+            for raw in dirs:
+                if not os.path.isabs(raw):
+                    try:
+                        raw = os.path.join(proc.cwd(), raw)
+                    except Exception:
+                        continue
+                by_dir.setdefault(_norm_dir(raw), []).append(
+                    {"pid": int(pid),
+                     "create_time": proc.info.get("create_time")})
+    except Exception:
+        # No psutil / scan failure: recorded-identity checks remain;
+        # never fabricate a live owner.
+        by_dir = {}
+    _live_scan_cache.update({"at": now, "by_dir": by_dir})
+    return by_dir
+
+
+def live_browser_processes(user_data_dir):
+    """Live processes pinning exactly ``user_data_dir`` (may be [])."""
+    if not user_data_dir:
+        return []
+    return list(_scan_live_browser_dirs().get(
+        _norm_dir(user_data_dir), []))
+
+
 def read_lock(profile_name, base_dir=None):
     """Parsed lock info for a profile, or None when unlocked/unreadable."""
     try:
@@ -272,13 +354,18 @@ def read_lock(profile_name, base_dir=None):
         return None
 
 
-def _is_stale(info):
-    """Stale only when owner AND recorded browser processes are dead.
+def _is_stale(info, base_dir=None):
+    """Stale only when owner AND browser processes are dead.
 
     Dashboard-crash orphan flaw (Lane F): the owner PID is the
     dashboard; a crashed dashboard with a surviving browser must keep
     the lock until that browser is proven dead (create-time checked,
     so a recycled browser PID does not block takeover forever).
+
+    Dec 21: recorded identities alone are not proof — they can be
+    dead/empty while the window process survives. A live process
+    pinning the exact profile dir also keeps the lock (see
+    :func:`_scan_live_browser_dirs`).
     """
     if not info:
         return True
@@ -293,6 +380,11 @@ def _is_stale(info):
         browser_pid = browser.get("pid")
         if browser_pid and browser_pid != os.getpid() and pid_alive(
                 browser_pid, browser.get("create_time")):
+            return False
+    profile = info.get("profile")
+    if profile:
+        root = base_dir or _paths.profiles_dir()
+        if live_browser_processes(os.path.join(root, str(profile))):
             return False
     return True
 
@@ -427,6 +519,19 @@ def acquire_profile_lock(profile_name, owner="gui", engine=None,
     other's fresh lock.
     """
     path = lock_path(profile_name, base_dir)
+    # Dec 21: an orphan browser can own the profile dir with NO lock
+    # file at all (swept by an older build / release raced exit).
+    # Acquiring then launching remotes into that orphan window.
+    # Refuse with the recovery action; never signal the orphan.
+    _root = base_dir or _paths.profiles_dir()
+    _live = live_browser_processes(
+        os.path.join(_root, str(profile_name)))
+    if _live:
+        raise ProfileLockedError(profile_name, {
+            "profile": str(profile_name),
+            "owner": "a browser window from a previous session "
+                     "(close that window first, then open again)",
+            "browser_processes": _live})
     token = secrets.token_hex(16)
     holder_pid = int(pid) if pid is not None else os.getpid()
     info = {
@@ -449,7 +554,7 @@ def acquire_profile_lock(profile_name, owner="gui", engine=None,
             try:
                 with _mutation_guard(path):
                     existing = read_lock(profile_name, base_dir)
-                    if existing is not None and not _is_stale(existing):
+                    if existing is not None and not _is_stale(existing, base_dir):
                         raise ProfileLockedError(profile_name, existing)
                     if existing is None:
                         age = _file_age_s(path)
@@ -489,9 +594,10 @@ def acquire_profile_lock(profile_name, owner="gui", engine=None,
                              read_lock(profile_name, base_dir))
 
 
-def lock_is_stale(info):
-    """Public staleness check (owner AND recorded browsers dead)."""
-    return _is_stale(info)
+def lock_is_stale(info, base_dir=None):
+    """Public staleness check (owner AND browsers dead, incl. the
+    exact-profile-dir live-process evidence)."""
+    return _is_stale(info, base_dir)
 
 
 def browser_processes_alive(info):
@@ -578,7 +684,7 @@ def sweep_orphan_locks(base_dir=None):
                         info = None
                 except (OSError, ValueError):
                     info = None
-                if info is not None and not _is_stale(info):
+                if info is not None and not _is_stale(info, base_dir):
                     continue
                 if info is None:
                     age = _file_age_s(path)

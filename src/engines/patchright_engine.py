@@ -1199,6 +1199,8 @@ class PatchrightEngine(Engine):
             raise
         user_data_dir = kwargs.pop("user_data_dir")
         os.makedirs(user_data_dir, exist_ok=True)
+        from src.browser.launcher import _assert_no_live_profile_browser
+        _assert_no_live_profile_browser(user_data_dir)
         _clear_stale_singleton_locks(user_data_dir)
         # WebRTC policy belt-and-braces: the launch switch plus the
         # matching profile preference, rewritten every launch so a
