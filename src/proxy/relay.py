@@ -324,9 +324,13 @@ class LocalProxyRelay:
         self._doh_resolver = None
         if self._dns_plan:
             from src.proxy.dns_doh import DohResolver
+            import os as _os
+            from src.paths import data_dir as _data_dir
             self._doh_resolver = DohResolver(
                 self._proxy, self._dns_plan["doh_url"],
-                chain=self._dns_plan.get("doh_chain"))
+                chain=self._dns_plan.get("doh_chain"),
+                cache_path=_os.path.join(
+                    _data_dir(), "dns-cache.json"))
         self._alived_interval = alived_interval
         self._check_host = check_host
         self._check_port = check_port

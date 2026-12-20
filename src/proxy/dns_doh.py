@@ -77,8 +77,12 @@ local-DNS path.
 import asyncio
 import base64
 import contextvars
+import hashlib
 import ipaddress
+import json
 import logging
+import os
+import random
 import secrets
 import ssl
 import struct
@@ -140,7 +144,16 @@ _STALE_IF_ERROR_S = 3600.0
 _HEDGE_DELAY_S = 2.5
 _TIMEOUT_COOLDOWN_S = 10.0
 _MAX_ATTEMPT_TIMEOUT_S = 12.0
-_MAX_PARALLEL = 16
+# Dec 20 d220f5d: 16 hosts x hedged providers x A/AAAA race was
+# up to ~160 concurrent SOCKS dials through one Decodo session;
+# upstream refused CONNECTs and every provider timed out. Cap
+# host resolutions, hedged providers per host, and total DoH
+# queries in flight -- pooled keep-alive makes 2 hosts plenty.
+_MAX_PARALLEL = 2
+_MAX_DOH_QUERIES = 4
+_MAX_HEDGED_PROVIDERS = 2
+_REFUSAL_BACKOFF_BASE_S = 0.5
+_REFUSAL_BACKOFF_CAP_S = 4.0
 _MAX_POOL = 8
 #: Same provider+error-kind failure is logged at most this often:
 #: a dead DoH path fails every hostname, and the console/log must
@@ -862,7 +875,7 @@ class DohResolver:
     def __init__(self, proxy, doh_url=None, timeout=_ATTEMPT_TIMEOUT_S,
                  chain=None, total_budget=_TOTAL_BUDGET_S,
                  cooldown=_PROVIDER_COOLDOWN_S,
-                 hedge_delay=_HEDGE_DELAY_S):
+                 hedge_delay=_HEDGE_DELAY_S, cache_path=None):
         self._proxy = dict(proxy)
         if chain:
             entries = [(str(label), str(url)) for label, url in chain]
@@ -888,8 +901,34 @@ class DohResolver:
         self._cache = {}       # host -> ([ips], expiry)
         self._negative = {}    # host -> expiry
         self._inflight = {}    # host -> asyncio.Task
-        self._sem = asyncio.Semaphore(_MAX_PARALLEL)
-        self._pool_lock = asyncio.Lock()
+        # Loop-bound primitives are created lazily per loop:
+        # a contended semaphore binds to its first loop, and a
+        # resolver reused on a new loop (tests, relay restart)
+        # must not die with "bound to a different event loop".
+        self._sem = None
+        self._sem_loop = None
+        self._query_sem = None
+        self._query_sem_loop = None
+        self._refusal_streak = 0
+        self._refused_until = 0.0
+        # Persistent cache (Dec 20): a relaunch must not brick
+        # known hosts while DoH through the proxy is failing.
+        # Hostnames are stored ONLY as salted-by-scope hashes,
+        # scope = proxy endpoint + provider chain (no credentials,
+        # no visited hostname ever on disk).
+        self._cache_path = cache_path
+        scope_src = json.dumps(
+            [str(self._proxy.get("type") or ""),
+             str(self._proxy.get("host") or ""),
+             int(self._proxy.get("port") or 0),
+             [p["url"] for p in self._providers]],
+            separators=(",", ":"))
+        self._cache_scope = hashlib.sha256(
+            scope_src.encode()).hexdigest()
+        self._disk_cache = {}
+        self._load_disk_cache()
+        self._pool_lock = None
+        self._pool_lock_loop = None
         self._fail_logged = {}  # error kind -> last log time
         self._fallback_logged = {}  # (from,to) -> last log time
 
@@ -938,6 +977,89 @@ class DohResolver:
         if nxt is not None:
             _log.warning("[DNS] using fallback provider %s…",
                          nxt["label"])
+
+    def _host_sem(self):
+        loop = asyncio.get_running_loop()
+        if self._sem is None or self._sem_loop is not loop:
+            self._sem = asyncio.Semaphore(_MAX_PARALLEL)
+            self._sem_loop = loop
+        return self._sem
+
+    def _query_semaphore(self):
+        loop = asyncio.get_running_loop()
+        if self._query_sem is None \
+                or self._query_sem_loop is not loop:
+            self._query_sem = asyncio.Semaphore(_MAX_DOH_QUERIES)
+            self._query_sem_loop = loop
+        return self._query_sem
+
+    def _pool_lock_for(self):
+        loop = asyncio.get_running_loop()
+        if self._pool_lock is None \
+                or self._pool_lock_loop is not loop:
+            self._pool_lock = asyncio.Lock()
+            self._pool_lock_loop = loop
+        return self._pool_lock
+
+    def _host_hash(self, host):
+        return hashlib.sha256(
+            (self._cache_scope + ":" + host).encode()).hexdigest()
+
+    def _load_disk_cache(self):
+        if not self._cache_path:
+            return
+        try:
+            with open(self._cache_path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            entries = (data.get(self._cache_scope) or {}) \
+                if isinstance(data, dict) else {}
+            now = time.time()
+            for key, value in entries.items():
+                try:
+                    ips, expiry, stale_until = value
+                    ips = [str(ip) for ip in ips
+                           if _is_global_ip(str(ip))]
+                    if ips and float(stale_until) > now:
+                        self._disk_cache[str(key)] = (
+                            ips, float(expiry), float(stale_until))
+                except Exception:
+                    continue
+        except Exception:
+            self._disk_cache = {}
+
+    def _save_disk_cache(self):
+        if not self._cache_path:
+            return
+        try:
+            data = {}
+            try:
+                with open(self._cache_path,
+                          encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                pass
+            entries = dict(self._disk_cache)
+            while len(entries) > 512:
+                entries.pop(min(entries,
+                                key=lambda k: entries[k][2]))
+            data[self._cache_scope] = {
+                k: [list(v[0]), v[1], v[2]]
+                for k, v in entries.items()}
+            parent = os.path.dirname(
+                os.path.abspath(self._cache_path))
+            os.makedirs(parent, exist_ok=True)
+            tmp = self._cache_path + ".tmp-%d" % os.getpid()
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, self._cache_path)
+        except Exception:
+            pass  # cache is an optimisation, never a failure
 
     @property
     def doh_host(self):
@@ -988,6 +1110,13 @@ class DohResolver:
         cached = self._cache.get(key)
         if cached and cached[1] > now:
             return list(cached[0])
+        if not cached:
+            disk = self._disk_cache.get(self._host_hash(key))
+            if disk and disk[2] > now:
+                self._cache[key] = disk
+                cached = disk
+                if disk[1] > now:
+                    return list(disk[0])
         if cached and len(cached) > 2 and cached[2] <= now:
             self._cache.pop(key, None)  # beyond stale window
         # Expired-but-stale entry kept for stale-if-error (Dec 20:
@@ -1080,6 +1209,17 @@ class DohResolver:
         ruleset/reset refusal must not cool down the whole chain
         and brick browsing when a fresh connection would pass.
         Authoritative/mismatch answers are never retried."""
+        # Global refusal gate: after an upstream refusal, EVERY
+        # new provider attempt waits out the backoff, not just
+        # the retry -- hedged fallbacks otherwise stampede the
+        # same limited session immediately.
+        wait = self._refused_until - time.monotonic()
+        if wait > 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.5:
+                raise asyncio.TimeoutError(
+                    "DoH refusal backoff exceeds budget")
+            await asyncio.sleep(min(wait, remaining - 0.1))
         try:
             return await self._resolve_via(provider, host, budget)
         except (_AuthoritativeDnsError, _ResponseMismatchError):
@@ -1089,6 +1229,21 @@ class DohResolver:
                     "connect_refused", "upstream_refused",
                     "connection_closed", "connection_reset"):
                 raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.5:
+                raise
+            # Backoff+jitter: an upstream that just refused
+            # CONNECT (session/concurrency limit) must not be
+            # hammered by every hedged provider/host at once.
+            backoff = min(
+                _REFUSAL_BACKOFF_CAP_S,
+                _REFUSAL_BACKOFF_BASE_S
+                * (2 ** min(self._refusal_streak, 3)))
+            self._refusal_streak += 1
+            self._refused_until = time.monotonic() + backoff
+            await asyncio.sleep(min(
+                remaining - 0.1,
+                backoff + random.uniform(0, 0.25)))
             remaining = deadline - time.monotonic()
             if remaining <= 0.5:
                 raise
@@ -1122,7 +1277,7 @@ class DohResolver:
         instead of bricking a known host; fail-closed otherwise,
         hostname never handed to the upstream resolver.
         """
-        async with self._sem:
+        async with self._host_sem():
             deadline = time.monotonic() + self._total_budget
             order, claimed = self._provider_order()
             hedge = min(self._hedge_delay,
@@ -1148,6 +1303,7 @@ class DohResolver:
                 while True:
                     now = time.monotonic()
                     while next_index < len(order) \
+                            and len(tasks) < _MAX_HEDGED_PROVIDERS \
                             and deadline - now > 0 \
                             and (not tasks or now >= hedge_at):
                         provider = order[next_index]
@@ -1161,7 +1317,8 @@ class DohResolver:
                     if not tasks:
                         break
                     wait_for = deadline - time.monotonic()
-                    if next_index < len(order):
+                    if next_index < len(order) \
+                            and len(tasks) < _MAX_HEDGED_PROVIDERS:
                         wait_for = min(wait_for,
                                        hedge_at - time.monotonic())
                     done, _pending = await asyncio.wait(
@@ -1195,6 +1352,8 @@ class DohResolver:
                                 if not ema else \
                                 0.5 * ema + 0.5 * latency
                             self._last_good = provider
+                            self._refusal_streak = 0
+                            self._refused_until = 0.0
                             provider["needs_probe"] = False
                             provider["cooldown_until"] = 0.0
                             await _cancel_pending()
@@ -1233,6 +1392,9 @@ class DohResolver:
                         if not earlier_pending:
                             await _cancel_pending()
                             self._cache.pop(host, None)
+                            self._disk_cache.pop(
+                                self._host_hash(host), None)
+                            self._save_disk_cache()
                             self._store_negative(host)
                             raise OSError(
                                 "DoH resolution failed for %s: %s"
@@ -1286,8 +1448,11 @@ class DohResolver:
             if attempt <= 0:
                 raise asyncio.TimeoutError(
                     "DoH attempt budget exhausted")
+            async def _bounded(qtype):
+                async with self._query_semaphore():
+                    return await self._query(host, qtype)
             tasks = {qtype: asyncio.ensure_future(asyncio.wait_for(
-                self._query(host, qtype), attempt))
+                _bounded(qtype), attempt))
                 for qtype in (1, 28)}
             results, errors, nodata = {}, {}, set()
             pending = set(tasks.values())
@@ -1360,8 +1525,11 @@ class DohResolver:
         if not ttl:
             return
         expiry = time.time() + min(ttl, 3600)
-        self._cache[host] = (list(ips), expiry,
-                             expiry + _STALE_IF_ERROR_S)
+        entry = (list(ips), expiry, expiry + _STALE_IF_ERROR_S)
+        self._cache[host] = entry
+        if self._cache_path:
+            self._disk_cache[self._host_hash(host)] = entry
+            self._save_disk_cache()
         while len(self._cache) > _MAX_CACHE:
             self._cache.pop(next(iter(self._cache)))
 
@@ -1369,7 +1537,7 @@ class DohResolver:
         return _current_provider.get() or self._providers[0]
 
     async def _acquire(self, provider):
-        async with self._pool_lock:
+        async with self._pool_lock_for():
             while provider["pool"]:
                 reader, writer = provider["pool"].pop()
                 if not writer.is_closing():
@@ -1403,7 +1571,7 @@ class DohResolver:
     async def _release(self, provider, reader, writer, reusable):
         if reusable and not writer.is_closing():
             try:
-                async with self._pool_lock:
+                async with self._pool_lock_for():
                     if len(provider["pool"]) < _MAX_POOL:
                         provider["pool"].append((reader, writer))
                         return

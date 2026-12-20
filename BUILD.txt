@@ -1,1 +1,1 @@
-2026-12-20 DNS hedged race + stale cache + adaptive timeout, identity drift re-baseline; OSS logic adopted within relay-DoH design, no hostname-to-proxy; tests passed Linux, design/Create Profile untouched; Windows test pending
+2026-12-20 DNS concurrency cap + refusal backoff + persistent hashed cache, identity language normalize; tests passed Linux, design/Create Profile untouched; Windows test pending

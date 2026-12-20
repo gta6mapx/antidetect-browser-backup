@@ -1479,6 +1479,21 @@ def _identity_health(page, persona, user_data_dir):
         if want is None:
             continue
         got = observed.get(field)
+        if field in ("language", "languages"):
+            # Representation, not identity: Camoufox may present
+            # base "de" / ["de"] for presented de-DE/[de-DE,de]
+            # (Dec 20 drift remained after re-baseline). Same base
+            # language everywhere = coherent; any foreign language
+            # (fr/en-US on a DE profile) still drifts.
+            def _bases(value):
+                vals = value if isinstance(value, (list, tuple)) \
+                    else [value]
+                return [str(v).replace("_", "-").split("-")[0]
+                        .lower() for v in vals if v]
+            want_bases, got_bases = _bases(want), _bases(got)
+            if want_bases and got_bases and all(
+                    b == want_bases[0] for b in got_bases):
+                continue
         if field == "hardwareConcurrency" and got in (
                 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 28, 32):
             # Vendor snaps min(pin, host affinity) to a plausible

@@ -203,8 +203,10 @@ def test_parallel_resolution_not_serialized():
     doh.shutdown()
     upstream.close()
     assert results == ["93.184.216.34"] * 10
-    # Serialized version took 3.05s; parallel + pool must be ~1x.
-    assert elapsed < 1.5, elapsed
+    # Serialized version took 3.05s. Dec 20: host concurrency
+    # capped at 2 (Decodo session overload), so 10 hosts take
+    # ~5 batches -- still well under serialized, never 1x.
+    assert elapsed < 2.5, elapsed
 
 
 def test_invalid_custom_doh_url_falls_back_and_validates():
