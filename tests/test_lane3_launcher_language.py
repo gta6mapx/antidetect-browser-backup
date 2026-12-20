@@ -74,7 +74,7 @@ def test_finalize_success_single_source_fr(monkeypatch):
     assert kwargs["locale"] == "fr-FR"
     assert kwargs["timezone_id"] == "Europe/Paris"
     assert kwargs["firefox_user_prefs"]["intl.accept_languages"] == \
-        "fr-FR,fr,en-US,en"
+        "fr-FR,fr"
 
 
 def test_finalize_failure_stored_coherent_loud(monkeypatch, capsys):
@@ -90,7 +90,7 @@ def test_finalize_failure_stored_coherent_loud(monkeypatch, capsys):
     assert kwargs["locale"] == "de-DE"          # not en-US
     assert kwargs["timezone_id"] == "Europe/Berlin"  # not host tz
     assert kwargs["firefox_user_prefs"]["intl.accept_languages"] == \
-        "de-DE,de,en-US,en"
+        "de-DE,de"
     assert "GeoIP exit lookup failed" in persona["_geoip_warning"]
     assert "WARNING" in capsys.readouterr().out
 
@@ -115,7 +115,7 @@ def test_real_ip_locale_header_agrees(monkeypatch):
     kwargs = launcher.build_launch_kwargs(_persona(proxy=None))
     assert kwargs["locale"] == "fr-FR"
     assert kwargs["firefox_user_prefs"]["intl.accept_languages"] == \
-        "fr-FR,fr,en-US,en"  # was de-DE from stored Berlin
+        "fr-FR,fr"  # was de-DE from stored Berlin
 
 
 def test_real_ip_failure_falls_back_stored_not_enus_host(monkeypatch):
@@ -128,7 +128,7 @@ def test_real_ip_failure_falls_back_stored_not_enus_host(monkeypatch):
     assert kwargs["locale"] == "de-DE"
     assert kwargs["timezone_id"] == "Europe/Berlin"
     assert kwargs["firefox_user_prefs"]["intl.accept_languages"] == \
-        "de-DE,de,en-US,en"
+        "de-DE,de"
     assert "real-IP GeoIP lookup failed" in persona["_geoip_warning"]
 
 
@@ -238,7 +238,7 @@ def test_stale_explicit_languages_ip_mode_and_header():
     assert launcher._languages_for_locale(
         {"language_mode": "ip", "locale": "uk-UA",
          "languages": ["uk-UA", "uk", "en"]}, "fr-FR") == \
-        ["fr-FR", "fr", "en-US", "en"]
+        ["fr-FR", "fr"]
     # Custom mode keeps the intentional-fallback rebase.
     assert launcher._languages_for_locale(
         {"language_mode": "custom", "locale": "de-DE",

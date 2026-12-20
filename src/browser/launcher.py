@@ -472,19 +472,62 @@ def _languages_for_locale(persona, locale) -> list:
     timezone. An explicit persona list is honoured only when its
     head already is that locale (derive_languages drops stale).
     """
-    from src.fingerprint.client_hints import derive_languages
-    merged = dict(persona or {}, locale=locale,
-                  language_mode="custom")
-    explicit = merged.get("languages")
-    # Ip mode: an explicit list written for another language is
-    # stale vs the exit locale -- drop it whole instead of
-    # rebasing its tail behind the exit language. (Custom mode
-    # keeps derive_languages' intentional-fallback rebase.)
-    if explicit and str((persona or {}).get("language_mode")
-                        or "ip").lower() == "ip" \
-            and str(explicit[0]).strip() != locale:
-        merged.pop("languages", None)
-    return derive_languages(merged)
+    explicit = (persona or {}).get("languages")
+    mode = str((persona or {}).get("language_mode")
+               or "ip").lower()
+    # Explicit custom choice respected verbatim when it heads
+    # with the presented locale.
+    if mode == "custom" and explicit \
+            and str(explicit[0]).strip() == locale:
+        return [str(item).strip() for item in explicit
+                if str(item).strip()]
+    # Ip mode (Husnain rule, Dec 20): exit IP country decides
+    # language -- presented locale + its base ONLY. No en-US
+    # tail (whoer fr/us flags on a DE profile) and no stale
+    # explicit list rebased behind it.
+    languages = [locale]
+    base = str(locale).split("-")[0]
+    if base and base != locale:
+        languages.append(base)
+    return languages
+
+
+def _apply_presented_language(kwargs, persona, locale):
+    """Pin navigator.language/languages + Accept-Language to the
+    presented locale list, so a stale profile pref or Camoufox
+    geoip statistical language cannot split them."""
+    if not locale:
+        return
+    languages = _languages_for_locale(persona, locale)
+    kwargs.setdefault("firefox_user_prefs", {})[
+        "intl.accept_languages"] = ",".join(languages)
+    config = kwargs.setdefault("config", {})
+    config["locale:all"] = ",".join(languages)
+    config["navigator.language"] = locale
+    config["headers.Accept-Language"] = ",".join(languages)
+
+
+def _primary_locale_for_geo(geo):
+    """Primary locale for the exit COUNTRY, generic mapping.
+
+    Camoufox get_geolocation picks a statistically weighted
+    language for the country (DE exit can yield fr), which
+    presented fr/us on a Frankfurt profile. Exit country
+    decides: DE -> de-DE, FR -> fr-FR, etc. via geosync.
+    """
+    loc = getattr(geo, "locale", None)
+    region = getattr(loc, "region", None)
+    if region:
+        try:
+            from src.proxy.geosync import suggest_locale
+            primary = suggest_locale(region)
+            if primary:
+                return primary
+        except Exception:
+            pass
+    if loc and loc.language and loc.region:
+        return "%s-%s" % (loc.language, loc.region)
+    return None
 
 
 def _locale_country(locale):
@@ -573,9 +616,7 @@ def _finalize_geoip_kwargs(persona, kwargs, lookup=None) -> dict:
             _bounded_public_ip(proxy_str)
         from camoufox.geolocation import get_geolocation
         geo = get_geolocation(ip)
-        loc = geo.locale
-        if loc and loc.language and loc.region:
-            geo_locale = "%s-%s" % (loc.language, loc.region)
+        geo_locale = _primary_locale_for_geo(geo)
         geo_tz = geo.timezone or None
     except Exception as exc:
         stored_locale, stored_tz = _coherent_stored_geo(persona)
@@ -658,11 +699,8 @@ def _finalize_geoip_kwargs(persona, kwargs, lookup=None) -> dict:
             print("[GEOIP] WARNING profile '%s': %s"
                   % (name, warning), flush=True)
     # Accept-Language from the final presented locale, always.
-    locale = kwargs.get("locale")
-    if locale:
-        kwargs.setdefault("firefox_user_prefs", {})[
-            "intl.accept_languages"] = ",".join(
-                _languages_for_locale(persona, locale))
+    _apply_presented_language(kwargs, persona,
+                              kwargs.get("locale"))
     return kwargs
 
 
@@ -691,10 +729,7 @@ def _detect_from_real_ip() -> tuple:
                   flush=True)
             return None, None
         geo = get_geolocation(ip)
-        loc = geo.locale
-        locale = None
-        if loc and loc.language and loc.region:
-            locale = "%s-%s" % (loc.language, loc.region)
+        locale = _primary_locale_for_geo(geo)
         tz = geo.timezone or None
         print("[LAUNCH] real-IP geoip: ip=%s locale=%s tz=%s"
               % (ip, locale, tz))
@@ -1074,9 +1109,8 @@ def build_launch_kwargs(persona: dict, headless: bool = False,
         kwargs["firefox_user_prefs"][
             "privacy.donottrackheader.enabled"] = dnt
         if kwargs.get("locale"):
-            kwargs["firefox_user_prefs"][
-                "intl.accept_languages"] = ",".join(
-                    _languages_for_locale(persona, kwargs["locale"]))
+            _apply_presented_language(
+                kwargs, persona, kwargs["locale"])
     except Exception:
         pass
     # Lane3 wiring: persona GPU edit applied via recorded pair.

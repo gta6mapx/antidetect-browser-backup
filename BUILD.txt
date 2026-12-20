@@ -1,1 +1,1 @@
-2026-12-20 Cache-bust + launch guard + DNS retry: static hash version no-store, bulk confirm token server guard, launch source logging, DNS error kinds + transient retry, WATCH never close live browser; tests 65 passed Linux, design/Create Profile untouched; Windows test pending
+2026-12-20 Language base-IP rule: exit country primary locale only (DE->de-DE,de no fr/en-US tail), navigator/Accept-Language pinned; tests passed Linux, design/Create Profile untouched; Windows test pending
