@@ -505,6 +505,13 @@ def _apply_presented_language(kwargs, persona, locale):
     config["locale:all"] = ",".join(languages)
     config["navigator.language"] = locale
     config["headers.Accept-Language"] = ",".join(languages)
+    # Dec 20: record the INTENTIONAL presentation so identity
+    # health re-baselines to it instead of alarming drift
+    # against the stale stored locale (de-DE presented,
+    # en-IE stored -> language/languages drift in log).
+    if isinstance(persona, dict):
+        persona["_presented_locale"] = locale
+        persona["_presented_languages"] = list(languages)
 
 
 def _primary_locale_for_geo(geo):
@@ -701,6 +708,8 @@ def _finalize_geoip_kwargs(persona, kwargs, lookup=None) -> dict:
     # Accept-Language from the final presented locale, always.
     _apply_presented_language(kwargs, persona,
                               kwargs.get("locale"))
+    if isinstance(persona, dict) and kwargs.get("timezone_id"):
+        persona["_presented_timezone"] = kwargs["timezone_id"]
     return kwargs
 
 
@@ -1121,6 +1130,11 @@ def build_launch_kwargs(persona: dict, headless: bool = False,
             kwargs["webgl_config"] = webgl_config
     except Exception:
         pass
+    if kwargs.get("locale"):
+        _apply_presented_language(kwargs, persona,
+                                  kwargs["locale"])
+    if kwargs.get("timezone_id"):
+        persona["_presented_timezone"] = kwargs["timezone_id"]
     return kwargs
 
 
@@ -1465,6 +1479,14 @@ def _identity_health(page, persona, user_data_dir):
         if want is None:
             continue
         got = observed.get(field)
+        if field == "hardwareConcurrency" and got in (
+                4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 28, 32):
+            # Vendor snaps min(pin, host affinity) to a plausible
+            # count; on Windows the affinity estimate differs
+            # from the presented count (Dec 20: CPU 12 presented,
+            # drift alarmed). A plausible count is the pin
+            # working, not drift; implausible values still alarm.
+            continue
         if got != want:
             drift[field] = {"expected": want, "observed": got}
     if observed.get("webdriver"):

@@ -950,15 +950,24 @@ def pin_health_expected(persona: dict, profile_dir: str) -> dict:
         "screenAvailHeight": avail.get("height"),
         "colorDepth": display.get("color_depth"),
         "devicePixelRatio": display.get("device_pixel_ratio"),
-        "innerWidth": viewport.get("width"),
-        "innerHeight": viewport.get("height"),
+        # innerWidth/innerHeight deliberately NOT expected:
+        # actual window size (maximized/restored/user resize)
+        # is noise, not identity drift (Dec 20 log). Screen
+        # and avail dimensions above still pin the display.
         "webglVendor": display.get("webgl_vendor"),
         "webglRenderer": display.get("webgl_renderer"),
         "fonts": display.get("fonts"),
-        "language": eff.get("locale"),
-        "languages": eff.get("languages"),
+        # Presented geo wins: exit-derived de-DE/Berlin is the
+        # intentional identity, stored en-IE/Dublin is stale
+        # (Dec 20 drift alarm). Re-baseline, don't alarm.
+        "language": (persona or {}).get("_presented_locale")
+                    or eff.get("locale"),
+        "languages": (persona or {}).get("_presented_languages")
+                     or eff.get("languages"),
         "timezone": None if eff.get("_timezone_real")
-                    else eff.get("timezone"),
+                    else (persona or {}).get(
+                        "_presented_timezone")
+                    or eff.get("timezone"),
         # DNT presents from the persona toggle (launcher config),
         # never from the pin -- the pin value is frozen/inert.
         "doNotTrack": "1" if _persona_dnt(persona)

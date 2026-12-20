@@ -47,8 +47,13 @@ def test_camoufox_touch_zero_without_proxy(monkeypatch):
     monkeypatch.setattr(launcher, "_geoip_db_ready", lambda: False)
     monkeypatch.setattr(launcher, "_maxminddb_available", lambda: False)
     kwargs = launcher.build_launch_kwargs(_persona(proxy=None))
-    assert kwargs["config"] == {"navigator.maxTouchPoints": 0,
-                                 "navigator.doNotTrack": "unspecified"}
+    # Dec 20: presented locale also pinned (de-DE/de only).
+    assert kwargs["config"] == {
+        "navigator.maxTouchPoints": 0,
+        "navigator.doNotTrack": "unspecified",
+        "locale:all": "de-DE,de",
+        "navigator.language": "de-DE",
+        "headers.Accept-Language": "de-DE,de"}
     assert kwargs["firefox_user_prefs"]["network.trr.mode"] == 5
 
 

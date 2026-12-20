@@ -135,6 +135,11 @@ DNS_MODES = ("auto", "doh", "proxy")
 
 _MAX_CACHE = 1024
 _NEGATIVE_TTL_S = 10.0
+_TRANSIENT_NEGATIVE_TTL_S = 3.0
+_STALE_IF_ERROR_S = 3600.0
+_HEDGE_DELAY_S = 2.5
+_TIMEOUT_COOLDOWN_S = 10.0
+_MAX_ATTEMPT_TIMEOUT_S = 12.0
 _MAX_PARALLEL = 16
 _MAX_POOL = 8
 #: Same provider+error-kind failure is logged at most this often:
@@ -809,6 +814,11 @@ async def _dial_upstream(proxy, host, port, timeout=10.0):
 #: keeps its old two-arg shape.
 _current_provider = contextvars.ContextVar(
     "doh_current_provider", default=None)
+#: Attempt budget for this resolution task: dial/TLS timeouts
+#: follow the adaptive attempt cap, not a fixed 6s that a slow
+#: proxy connect can exceed before the query even starts.
+_attempt_budget = contextvars.ContextVar(
+    "doh_attempt_budget", default=None)
 
 
 def _provider_state(label, url):
@@ -825,7 +835,8 @@ def _provider_state(label, url):
             # parallel traffic resumes; probe_claimed marks that
             # probe in flight so concurrent resolutions use the
             # fallback instead of stampeding the recovery.
-            "needs_probe": False, "probe_claimed": False}
+            "needs_probe": False, "probe_claimed": False,
+            "latency_ema": None}
 
 
 class DohResolver:
@@ -850,7 +861,8 @@ class DohResolver:
 
     def __init__(self, proxy, doh_url=None, timeout=_ATTEMPT_TIMEOUT_S,
                  chain=None, total_budget=_TOTAL_BUDGET_S,
-                 cooldown=_PROVIDER_COOLDOWN_S):
+                 cooldown=_PROVIDER_COOLDOWN_S,
+                 hedge_delay=_HEDGE_DELAY_S):
         self._proxy = dict(proxy)
         if chain:
             entries = [(str(label), str(url)) for label, url in chain]
@@ -871,6 +883,7 @@ class DohResolver:
         self._timeout = timeout
         self._total_budget = total_budget
         self._cooldown = cooldown
+        self._hedge_delay = hedge_delay
         self._last_good = None  # provider dict that last answered
         self._cache = {}       # host -> ([ips], expiry)
         self._negative = {}    # host -> expiry
@@ -975,8 +988,11 @@ class DohResolver:
         cached = self._cache.get(key)
         if cached and cached[1] > now:
             return list(cached[0])
-        if cached:
-            self._cache.pop(key, None)  # expired: don't accumulate
+        if cached and len(cached) > 2 and cached[2] <= now:
+            self._cache.pop(key, None)  # beyond stale window
+        # Expired-but-stale entry kept for stale-if-error (Dec 20:
+        # deleting it bricked known hosts when every provider
+        # timed out through the slow proxy).
         if self._negative.get(key, 0) <= now:
             self._negative.pop(key, None)
         if self._negative.get(key, 0) > now:
@@ -1041,7 +1057,7 @@ class DohResolver:
             order = [ready[-1]]
         return order, claimed
 
-    def _store_negative(self, host):
+    def _store_negative(self, host, ttl=_NEGATIVE_TTL_S):
         """Bounded negative cache (lane1 #5): fixed TTL, expired
         entries purged, size hard-capped at _MAX_CACHE with
         oldest-first eviction on EVERY insert path (the
@@ -1053,7 +1069,7 @@ class DohResolver:
         self._negative.pop(host, None)
         while len(self._negative) >= _MAX_CACHE:
             self._negative.pop(next(iter(self._negative)))
-        self._negative[host] = now + _NEGATIVE_TTL_S
+        self._negative[host] = now + ttl
 
     async def _resolve_via_retry_once(self, provider, host,
                                       budget, deadline):
@@ -1087,72 +1103,155 @@ class DohResolver:
                 provider, host, min(budget, remaining))
 
     async def _resolve_uncached(self, host):
+        """Hedged provider race (Dec 20 log 379a505).
+
+        Sequential chain cost 6s x 5 providers through Husnain's
+        slow Decodo exit: every provider timed out, fail-closed,
+        pages stalled. Now the primary (country pin) starts
+        first and alone; only if it has not answered within the
+        hedge delay does the next provider start in parallel,
+        Google still last. First success wins, losers are
+        cancelled (no cooldown for a cancelled loser). A fast
+        primary is still the ONLY provider queried, so the
+        country pin is preserved whenever it is healthy.
+        Authoritative NXDOMAIN/NODATA from the earliest provider
+        still stops everything and evicts any stale entry; a
+        later provider's authoritative answer only counts once
+        every earlier provider has failed. On total failure a
+        stale positive entry (expired <=1h ago) is served
+        instead of bricking a known host; fail-closed otherwise,
+        hostname never handed to the upstream resolver.
+        """
         async with self._sem:
             deadline = time.monotonic() + self._total_budget
             order, claimed = self._provider_order()
-            tried = []  # (provider, error-kind), actually tried
+            hedge = min(self._hedge_delay,
+                        self._total_budget / (len(order) + 1)) \
+                if len(order) > 1 else self._hedge_delay
+            tried = []
             last_exc = None
             last_provider = None
+            authoritative = None  # (index, provider, exc)
+            tasks = {}  # task -> (index, provider, started)
+            next_index = 0
+            hedge_at = 0.0
+
+            async def _cancel_pending():
+                for task in tasks:
+                    task.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks,
+                                         return_exceptions=True)
+                tasks.clear()
+
             try:
-                for index, provider in enumerate(order):
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
+                while True:
+                    now = time.monotonic()
+                    while next_index < len(order) \
+                            and deadline - now > 0 \
+                            and (not tasks or now >= hedge_at):
+                        provider = order[next_index]
+                        task = asyncio.ensure_future(
+                            self._resolve_via_retry_once(
+                                provider, host,
+                                deadline - now, deadline))
+                        tasks[task] = (next_index, provider, now)
+                        next_index += 1
+                        hedge_at = now + hedge
+                    if not tasks:
                         break
-                    # Lane1 #3: reserve an equal share of the
-                    # remaining budget for every provider still
-                    # to come, so hanging early providers cannot
-                    # starve the later chain (incl. Google last)
-                    # out of the total budget. Fast failures hand
-                    # their unused share to the next provider.
-                    budget = min(self._timeout,
-                                 remaining / (len(order) - index))
-                    try:
-                        ips, ttl = await self._resolve_via_retry_once(
-                            provider, host, budget, deadline)
-                    except _AuthoritativeDnsError as exc:
-                        # NXDOMAIN / NODATA / private-only:
-                        # authoritative, the next provider would
-                        # answer the same. No fallback, no
-                        # cooldown (provider is healthy).
-                        self._last_good = provider
-                        provider["needs_probe"] = False
-                        provider["cooldown_until"] = 0.0
-                        self._store_negative(host)
-                        raise OSError(
-                            "DoH resolution failed for %s: %s"
-                            % (host, exc)) from exc
-                    except _ResponseMismatchError as exc:
-                        # Lane1 #4: fall back, but no cooldown —
-                        # a wrong-hostname response must not
-                        # cool down every provider.
+                    wait_for = deadline - time.monotonic()
+                    if next_index < len(order):
+                        wait_for = min(wait_for,
+                                       hedge_at - time.monotonic())
+                    done, _pending = await asyncio.wait(
+                        set(tasks), timeout=max(0.0, wait_for),
+                        return_when=asyncio.FIRST_COMPLETED)
+                    if not done:
+                        if time.monotonic() >= deadline:
+                            for task, (index, provider, _st) \
+                                    in list(tasks.items()):
+                                tried.append((provider, "timeout"))
+                                provider["cooldown_until"] = \
+                                    time.monotonic() + min(
+                                        self._cooldown,
+                                        _TIMEOUT_COOLDOWN_S)
+                                provider["needs_probe"] = True
+                                last_provider = provider
+                                last_exc = asyncio.TimeoutError()
+                            await _cancel_pending()
+                            break
+                        continue  # hedge: start next provider
+                    for task in done:
+                        index, provider, started = tasks.pop(task)
+                        if task.cancelled():
+                            continue
+                        exc = task.exception()
+                        if exc is None:
+                            ips, ttl = task.result()
+                            latency = time.monotonic() - started
+                            ema = provider.get("latency_ema")
+                            provider["latency_ema"] = latency \
+                                if not ema else \
+                                0.5 * ema + 0.5 * latency
+                            self._last_good = provider
+                            provider["needs_probe"] = False
+                            provider["cooldown_until"] = 0.0
+                            await _cancel_pending()
+                            self._store(host, ips, ttl)
+                            return ips
+                        if isinstance(exc, _AuthoritativeDnsError):
+                            self._last_good = provider
+                            provider["needs_probe"] = False
+                            provider["cooldown_until"] = 0.0
+                            if authoritative is None \
+                                    or index < authoritative[0]:
+                                authoritative = (index, provider, exc)
+                            continue
                         tried.append((provider,
                                       _doh_error_kind(exc)))
                         last_exc, last_provider = exc, provider
+                        if isinstance(exc, _ResponseMismatchError):
+                            pass  # fallback, no cooldown (lane1 #4)
+                        else:
+                            cooldown = self._cooldown
+                            if _doh_error_kind(exc) == "timeout":
+                                cooldown = min(
+                                    cooldown, _TIMEOUT_COOLDOWN_S)
+                            provider["cooldown_until"] = \
+                                time.monotonic() + cooldown
+                            provider["needs_probe"] = True
                         nxt = order[index + 1] \
                             if index + 1 < len(order) else None
-                        if nxt is not None and \
-                                deadline - time.monotonic() > 0:
+                        if nxt is not None:
                             self._log_fallback(provider, exc, nxt)
-                        continue
-                    except Exception as exc:
-                        tried.append((provider,
-                                      _doh_error_kind(exc)))
-                        last_exc, last_provider = exc, provider
-                        provider["cooldown_until"] = \
-                            time.monotonic() + self._cooldown
-                        provider["needs_probe"] = True
-                        nxt = order[index + 1] \
-                            if index + 1 < len(order) else None
-                        if nxt is not None and \
-                                deadline - time.monotonic() > 0:
-                            self._log_fallback(provider, exc, nxt)
-                        continue
-                    self._last_good = provider
-                    provider["needs_probe"] = False
-                    provider["cooldown_until"] = 0.0
-                    self._store(host, ips, ttl)
-                    return ips
-                self._store_negative(host)
+                    if authoritative is not None:
+                        a_index, a_provider, a_exc = authoritative
+                        earlier_pending = any(
+                            idx < a_index
+                            for idx, _p, _s in tasks.values())
+                        if not earlier_pending:
+                            await _cancel_pending()
+                            self._cache.pop(host, None)
+                            self._store_negative(host)
+                            raise OSError(
+                                "DoH resolution failed for %s: %s"
+                                % (host, a_exc)) from a_exc
+                    if not tasks and next_index >= len(order):
+                        break
+                    if not tasks:
+                        hedge_at = 0.0  # all failed: next at once
+                # Total failure: stale-if-error before fail-closed.
+                cached = self._cache.get(host)
+                if cached and len(cached) > 2 \
+                        and cached[2] > time.time():
+                    _log.warning(
+                        "[DNS] all providers failed; serving "
+                        "stale cached answer (fail-closed "
+                        "preserved, no upstream DNS)")
+                    return list(cached[0])
+                self._store_negative(
+                    host, ttl=_TRANSIENT_NEGATIVE_TTL_S)
                 tried_ids = {id(p) for p, _k in tried}
                 self._log_failure(
                     last_exc, last_provider,
@@ -1163,10 +1262,10 @@ class DohResolver:
                 raise OSError("DoH resolution failed for %s: %s"
                               % (host, last_exc
                                  or "no A/AAAA answer"))
+            except asyncio.CancelledError:
+                await _cancel_pending()
+                raise
             finally:
-                # Release half-open probe claims on every path
-                # (success, failure, authoritative, cancel) so
-                # a claim can never wedge a provider shut.
                 for provider in claimed:
                     provider["probe_claimed"] = False
 
@@ -1176,8 +1275,14 @@ class DohResolver:
         NXDOMAIN/private-only, other exceptions for provider
         failure (caller falls back)."""
         token = _current_provider.set(provider)
+        budget_token = None
         try:
-            attempt = min(self._timeout, budget)
+            ema = provider.get("latency_ema")
+            cap = self._timeout if not ema else min(
+                _MAX_ATTEMPT_TIMEOUT_S,
+                max(self._timeout, 2.5 * ema))
+            attempt = min(cap, budget)
+            budget_token = _attempt_budget.set(attempt)
             if attempt <= 0:
                 raise asyncio.TimeoutError(
                     "DoH attempt budget exhausted")
@@ -1245,6 +1350,8 @@ class DohResolver:
             raise errors.get(1) or errors.get(28) or OSError(
                 "no A/AAAA answer")
         finally:
+            if budget_token is not None:
+                _attempt_budget.reset(budget_token)
             _current_provider.reset(token)
 
     def _store(self, host, ips, ttl):
@@ -1252,8 +1359,9 @@ class DohResolver:
         # (stale IPs after a fast rotation); ttl 0 = do not cache.
         if not ttl:
             return
-        self._cache[host] = (list(ips),
-                             time.time() + min(ttl, 3600))
+        expiry = time.time() + min(ttl, 3600)
+        self._cache[host] = (list(ips), expiry,
+                             expiry + _STALE_IF_ERROR_S)
         while len(self._cache) > _MAX_CACHE:
             self._cache.pop(next(iter(self._cache)))
 
@@ -1266,9 +1374,10 @@ class DohResolver:
                 reader, writer = provider["pool"].pop()
                 if not writer.is_closing():
                     return reader, writer, True
+        dial_timeout = _attempt_budget.get() or self._timeout
         reader, writer = await _dial_upstream(
             self._proxy, provider["host"], provider["port"],
-            self._timeout)
+            dial_timeout)
         try:
             if provider["scheme"] == "https":
                 loop = asyncio.get_running_loop()
@@ -1278,7 +1387,7 @@ class DohResolver:
                                    writer.transport.get_protocol(),
                                    context,
                                    server_hostname=provider["host"]),
-                    self._timeout)
+                    dial_timeout)
                 writer._transport = new_transport
                 reader._transport = new_transport
         except BaseException:
