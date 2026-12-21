@@ -448,8 +448,13 @@ def test_multi_tags_and_bulk_verbs(gui, monkeypatch):
 
     # Bulk launch/stop/delete with a fake engine.
     monkeypatch.setattr(srv, "_engine_for", lambda p: FakeEngine())
+    # Lane C: bulk-launch endpoint requires a confirm token.
+    _tok = routes[("/api/profiles/bulk-launch-confirm", "POST")](
+        srv._v1_request(),
+        {"names": ["b1", "b2", "ghost"]})["confirm_token"]
     out = routes[("/api/profiles/bulk-launch", "POST")](
-        srv._v1_request(), {"names": ["b1", "b2", "ghost"]})
+        srv._v1_request(),
+        {"names": ["b1", "b2", "ghost"], "confirm_token": _tok})
     assert out["ok"] == 2 and out["failed"] == 1
     assert _wait_for(lambda: srv._v1_status("b1") == "running")
     out = routes[("/api/profiles/bulk-stop", "POST")](

@@ -135,6 +135,11 @@ def _role_allows(role, method, path):
             return False, "administrators only"
         if method == "DELETE" and path.startswith("/api/trash/"):
             return False, "administrators only"
+        # Full recipe GET carries step payloads (typed passwords /
+        # secrets); the metadata list and version numbers do not.
+        if method == "GET" and path.startswith("/api/rpa/recipes/") \
+                and not path.endswith("/versions"):
+            return False, "administrators only"
         if "/extensions" in path and method != "GET":
             return False, "administrators only"
         if path.startswith("/api/rpa/") and method != "GET":
@@ -185,6 +190,23 @@ def _login_succeeded(key):
         _login_failures.pop(key, None)
 
 
+def _browser_evidence(name, info=None):
+    """True when a browser for ``name`` is provably alive: a recorded
+    browser identity still lives, or a live process pins the exact
+    profile dir (orphan window whose recorded identities are dead).
+    A lock owner PID being alive is NOT browser evidence."""
+    try:
+        from src.profiles.locks import (
+            browser_processes_alive, live_browser_processes, read_lock)
+        if info is None:
+            info = read_lock(name)
+        if info and browser_processes_alive(info):
+            return True
+        return bool(live_browser_processes(_paths.profile_dir(name)))
+    except Exception:
+        return False
+
+
 def _recover_stranded_lock(name):
     """Clear a lock that no live surface actually holds.
 
@@ -210,6 +232,11 @@ def _recover_stranded_lock(name):
             return False
 
         def _stranded(current):
+            # A live orphan window (exact-dir evidence) keeps its
+            # lock even when recorded identities are dead and the
+            # owner is this pid: never clear under a live browser.
+            if _browser_evidence(name, current):
+                return False
             if lock_is_stale(current):
                 return True
             if current.get("pid") != os.getpid() \
@@ -254,6 +281,10 @@ def _profile_busy(name):
     """
     if _is_running(name):
         return "profile '%s' is running/held; stop it first" % name
+    if _browser_evidence(name):
+        return ("profile '%s' browser window is still open "
+                "outside this dashboard; close its window "
+                "first, then retry" % name)
     try:
         from src.profiles.locks import (
             browser_processes_alive, lock_file_state, read_lock)
@@ -494,7 +525,21 @@ def _bulk_confirm_consume(token, name) -> None:
                 del _bulk_confirm_tokens[token]
 
 
+#: Launch sources only in-process callers may claim. They bypass
+#: the bulk confirm token / burst guard, so a dashboard request
+#: must never be able to assert them via a header (spoofing
+#: X-Launch-Source: api ran bulk waves with no token at all).
+_INTERNAL_LAUNCH_SOURCES = ("api", "bulk-api", "queue")
+
+
 def _launch_source(request) -> str:
+    # Internal sources are carried on request.state by
+    # _request_with_source / _v1_request — server-side only, a
+    # remote caller cannot set state attributes.
+    internal = getattr(getattr(request, "state", None),
+                       "_internal_launch_source", None)
+    if internal in _INTERNAL_LAUNCH_SOURCES:
+        return internal
     headers = getattr(request, "headers", None) or {}
     try:
         source = headers.get("x-launch-source") or ""
@@ -506,14 +551,16 @@ def _launch_source(request) -> str:
     # sends no header) ran its bulk waves straight past the
     # confirm-token guard. Unknown is now refused with a refresh
     # remedy; the current dashboard always tags its launches.
-    return source if source in ("single", "bulk", "api",
-                                "bulk-api", "queue") else "unknown"
+    # Header-claimed internal sources are unknown (spoof), refused
+    # the same way.
+    return source if source in ("single", "bulk") else "unknown"
 
 
 def _request_with_source(request, source):
     """Copy of ``request`` with the launch source forced, so an
     internal bulk/API call is attributed truthfully in the log
-    instead of masquerading as a dashboard single Open."""
+    instead of masquerading as a dashboard single Open. The source
+    rides on the copied state (internal-only), never a header."""
     import types
     headers = {}
     try:
@@ -522,9 +569,16 @@ def _request_with_source(request, source):
             headers[str(key).lower()] = value
     except Exception:
         pass
-    headers["x-launch-source"] = source
+    headers.pop("x-launch-source", None)
+    state = getattr(request, "state", None)
+    try:
+        state_copy = types.SimpleNamespace(**vars(state))
+    except Exception:
+        state_copy = types.SimpleNamespace(
+            user=getattr(state, "user", None))
+    state_copy._internal_launch_source = source
     return types.SimpleNamespace(
-        state=getattr(request, "state", None),
+        state=state_copy,
         headers=headers,
         client=getattr(request, "client", None))
 
@@ -1196,34 +1250,42 @@ def _external_lock_info(name):
     correctly survives (owner dead, browser alive = not stale), but
     the list only consulted this process's registries, so the open
     profile read "stopped" — "profile on ho gai, dashboard may show
-    nahi ho raha". A non-stale lock owned by a different PID means a
-    browser (or another dashboard surface) really holds the profile:
-    surface it instead of claiming stopped. Locks owned by THIS
-    process are already covered by the _running/drive/sync/warmup
-    overlays and are not external.
+    nahi ho raha". Running/Close requires BROWSER evidence (a live
+    recorded browser identity, or a live process pinning the exact
+    profile dir): an external lock whose owner PID merely lives —
+    another surface mid-operation, browser not yet recorded or
+    already gone — is not a running browser and must not show
+    Close (Stop could only 409). The lock still blocks launch /
+    mutation via _profile_busy, which names the holder. An orphan
+    window with no lock file at all still shows running.
     """
     try:
-        from src.profiles.locks import (
-            _is_stale, browser_processes_alive, read_lock)
+        from src.profiles.locks import read_lock
         info = read_lock(name)
-        if not info or _is_stale(info):
-            return None
+        evidence = _browser_evidence(name, info)
+        if not info:
+            return ({"owner": "external", "pid": None}
+                    if evidence else None)
         if info.get("pid") == os.getpid():
+            if evidence:
+                # A gui lock with a live browser but (per the
+                # caller) no live entry is an orphan window, not
+                # this dashboard holding it.
+                if info.get("owner") == "gui":
+                    return {**info, "owner": "external"}
+                return info
             # F4: own-pid holders with no live entry explaining
-            # them (RPA/health/cookie/backup launch, stranded gui
-            # lock with live browser) must not read "stopped".
-            # Drive/sync/warmup overlays run before this in views;
-            # a gui lock with no live browser is stranded, not held.
-            if info.get("owner") == "gui" \
-                    and not browser_processes_alive(info):
+            # them (RPA/health/cookie/backup launch) must not read
+            # "stopped" while the operation runs. Drive/sync/
+            # warmup overlays run before this in views; a gui /
+            # drive / sync / warmup lock with no live browser is
+            # stranded or overlay-explained, not held.
+            if info.get("owner") in ("gui", "drive", "sync",
+                                     "warmup"):
                 return None
-            if info.get("owner") in ("drive", "sync", "warmup") \
-                    and not browser_processes_alive(info):
-                # Explained by their overlays when live; when the
-                # overlay is gone the lock is stranded (recovered
-                # on busy/stop), not a running browser.
-                return None
-        return info
+            return info
+        # Another process: owner alive alone is not running.
+        return info if evidence else None
     except Exception:
         return None
 
@@ -1677,8 +1739,9 @@ def _v1_request():
         pass
     return types.SimpleNamespace(
         state=types.SimpleNamespace(
-            user={"username": actor, "role": "api"}),
-        headers={"x-launch-source": "api"}, client=None)
+            user={"username": actor, "role": "api"},
+            _internal_launch_source="api"),
+        headers={}, client=None)
 
 
 def _v1_status(name):
@@ -2862,6 +2925,11 @@ class ProfileCreate(BaseModel):
     client_tag: str | None = None
     engine: str | None = None  # "camoufox" (default) or "chromium"/"patchright"
     copy_from: str | None = None  # clone config from this profile (fresh identity)
+    # Explicit-confirm ONLY: permanently purge a trashed profile
+    # holding this exact name, then recreate it. Default False:
+    # a plain create over a trashed name refuses with a clear
+    # trash message and leaves trash untouched (Lane A).
+    purge_trashed: bool = False
     copy_proxy: bool = False  # explicit opt-in: clone shares source proxy
     tags: list | None = None  # multi-tags (#17), separate from client_tag
     # New Profile page fields (were sent but undeclared -> dropped):
@@ -3685,18 +3753,34 @@ def create_app() -> FastAPI:
         if body.os is not None and body.os not in _VALID_OS:
             raise HTTPException(
                 400, "os must be one of %s" % (list(_VALID_OS),))
-        # Check for existing (non-deleted) profile. get() returns trashed
-        # ones too, so filter by deleted_at.
+        # Check for existing profile. get() returns trashed ones
+        # too. Lane A: a trashed name is NOT silently cleared by
+        # a plain create any more — refuse with a clear message
+        # the UI shows verbatim; purge+recreate happens only on
+        # explicit purge_trashed=true (the UI's confirm dialog),
+        # and only for admin (trash purge is admin-only; a member
+        # must not bypass that through create).
+        if body.purge_trashed and _request_role(request) not in (
+                "admin", ""):
+            raise HTTPException(
+                403, "administrators only: purge_trashed")
         try:
             existing = _profile_manager.get(name)
-            # If get() succeeded, check if it's actually deleted.
-            # We need to check the raw DB; for now, try list with filter.
-            profiles = _profile_manager.list(include_deleted=False)
-            if any(p.get("name") == name for p in profiles):
-                raise HTTPException(409, "profile '%s' already exists" % name)
-            # It's trashed - allow reuse (will be cleared by _insert).
         except KeyError:
-            pass
+            existing = None
+        if existing is not None:
+            if existing.get("deleted_at") is None:
+                raise HTTPException(
+                    409, "profile '%s' already exists" % name)
+            if not body.purge_trashed or body.copy_from:
+                # Clone-over-trash refuses even with purge_trashed
+                # (clone.py L6-05: a later clone failure would
+                # leave nothing); purge via Trash first there.
+                raise HTTPException(
+                    409,
+                    "profile '%s' is in trash; restore it, or "
+                    "permanently delete it before recreating the "
+                    "name" % name)
         proxy = None
         if body.proxy_name:
             try:
@@ -3865,8 +3949,9 @@ def create_app() -> FastAPI:
                 persona = _profile_manager.create(
                     name, os=body.os or "windows", proxy=proxy,
                     client_tag=body.client_tag, engine=engine,
-                    tags=body.tags, **create_overrides,
-                    **create_columns)
+                    tags=body.tags,
+                    _purge_trashed=bool(body.purge_trashed),
+                    **create_overrides, **create_columns)
         except ValueError as exc:
             if _saved_proxy_new:
                 try:
@@ -3874,12 +3959,18 @@ def create_app() -> FastAPI:
                 except Exception:
                     pass
             # Race-safe: re-check existence to distinguish a duplicate
-            # (409) from a bad argument (400).
+            # (409) from a bad argument (400). A trashed name keeps
+            # its clear trash message (never masked as a plain
+            # "already exists"); other ValueErrors keep their text.
             try:
-                _profile_manager.get(name)
+                _now = _profile_manager.get(name)
             except KeyError:
                 raise HTTPException(400, str(exc))
-            raise HTTPException(409, "profile '%s' already exists" % name)
+            if _now.get("deleted_at") is not None:
+                raise HTTPException(409, str(exc))
+            if "already exists" in str(exc) or "collides" in str(exc):
+                raise HTTPException(409, str(exc))
+            raise HTTPException(400, str(exc))
         _activity_log.record(_actor(request), "profile.create", name)
         _pin_proxy_for_profile(persona["name"], persona.get("proxy"))
         _pin_proxy_for_profile(name, persona.get("proxy"))
@@ -4405,25 +4496,24 @@ def create_app() -> FastAPI:
 
     @app.delete("/api/profiles/{name}")
     def delete_profile(request: Request, name: str):
-        """Delete a profile; refuses while busy (C10/F6)."""
+        """Move a profile to Trash; refuses while busy (C10/F6).
+
+        Trash-only and idempotent: a retry (double-click, lost
+        response, bulk duplicate) on an already-trashed profile
+        returns trashed again — it must NEVER escalate to a
+        permanent purge. Purging happens only via
+        DELETE /api/trash/{name} (admin-only in the role matrix).
+        """
         with _mutation_lock(name):
             try:
                 _persona = _profile_manager.get(name)
             except KeyError:
                 raise HTTPException(
                     404, "no profile named '%s'" % name)
-            if _persona.get("deleted_at") is not None \
-                    and _request_role(request) != "admin":
-                raise HTTPException(
-                    403, "purging a trashed profile is "
-                         "administrators only")
+            if _persona.get("deleted_at") is not None:
+                return {"deleted": True, "trashed": True,
+                        "already_trashed": True}
             try:
-                if _persona.get("deleted_at") is not None:
-                    # Already in trash + admin (checked above): purge.
-                    _profile_manager.delete(name, permanent=True)
-                    _activity_log.record(_actor(request),
-                                         "profile.purge", name)
-                    return {"deleted": True, "permanent": True}
                 # Dec 21: UI promises Trash/restore — soft delete
                 # only. (Was permanent=True: Trash stayed empty.)
                 _profile_manager.delete(name, permanent=False)
@@ -4836,12 +4926,25 @@ def create_app() -> FastAPI:
         names = [str(n) for n in names]
         return names[:500], max(0, len(names) - 500)
 
+    def _dedupe_names(names):
+        """Order-preserving dedupe: a duplicated name in one bulk
+        request must act (and count) once — a duplicate delete
+        used to be the purge path, a duplicate launch double-counts
+        against a single-use confirm token."""
+        seen, out = set(), []
+        for n in names:
+            if n not in seen:
+                seen.add(n)
+                out.append(n)
+        return out
+
     @app.post("/api/profiles/bulk-launch-confirm")
     def profiles_bulk_launch_confirm(request: Request, body: dict):
         """Issue a short-lived token for the exact names the user
         confirmed in the bulk-launch dialog. Bulk-wave launches
         must present it; without it they are refused."""
         names, _trunc = _bulk_names(body)
+        names = _dedupe_names(names)
         if not names:
             raise HTTPException(400, "names must not be empty")
         token = _issue_bulk_confirm(names, _actor(request))
@@ -4854,14 +4957,41 @@ def create_app() -> FastAPI:
     def profiles_bulk_launch(request: Request, body: dict):
         """Launch many profiles; starts are throttled (#28) so a bulk
         launch queues instead of thrashing the machine. Per-item
-        results; one failure never stops the batch."""
+        results; one failure never stops the batch.
+
+        A confirm token (body ``confirm_token`` or X-Bulk-Confirm
+        header, from /bulk-launch-confirm) covering EVERY name for
+        this actor is mandatory — without it this endpoint was a
+        token-free bulk wave around the launch guard. Validation
+        is all-or-nothing before the first launch; each launched
+        name spends its token entry (single-use, like bulk waves).
+        """
+        _names, _trunc = _bulk_names(body)
+        _names = _dedupe_names(_names)
+        headers = getattr(request, "headers", None) or {}
+        try:
+            token = headers.get("x-bulk-confirm")
+        except Exception:
+            token = None
+        token = token or (body or {}).get("confirm_token")
+        if not _names or not all(
+                _bulk_confirm_ok(token, n, actor=_actor(request))
+                for n in _names):
+            print("[LAUNCH] refused bulk-launch endpoint actor=%s: "
+                  "no valid confirm token for names=%s"
+                  % (_actor(request), ",".join(_names)), flush=True)
+            raise HTTPException(
+                403, "bulk launch requires a confirm token for "
+                     "the exact profiles (confirm in the dashboard "
+                     "bulk Launch dialog first)")
         print("[LAUNCH] bulk-launch endpoint actor=%s source=bulk-api"
               % _actor(request), flush=True)
 
         def _one(name):
-            return launch_profile_endpoint(
+            out = launch_profile_endpoint(
                 _request_with_source(request, "bulk-api"), name)
-        _names, _trunc = _bulk_names(body)
+            _bulk_confirm_consume(token, name)
+            return out
         out = _bulk_results(_names, _one)
         out["truncated"] = _trunc
         out["throttle"] = launch_throttle_status()
@@ -4920,9 +5050,11 @@ def create_app() -> FastAPI:
 
     @app.post("/api/profiles/bulk-delete")
     def profiles_bulk_delete(request: Request, body: dict):
-        """Delete many profiles (per-item results; running profiles
-        are refused per item, exactly like single delete)."""
+        """Delete many profiles to Trash (per-item results; running
+        profiles are refused per item, exactly like single delete;
+        duplicate names act once)."""
         _names, _trunc = _bulk_names(body)
+        _names = _dedupe_names(_names)
         out = _bulk_results(
             _names, lambda name: delete_profile(request, name))
         out["truncated"] = _trunc
@@ -5320,12 +5452,16 @@ def create_app() -> FastAPI:
             for lock in sync_locks:
                 lock.release()
             raise HTTPException(409, str(exc))
-        _sync_manager.lock_map = {
-            lock.profile_name: lock for lock in sync_locks}
         try:
+            # Lane D integration: pass this session's locks via the
+            # create() param, never the manager-global lock_map (a
+            # later session overwriting the global could retarget
+            # a live session's locks).
             session_id = _sync_manager.create(
                 body.master, body.followers or [],
-                headless=body.headless, typing_enabled=body.typing)
+                headless=body.headless, typing_enabled=body.typing,
+                lock_map={lock.profile_name: lock
+                          for lock in sync_locks})
         except ValueError as exc:
             for lock in sync_locks:
                 lock.release()
@@ -6758,8 +6894,12 @@ def create_app() -> FastAPI:
         return {"id": rid}
 
     @app.get("/api/rpa/recipes/{recipe_id}")
-    def rpa_get_recipe(recipe_id: str):
-        """Return a full recipe dict."""
+    def rpa_get_recipe(recipe_id: str, request: Request = None):
+        """Return a full recipe dict (admin-only: steps can carry
+        typed secrets; members get the metadata list only)."""
+        if request is not None and _request_role(request) \
+                in ("member", "viewer"):
+            raise HTTPException(403, "administrators only")
         try:
             return _rpa_manager().get(recipe_id)
         except KeyError:
@@ -7184,11 +7324,22 @@ def create_app() -> FastAPI:
                 400, "profiles_per_proxy must be an integer")
         if not (1 <= _ppp <= 100):
             raise HTTPException(400, "profiles_per_proxy must be 1..100")
+        # Lane D integration: proxies=None (spare pool) ONLY when
+        # nothing was supplied. Supplied proxies/proxy_text/
+        # proxy_names that parse to nothing pass [] through, so
+        # preview() refuses (400) instead of silently drawing
+        # spares the user never asked for. Empty string/list from
+        # the UI form means "not supplied" (spare pool).
+        _supplied = bool(
+            payload.get("proxies")
+            or str(payload.get("proxy_text") or "").strip()
+            or payload.get("proxy_names"))
+        _parsed = _parse_proxy_payload(payload)
         try:
             return _get_bulk_tools().preview(
                 payload.get("mode") or "assign_pool",
                 payload.get("names") or [],
-                proxies=_parse_proxy_payload(payload) or None,
+                proxies=_parsed if _supplied else None,
                 mapping=mapping,
                 assignment=payload.get("assignment") or "order",
                 profiles_per_proxy=_ppp,

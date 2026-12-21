@@ -101,7 +101,7 @@ def test_stale_lock_delete_and_stop_recover(gui):
     assert _stop(srv, endpoints, "stale-p") == {"status": "stopped"}
     from src.profiles.locks import read_lock
     assert read_lock("stale-p") is None
-    assert _delete(srv, endpoints, "stale-p") == {"deleted": True}
+    assert _delete(srv, endpoints, "stale-p") == {"deleted": True, "trashed": True}
 
 
 def test_own_gui_stranded_lock_delete_recovers(gui):
@@ -112,7 +112,7 @@ def test_own_gui_stranded_lock_delete_recovers(gui):
     # after auto-close (Husnain's exact message).
     _write_lock("own-p", owner_pid=os.getpid(), owner="gui")
     assert srv._profile_busy("own-p") is None
-    assert _delete(srv, endpoints, "own-p") == {"deleted": True}
+    assert _delete(srv, endpoints, "own-p") == {"deleted": True, "trashed": True}
 
 
 def test_external_live_browser_lock_names_recovery(gui):
@@ -134,7 +134,7 @@ def test_external_live_browser_lock_names_recovery(gui):
         sleeper.kill()
         sleeper.wait()
     # Window closed -> lock is stale -> delete succeeds.
-    assert _delete(srv, endpoints, "ext-p") == {"deleted": True}
+    assert _delete(srv, endpoints, "ext-p") == {"deleted": True, "trashed": True}
 
 
 def test_own_cookies_lock_still_busy(gui):
@@ -208,7 +208,7 @@ def test_external_browser_death_stop_then_delete(gui, monkeypatch):
     assert _wait_for(lambda: srv._v1_status("kill-p") == "stopped")
     from src.profiles.locks import read_lock
     assert _wait_for(lambda: read_lock("kill-p") is None)
-    assert _delete(srv, endpoints, "kill-p") == {"deleted": True}
+    assert _delete(srv, endpoints, "kill-p") == {"deleted": True, "trashed": True}
 
 
 def test_relay_death_watchdog_never_auto_closes(gui, monkeypatch,
@@ -247,7 +247,7 @@ def test_relay_death_watchdog_never_auto_closes(gui, monkeypatch,
                      timeout=15)
     from src.profiles.locks import read_lock
     assert _wait_for(lambda: read_lock("relay-p") is None)
-    assert _delete(srv, endpoints, "relay-p") == {"deleted": True}
+    assert _delete(srv, endpoints, "relay-p") == {"deleted": True, "trashed": True}
 
 
 def test_owner_loop_detached_close_is_logged(gui, capsys):

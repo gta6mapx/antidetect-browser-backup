@@ -232,7 +232,7 @@ def test_stale_explicit_languages_ip_mode_and_header():
         {"language_mode": "ip", "locale": "de-DE",
          "timezone": "Europe/Berlin",
          "languages": ["uk-UA", "uk", "en"]}) == \
-        ["de-DE", "de", "en-US", "en"]
+        ["de-DE", "de"]  # laneB: ip mode, no en-US tail
     # Launcher header for an exit locale likewise: no stale tail
     # rebased behind the exit language.
     assert launcher._languages_for_locale(

@@ -36,6 +36,13 @@ TABS_FILENAME = "tabs.json"
 #: Maximum number of tabs persisted / restored.
 MAX_TABS = 25
 
+#: Maximum leftover tabs persisted in tabs.json ``pending`` (Lane A):
+#: saved tabs that could not open this launch (startup URLs filled
+#: the cap, restore budget spent, restore_tabs=off) are kept here
+#: across backend restarts instead of living only in memory, where
+#: the next close snapshot erased them for good.
+MAX_PENDING_TABS = 100
+
 #: Per-navigation timeout (ms) for startup / restored tabs.
 NAV_TIMEOUT_MS = 8000
 
@@ -125,25 +132,42 @@ def load_saved_tabs(user_data_dir) -> list:
     return normalize_startup_urls(tabs)[:MAX_TABS]
 
 
-def _load_saved_tabs_uncapped(user_data_dir) -> list:
-    """All saved tabs without the MAX_TABS cap (F22 accounting)."""
-    path = tabs_file_path(user_data_dir)
-    if not path:
-        return []
-    try:
-        with open(path, encoding="utf-8") as fh:
-            data = json.load(fh)
-    except Exception:
-        return []
-    tabs = data.get("tabs") if isinstance(data, dict) else data
-    # normalize caps at MAX_TABS; bypass by chunking.
-    items = tabs if isinstance(tabs, list) else [tabs]
+def _normalize_uncapped(items) -> list:
+    """Normalize URL items without the MAX_TABS cap (chunked)."""
+    items = items if isinstance(items, list) else [items]
     out = []
     for i in range(0, len(items), MAX_TABS):
         for url in normalize_startup_urls(items[i:i + MAX_TABS]):
             if url not in out:
                 out.append(url)
     return out
+
+
+def _load_tabs_payload(user_data_dir) -> dict:
+    path = tabs_file_path(user_data_dir)
+    if not path:
+        return {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return {}
+    if isinstance(data, dict):
+        return data
+    return {"tabs": data}
+
+
+def _load_saved_tabs_uncapped(user_data_dir) -> list:
+    """All saved tabs without the MAX_TABS cap (F22 accounting)."""
+    return _normalize_uncapped(
+        _load_tabs_payload(user_data_dir).get("tabs"))
+
+
+def _load_pending_tabs(user_data_dir) -> list:
+    """Persisted leftover tabs (Lane A), oldest first, capped."""
+    pending = _normalize_uncapped(
+        _load_tabs_payload(user_data_dir).get("pending"))
+    return pending[:MAX_PENDING_TABS]
 
 
 def collect_tab_urls(pages) -> list:
@@ -171,7 +195,7 @@ def collect_tab_urls(pages) -> list:
     return urls
 
 
-def save_tabs(user_data_dir, urls, allow_empty=False) -> bool:
+def save_tabs(user_data_dir, urls, allow_empty=False, pending=None) -> bool:
     """Write ``urls`` to ``tabs.json`` in ``user_data_dir`` atomically.
 
     Phase 3 / B9: (1) an empty ``urls`` never overwrites a non-empty
@@ -182,6 +206,11 @@ def save_tabs(user_data_dir, urls, allow_empty=False) -> bool:
     Returns True on success. Any failure is swallowed (returns
     False): persisting tabs is best-effort and must never break
     ``close()``.
+
+    Lane A: ``pending`` is the persisted leftover set (saved tabs
+    that did not open this launch). ``pending=None`` preserves the
+    on-disk pending set, so unrelated saves (launcher merges) never
+    wipe it; pass an explicit list (possibly empty) to replace it.
     """
     path = tabs_file_path(user_data_dir)
     if not path:
@@ -193,10 +222,20 @@ def save_tabs(user_data_dir, urls, allow_empty=False) -> bool:
             print("[TABS] empty snapshot ignored; keeping %d saved tab(s)"
                   % len(saved))
             return False
+    if pending is None:
+        pending = _load_pending_tabs(user_data_dir)
+    else:
+        pending = _normalize_uncapped(list(pending or []))
+        if len(pending) > MAX_PENDING_TABS:
+            print("[TABS] pending leftover capped at %d; %d tab(s) "
+                  "dropped" % (MAX_PENDING_TABS,
+                               len(pending) - MAX_PENDING_TABS))
+            pending = pending[:MAX_PENDING_TABS]
     tmp = "%s.tmp-%s" % (path, secrets.token_hex(6))
     try:
         payload = {
             "tabs": urls,
+            "pending": pending,
             "saved_at": datetime.now(timezone.utc).isoformat(),
         }
         with open(tmp, "w", encoding="utf-8") as fh:
@@ -305,7 +344,11 @@ def snapshot_tabs(context_or_pages, user_data_dir) -> bool:
             # Empty partial snapshot: never overwrite saved tabs.
             return save_tabs(user_data_dir, [], allow_empty=False)
         key = _pending_key(user_data_dir)
-        pending = _pending_get(key)
+        # Lane A: leftover tabs persist in tabs.json ``pending``,
+        # so a backend restart between launch and close cannot
+        # lose them; memory is only a same-process supplement.
+        pending = list(dict.fromkeys(
+            _pending_get(key) + _load_pending_tabs(user_data_dir)))
         if uncaptured:
             # Partial view of a dying/closing browser: tabs we
             # could not read may be among the saved set — merge it
@@ -324,9 +367,15 @@ def snapshot_tabs(context_or_pages, user_data_dir) -> bool:
         if not urls and (uncaptured or not readable_live):
             # Dying/partial browser: never erase saved tabs (M4).
             return save_tabs(user_data_dir, [], allow_empty=False)
+        # Leftover pending is persisted, not just remembered: a
+        # snapshot at the MAX_TABS cap (e.g. 25 startup tabs open)
+        # must not erase the saved tabs that never got to open.
+        # A deliberate all-blank close has urls==[] only when no
+        # pending existed to merge back, so pending=[] is exact.
         return save_tabs(user_data_dir, urls,
                          allow_empty=bool(readable_live) and not urls
-                         and not uncaptured)
+                         and not uncaptured,
+                         pending=leftover)
     except Exception as exc:
         print("[TABS] tab snapshot failed: %s" % exc)
         return False
@@ -383,22 +432,60 @@ def open_startup_and_saved_tabs(context, initial_page, startup_urls,
     """
     try:
         startup = normalize_startup_urls(startup_urls)
-        saved = (_load_saved_tabs_uncapped(user_data_dir)
-                 if user_data_dir and restore_tabs is not False else [])
-        combined = startup + [u for u in saved if u not in startup]
+        disk_tabs = (_load_saved_tabs_uncapped(user_data_dir)
+                     if user_data_dir else [])
+        disk_pending = (_load_pending_tabs(user_data_dir)
+                        if user_data_dir else [])
+        # Lane A: pending leftover restores BEFORE the snapshot
+        # tabs (it is the older, never-opened set); deduped.
+        saved_all = list(dict.fromkeys(disk_pending + disk_tabs))
+        if restore_tabs is False:
+            # Restore off must not erase saved tabs: they move to
+            # persisted pending and the close snapshot preserves
+            # them until a restore-on launch actually opens them.
+            saved = []
+            combined = list(startup)
+            failed = [u for u in saved_all if u not in startup]
+        else:
+            saved = saved_all
+            combined = startup + [u for u in saved if u not in startup]
+            # F22: saved tabs truncated by the cap are pending,
+            # never silently dropped (next snapshot erased them).
+            failed = [u for u in combined[MAX_TABS:] if u in saved]
         urls = combined[:MAX_TABS]
-        # F22: saved tabs truncated by the cap are pending, never
-        # silently dropped (next snapshot used to erase them).
-        failed = [u for u in combined[MAX_TABS:] if u in saved]
+
+        def _persist_pending(pending):
+            if not user_data_dir:
+                return
+            key = _pending_key(user_data_dir)
+            _pending_set(key, list(dict.fromkeys(
+                _pending_get(key) + pending)))
+            if list(pending) != disk_pending:
+                save_tabs(user_data_dir, disk_tabs[:MAX_TABS],
+                          allow_empty=True, pending=pending)
+
+        # Persist the known leftover BEFORE opening anything, so a
+        # crash/backend restart mid-launch cannot lose it.
+        if failed:
+            _persist_pending(list(dict.fromkeys(
+                [u for u in disk_pending if u not in startup]
+                + failed)))
         if not urls:
             return initial_page
 
         def _record_pending():
-            if failed and user_data_dir:
-                key = _pending_key(user_data_dir)
-                merged = list(dict.fromkeys(
-                    _pending_get(key) + failed))
-                _pending_set(key, merged)
+            if not user_data_dir:
+                return
+            # Opened pending tabs stay pending until the close
+            # snapshot re-captures them (its merge drops pending
+            # URLs present in the snapshot): clearing them here
+            # would lose them if the browser crashes before close.
+            pending_after = list(dict.fromkeys(
+                failed
+                + [u for u in disk_pending if u not in startup]
+                + [u for u in disk_tabs[MAX_TABS:]
+                   if u not in startup]))
+            _persist_pending(pending_after)
         deadline = time.monotonic() + RESTORE_BUDGET_S
 
         try:

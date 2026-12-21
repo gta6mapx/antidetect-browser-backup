@@ -56,10 +56,22 @@ async function req(method, path, body, opts = {}) {
 const api = {
   get: (path) => req("GET", path),
   analyticsOverview: () => req("GET", "/api/analytics/overview"),
-  scraperFetch: (filters) => req("POST", "/api/scraper/fetch", JSON.stringify(filters || {})),
-  scraperStats: () => req("GET", "/api/scraper/stats"),
-  scraperBulkCheck: (proxies, timeout) => req("POST", "/api/scraper/bulk-check", JSON.stringify({proxies, timeout})),
-  scraperCheck: (p) => req("POST", "/api/scraper/check", JSON.stringify(p)),
+  // Slow-call timeouts = backend budget + margin (the 20s default
+  // aborted while the backend was still legitimately working):
+  // scraper fetch = 30s feed fallback + 45s library path;
+  // stats = 30s feed fetch; one check = check_endpoint's ~2x10s
+  // hard cap; bulk check = waves of 10 workers x that cap.
+  scraperFetch: (filters) => req("POST", "/api/scraper/fetch",
+    JSON.stringify(filters || {}), { timeout: 120000 }),
+  scraperStats: () => req("GET", "/api/scraper/stats",
+    undefined, { timeout: 45000 }),
+  scraperBulkCheck: (proxies, timeout) => req(
+    "POST", "/api/scraper/bulk-check",
+    JSON.stringify({proxies, timeout}),
+    { timeout: Math.ceil(((proxies || []).length || 1) / 10)
+        * 2 * (timeout || 10) * 1000 + 30000 }),
+  scraperCheck: (p) => req("POST", "/api/scraper/check",
+    JSON.stringify(p), { timeout: 45000 }),
   scraperSave: (proxies) => req("POST", "/api/scraper/save", JSON.stringify({proxies})),
   listProfiles: (opts = {}) => {
     const q = new URLSearchParams({
@@ -86,7 +98,11 @@ const api = {
   bulkLaunchConfirm: (names) => req(
     "POST", "/api/profiles/bulk-launch-confirm",
     JSON.stringify({ names })),
-  stop: (name) => req("POST", "/api/profiles/" + encodeURIComponent(name) + "/stop"),
+  // Backend stop-confirm wait is 12s (+ confirmer work); the
+  // frontend must outlast it or a slow close reads as a hang.
+  stop: (name) => req("POST",
+    "/api/profiles/" + encodeURIComponent(name) + "/stop",
+    undefined, { timeout: 45000 }),
   // Health backend budget: network 25s + detection 20s + wire 12s.
   // Default 20s abort made every slow check "Backend did not answer".
   health: (name) => req("GET", "/api/profiles/" + encodeURIComponent(name) + "/health",
@@ -124,12 +140,19 @@ const api = {
   purgeOldTrash: () => req("POST", "/api/trash/purge"),
   getPreferences: () => req("GET", "/api/preferences"),
   savePreferences: (prefs) => req("POST", "/api/preferences", JSON.stringify({preferences: prefs})),
-  testProxy: (name) => req("POST", "/api/proxies/" + encodeURIComponent(name) + "/test"),
+  // Proxy test = check_endpoint timeout=10 with a ~2x hard cap
+  // (20s backend); 45s frontend = budget + margin.
+  testProxy: (name) => req("POST",
+    "/api/proxies/" + encodeURIComponent(name) + "/test",
+    undefined, { timeout: 45000 }),
   testCustomProxy: (ptype, host, port, username, password) =>
     req("POST", "/api/proxies/test-custom", JSON.stringify({
-      type: ptype, host, port, username, password })),
+      type: ptype, host, port, username, password }),
+      { timeout: 45000 }),
+  // Free fetch: 2 sources x 15s + up to 200 candidates checked
+  // 10-at-a-time at a ~2x5s cap each (~235s worst case).
   fetchFree: (max) => req("POST", "/api/proxies/fetch-free",
-    JSON.stringify({ max: max || 20 })),
+    JSON.stringify({ max: max || 20 }), { timeout: 300000 }),
   randomUA: (os, browser) =>
     req("GET", `/api/fingerprint/random-ua?os=${os || "windows"}&browser=${browser || "chrome"}`),
   bulkImportProxies: (text, type) => req("POST", "/api/proxies/bulk-import",
@@ -904,10 +927,17 @@ async function bulkStop() {
   if (names.length === 0) { toast("No profiles selected", "error"); return; }
   // Smart: stop all in parallel (fast).
   const results = await Promise.allSettled(names.map(n => api.stop(n)));
-  const ok = results.filter(r => r.status === "fulfilled").length;
+  // Fulfilled is not stopped: only a proven "stopped" status
+  // counts; stopping/exit_unconfirmed is reported, not hidden.
+  const ok = results.filter(r => r.status === "fulfilled"
+    && r.value && r.value.status === "stopped").length;
   const failed = results.map((r, i) => r.status === "rejected"
     ? { name: names[i], err: r.reason && (r.reason.message || r.reason) }
-    : null).filter(Boolean);
+    : (r.value && r.value.status === "stopped" ? null
+      : { name: names[i],
+          err: "close not confirmed ("
+            + ((r.value && r.value.status) || "unknown") + ")" })
+    ).filter(Boolean);
   if (failed.length)
     toast(`Stopped ${ok}/${names.length}, failed — ${bulkFailText(failed)}`, "error");
   else toast(`Stopped ${ok}/${names.length}`, "success");
@@ -2025,7 +2055,21 @@ if ($("form-new-page")) $("form-new-page").addEventListener("submit", async (e) 
   const _submitBtn = e.target.querySelector('[type="submit"]');
   if (_submitBtn) _submitBtn.disabled = true;
   try {
-    await api.createProfile(payload);
+    try {
+      await api.createProfile(payload);
+    } catch (err) {
+      // Trashed name: plain create refuses (trash untouched).
+      // Purge+recreate only after this explicit confirm.
+      if (!/is in trash/.test(String(err.message || err))
+          || payload.copy_from) throw err;
+      if (!(await psConfirm({
+        title: `Profile "${name}" is in Trash`,
+        body: "Permanently delete the trashed profile (its session, cookies and logins) and create a fresh profile with this name? This cannot be undone. Cancel keeps the trashed profile restorable.",
+        confirmLabel: "Permanently delete & create", danger: true,
+      }))) throw err;
+      payload.purge_trashed = true;
+      await api.createProfile(payload);
+    }
     toast(`Profile "${name}" created`, "success");
     showView("profiles");
     await refreshProfiles();
@@ -2585,8 +2629,15 @@ async function onAction(name, act, evt) {
       toast(`Launching "${name}"…`, "success");
     } else if (act === "stop") {
       window._bulkLaunchGen = (window._bulkLaunchGen || 0) + 1;
-      await api.stop(name);
-      toast(`Stopped "${name}".`, "success");
+      const r = await api.stop(name);
+      // Honest toast: the backend returns the real status; only
+      // "stopped" means the browser exit was proven.
+      if (r && r.status === "stopped")
+        toast(`Stopped "${name}".`, "success");
+      else
+        toast(`Close not confirmed for "${name}" — status: `
+          + `${(r && r.status) || "unknown"}. Retry Close.`,
+          "error");
     } else if (act === "delete") {
       if (!(await psConfirm({
         title: `Delete profile "${name}"?`,
@@ -5654,7 +5705,8 @@ async function renderBackups() {
   const box = $("bk-list");
   box.innerHTML = '<div class="ps-empty">Loading…</div>';
   try {
-    const data = await req("GET", "/api/backups");
+    const data = await req("GET", "/api/backups",
+      undefined, { timeout: 60000 });
     box.innerHTML = (data.profiles || []).map(p => {
       const latest = (p.backups || [])[0];
       return `<div class="ps-group-row"><span>${esc(p.profile)}</span>` +
@@ -5671,8 +5723,13 @@ async function renderBackups() {
           confirmLabel: "Restore",
         }))) return;
         try {
-          const out = await req("POST", "/api/backups/restore", JSON.stringify({
-            profile: btn.dataset.restore, filename: btn.dataset.file}));
+          // Backups zip/unzip whole profile dirs: no backend
+          // budget, so a long frontend one (10 min) instead of
+          // the 20s default aborting mid-restore.
+          const out = await req("POST", "/api/backups/restore",
+            JSON.stringify({ profile: btn.dataset.restore,
+              filename: btn.dataset.file }),
+            { timeout: 600000 });
           toast("Restored as " + out.profile, "ok");
           renderBackups(); refreshProfiles();
         } catch (e) { toast(e.message || e, "error"); }
@@ -5684,14 +5741,16 @@ if ($("nav-backups")) $("nav-backups").addEventListener("click", () => {
 });
 if ($("bk-run-due")) $("bk-run-due").addEventListener("click", async () => {
   try {
-    const out = await req("POST", "/api/backups/run-due", "{}");
+    const out = await req("POST", "/api/backups/run-due", "{}",
+      { timeout: 600000 });
     toast(out.created + " backup(s) created, " + out.skipped + " skipped", "ok");
     renderBackups();
   } catch (e) { toast(e.message || e, "error"); }
 });
 if ($("bk-checkpoint")) $("bk-checkpoint").addEventListener("click", async () => {
   try {
-    await req("POST", "/api/backups/checkpoint", "{}");
+    await req("POST", "/api/backups/checkpoint", "{}",
+      { timeout: 600000 });
     toast("Checkpoints done", "ok"); renderBackups();
   } catch (e) { toast(e.message || e, "error"); }
 });
@@ -5844,7 +5903,9 @@ Object.assign(api, {
   listWebhooks: () => req("GET", "/api/v1/webhooks").then(d => d.webhooks || []),
   registerWebhook: (url, events) => req("POST", "/api/v1/webhooks", JSON.stringify({ url, events })),
   deleteWebhook: (id) => req("DELETE", "/api/v1/webhooks/" + id),
-  testWebhook: (id) => req("POST", "/api/v1/webhooks/" + id + "/test"),
+  // Webhook delivery: 3 attempts x 10s + backoff (~33s backend).
+  testWebhook: (id) => req("POST", "/api/v1/webhooks/" + id + "/test",
+    undefined, { timeout: 60000 }),
 });
 
 if ($("nav-api")) $("nav-api").addEventListener("click", async () => {

@@ -80,8 +80,17 @@ def test_member_cannot_purge_trashed(gui):
     srv._profile_manager.create("ptrash")
     srv._profile_manager.delete("ptrash")  # soft -> trash
     mem = cf("mem")
-    assert mem.delete("/api/profiles/ptrash").status_code == 403
-    assert cf("adm").delete("/api/profiles/ptrash").status_code == 200
+    # Lane C contract: DELETE /api/profiles/{name} is trash-only
+    # and idempotent — a retry on an already-trashed profile
+    # returns already_trashed and NEVER purges, for any role.
+    r = mem.delete("/api/profiles/ptrash")
+    assert r.status_code == 200 and r.json()["already_trashed"]
+    assert srv._profile_manager.get("ptrash")["deleted_at"] is not None
+    # Permanent purge is only DELETE /api/trash/{name}: member
+    # refused, admin allowed.
+    assert mem.delete("/api/trash/ptrash").status_code == 403
+    assert srv._profile_manager.get("ptrash")["deleted_at"] is not None
+    assert cf("adm").delete("/api/trash/ptrash").status_code == 200
 
 
 def test_same_password_change_rejected(gui):

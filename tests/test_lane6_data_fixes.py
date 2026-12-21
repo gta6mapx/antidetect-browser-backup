@@ -48,11 +48,17 @@ def test_l601_trash_and_recreate_refuse_while_locked(pm):
     finally:
         lock.release()
     assert pm.delete("victim") is True  # trash now allowed
-    # A lock taken on the trashed name still blocks recreate-purge.
+    # Lane A contract: a plain create over the trashed name
+    # refuses with the trash message (never purges).
+    with pytest.raises(ValueError, match="in trash"):
+        pm.create("victim")
+    assert open(live).read() == "session"
+    # A lock taken on the trashed name still blocks the
+    # explicit recreate-purge.
     lock = acquire_profile_lock("victim", owner="gui")
     try:
         with pytest.raises(ValueError, match="in use"):
-            pm.create("victim")
+            pm.create("victim", _purge_trashed=True)
         assert open(live).read() == "session"
         assert TotpStore(db_path=pm.db_path).has_totp("victim")
         assert pm.get("victim")["deleted_at"] is not None

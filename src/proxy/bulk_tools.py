@@ -407,7 +407,10 @@ class BulkProxyTools:
             # XFF chain seen at the check target: the real IP is
             # being forwarded (LOW-16 transparency check).
             verdict, reason = "failed", "proxy_bypassed"
-        elif successes and direct and all(e == direct for e in exits):
+        elif successes and direct and any(e == direct for e in exits):
+            # Lane D: ANY attempt exiting on the direct IP is a
+            # bypass/leak, even mixed with proxied exits (was:
+            # all() — mixed direct+proxied read as rotating_exit).
             verdict, reason = "failed", "proxy_bypassed"
         elif successes == attempts and len(set(exits)) == 1:
             verdict = "working"
@@ -663,8 +666,13 @@ class BulkProxyTools:
         same proxy twice, so preview promised assignments apply
         then refused as duplicate_target).
         Returns ``(live, dead, invalid_count)``.
+
+        Lane D: ``provided=None`` means "draw from spares"; an
+        explicitly supplied empty list means the caller supplied
+        proxies but none were valid — that must NEVER silently
+        fall back to the spare pool.
         """
-        if provided:
+        if provided is not None:
             pool = list(provided)
         else:
             pool = self._spare_proxies()
@@ -698,6 +706,9 @@ class BulkProxyTools:
         action: assign|skip, reason}``. In order mode, too few live
         proxies for the profiles needing one raises ValueError (the
         no-IP-sharing rule). Dead proxies are never planned.
+
+        Lane D: ``proxies=None`` draws from the spare pool;
+        ``proxies=[]`` (supplied but none valid) never does.
         """
         if mode not in MODES:
             raise ValueError("mode must be one of %s" % (MODES,))
@@ -761,7 +772,7 @@ class BulkProxyTools:
                 in_use=in_use)
         elif need:
             candidates, dead, invalid = self._handout_candidates(proxies)
-            from_spare = not proxies
+            from_spare = proxies is None
             if assignment == "order":
                 # Remaining capacity per candidate after existing
                 # uses outside this batch.

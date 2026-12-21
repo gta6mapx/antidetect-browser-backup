@@ -81,7 +81,7 @@ def test_a3_effective_from_exit_geo():
     assert eff["locale"] == "de-DE"
     assert eff["timezone"] == "Europe/Berlin"
     assert eff["geolocation"] == {"latitude": 52.52, "longitude": 13.405}
-    assert eff["languages"] == ["de-DE", "de", "en-US", "en"]
+    assert eff["languages"] == ["de-DE", "de"]  # laneB ip mode
     # Stored persona untouched.
     assert _win()["locale"] == "uk-UA"
 
@@ -127,7 +127,7 @@ def test_a9_unset_mode_defaults_ip_both_engines():
 
 def test_a9_ip_mode_drops_contradicting_languages():
     langs = derive_languages(_win())
-    assert langs == ["de-DE", "de", "en-US", "en"]
+    assert langs == ["de-DE", "de"]  # laneB ip mode
     assert "uk-UA" not in langs
     header = accept_language_header(_win())
     assert "uk" not in header
@@ -358,7 +358,7 @@ def test_a7_readback_status_and_drift():
         "userAgent": WIN_UA, "platform": "Linux x86_64",
         "vendor": "Google Inc.", "maxTouchPoints": 0,
         "hardwareConcurrency": 8, "deviceMemory": 8,
-        "language": "de-DE", "languages": ["de-DE", "de", "en-US", "en"],
+        "language": "de-DE", "languages": ["de-DE", "de"],
         "timezone": "Europe/Berlin", "screenWidth": 1920,
         "screenHeight": 1080, "screenAvailWidth": 1920,
         "screenAvailHeight": 1040, "devicePixelRatio": 1,

@@ -293,16 +293,29 @@ def effective_locale(persona: dict) -> str:
 def derive_languages(persona: dict) -> list:
     """``navigator.languages`` list coherent with the persona locale.
 
-    Real Chrome expands a single UI locale into
-    ``[locale, base, en-US, en]`` (dropping duplicates); a bare
-    single-entry list under a non-English locale is a tell. The
-    first entry is ALWAYS :func:`effective_locale` exactly (H3/M10:
-    an explicit ``de-AT`` list under a de-DE locale presented a
-    language contradicting Intl). In ip mode a contradicting
-    explicit list is dropped; in custom mode it survives only as
-    fallbacks behind the locale.
+    The first entry is ALWAYS :func:`effective_locale` exactly
+    (H3/M10: an explicit ``de-AT`` list under a de-DE locale
+    presented a language contradicting Intl).
+
+    Ip mode (laneB): the exit country alone decides — exactly
+    ``[locale, base]`` (DE exit: ``de-DE, de``), NO en-US tail
+    and an explicit list is never presented verbatim, not even
+    when its head matches and only the tail is foreign. This
+    matches the Camoufox launcher rule (Dec 20 whoer fr+us).
+
+    Custom mode is unchanged: an explicit list headed by the
+    locale is verbatim, a contradicting one survives as
+    fallbacks behind the locale, and no list expands to
+    ``[locale, base, en-US, en]`` like real Chrome.
     """
     locale = effective_locale(persona)
+    from src.fingerprint.effective import language_mode
+    if language_mode(persona) == "ip":
+        languages = [locale]
+        base = locale.split("-")[0]
+        if base != locale:
+            languages.append(base)
+        return languages
     explicit = persona.get("languages")
     if explicit:
         langs = []
@@ -313,17 +326,14 @@ def derive_languages(persona: dict) -> list:
         if langs and langs[0] == locale:
             return langs
         if langs:
-            from src.fingerprint.effective import language_mode
-            if language_mode(persona) != "ip":
-                merged = [locale]
-                base = locale.split("-")[0]
-                if base != locale:
-                    merged.append(base)
-                for item in langs:
-                    if item not in merged:
-                        merged.append(item)
-                return merged
-            # ip mode: stale list dropped, fall through to expansion.
+            merged = [locale]
+            base = locale.split("-")[0]
+            if base != locale:
+                merged.append(base)
+            for item in langs:
+                if item not in merged:
+                    merged.append(item)
+            return merged
     languages = [locale]
     base = locale.split("-")[0]
     if base != locale:

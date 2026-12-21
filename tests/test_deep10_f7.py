@@ -385,7 +385,12 @@ def test_resume_preserves_summary_and_merges(tmp_path):
     engine.run_job("job1", recipe, str(data), start_row=2, page=page,
                    job_store=store)
     summary = engine.get_summary("job1")
-    assert summary["success"] == 2 and summary["failed"] == 1
+    # Lane D: prior success was row 2 itself (row 1 failed), so
+    # rerunning row 2 must not double-count it: 1 success / 1
+    # failed over the 2 distinct rows (was 2/1 under aggregate
+    # carry-over).
+    assert summary["success"] == 1 and summary["failed"] == 1
+    assert summary["failed_ids"] == [1]
 
 
 def test_failed_row_is_resume_point(tmp_path):

@@ -142,8 +142,11 @@ def test_bulk_endpoint_and_api_source_attributed_in_log(
     srv, routes = _app(tmp_path, monkeypatch)
     for name in ("prof-a", "prof-b"):
         srv._profile_manager.create(name, os="windows")
+    # Lane C: bulk-launch endpoint requires a confirm token.
+    token = routes[("/api/profiles/bulk-launch-confirm", "POST")](
+        Req({}), {"names": ["prof-a"]})["confirm_token"]
     out = routes[("/api/profiles/bulk-launch", "POST")](
-        Req({}), {"names": ["prof-a"]})
+        Req({}), {"names": ["prof-a"], "confirm_token": token})
     assert out["ok"] == 1
     # v1/MCP adapter launch (its request stand-in): source must
     # read api, not single.

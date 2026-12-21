@@ -185,6 +185,14 @@ class _Page:
 
     def evaluate(self, script):
         self.calls.append(("eval",))
+        # Lane D: simulate the sync capture flag.
+        import re as _re
+        match = _re.search(r"FLAGVAL = '([0-9a-f]+)'", script or "")
+        if match:
+            self._sync_flag = match.group(1)
+            return None
+        if "__adsb_sync_on" in (script or ""):
+            return getattr(self, "_sync_flag", None)
         return [{"tag": "button", "selector": "#go"}]
 
     def screenshot(self, **kw):
@@ -798,9 +806,11 @@ def test_sync_patchright_same_engine_and_replay():
         assert _wait_for(
             lambda: launched["master"].browser.binding is not None)
         binding = launched["master"].browser.binding
+        # Lane D: binding events must carry the session nonce.
         binding(None, json.dumps(
             {"t": "click", "x": 30, "y": 20, "button": "left",
-             "sel": "#btn"}))
+             "sel": "#btn",
+             "n": mgr._sessions[sid]._binding_nonce}))
         fol_page = launched["fol1"].page
         assert _wait_for(lambda: ("mouse_down",) in fol_page.calls)
         mgr.navigate(sid, "https://z.test/")

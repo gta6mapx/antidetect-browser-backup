@@ -602,8 +602,15 @@ def test_c1_trash_recreate_and_purge_trash_purge_data(gui):
     gamma_dir = _seed_profile_data(srv, home, "gamma")
     pm.delete("gamma")  # soft: data retained for restore
     assert os.path.isfile(os.path.join(gamma_dir, "cookies.sqlite"))
-    # Recreate over trash: old session/tags/TOTP must not come back.
-    pm.create("gamma", os="windows")
+    # Lane A contract: a PLAIN recreate over trash REFUSES and
+    # leaves the trashed data restorable (no silent purge).
+    with pytest.raises(ValueError, match="in trash"):
+        pm.create("gamma", os="windows")
+    assert pm.get("gamma")["deleted_at"] is not None
+    assert os.path.isfile(os.path.join(gamma_dir, "cookies.sqlite"))
+    # Explicit purge opt-in recreates: old session/tags/TOTP
+    # must not come back.
+    pm.create("gamma", os="windows", _purge_trashed=True)
     assert pm.get_tags("gamma") == []
     assert not TotpStore(db_path=pm.db_path).has_totp("gamma")
     assert not os.path.exists(os.path.join(gamma_dir, "cookies.sqlite"))

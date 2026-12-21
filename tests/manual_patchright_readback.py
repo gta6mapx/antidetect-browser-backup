@@ -207,7 +207,7 @@ def main():
         ("platform Win32", first["platform"] == "Win32"),
         ("language de-DE", first["language"] == "de-DE"),
         ("languages expanded",
-         first["languages"] == ["de-DE", "de", "en-US", "en"]),
+         first["languages"] == ["de-DE", "de"])  # laneB ip mode,
         ("screen persona", first["screen"]["width"] == 2560
          and first["screen"]["height"] == 1440
          and first["screen"]["availHeight"] == 1400),
@@ -256,7 +256,7 @@ def main():
          seen_headers.get("sec-ch-ua-platform") == '"Windows"'),
         ("wire accept-language full list",
          seen_headers.get("accept-language")
-         == "de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7"),
+         == "de-DE,de;q=0.9"),
         ("document_start main-world delivery",
          early_title == "Win32|2560|de-DE"),
     ]

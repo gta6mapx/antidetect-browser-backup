@@ -52,7 +52,7 @@ def test_effective_locale_exit_country_wins_over_timezone():
     assert eff["timezone"] == "Europe/Berlin"  # tz follows country
     assert eff["_display_locale"] == "de-DE"
     assert effective_locale(eff) == "de-DE"
-    assert derive_languages(eff) == ["de-DE", "de", "en-US", "en"]
+    assert derive_languages(eff) == ["de-DE", "de"]  # laneB ip mode
     assert accept_language_header(eff).startswith("de-DE,de;q=0.9")
 
 
@@ -436,7 +436,7 @@ def test_readback_expected_from_config():
         "vendor": "Google Inc.", "maxTouchPoints": 0,
         "hardwareConcurrency": 8, "deviceMemory": 8,
         "language": "de-DE",
-        "languages": ["de-DE", "de", "en-US", "en"],
+        "languages": ["de-DE", "de"],  # laneB ip mode
         "timezone": "Europe/Berlin", "intlLocale": "de-DE",
         "numberLocale": "de-DE", "screenWidth": 1920,
         "screenHeight": 1080, "screenAvailWidth": 1920,

@@ -57,8 +57,11 @@ import src._vendor  # noqa: F401  (must be first: enables vendored imports)
 import json
 import logging
 import math
+import hashlib
+import hmac
 import queue
 import random
+import secrets
 import threading
 import time
 import uuid
@@ -99,12 +102,29 @@ _SPECIAL_KEYS = {
 #: page scripts cannot spot it by enumeration. The selector path uses ids
 #: and tag positions only — class names churn between sessions on most
 #: sites, structure less so.
+#:
+#: Lane D: the binding (``window.__nse_ev``) is callable by ANY page
+#: script, so ``isTrusted`` alone never authenticated an event — page
+#: JS could forge goto/paste/click events straight into every
+#: follower. Each session therefore bakes a random nonce into its
+#: copy of this script (closure-only; the idempotence flag holds
+#: only the nonce's SHA-256, so reading it does not reveal the
+#: nonce, and page JS cannot fake the flag value either) and the
+#: binding handler verifies it before queueing. The
+#: ``__ADSB_NONCE__`` / ``__ADSB_FLAG__`` placeholders are replaced
+#: per session by :func:`_capture_js`; the raw template must never
+#: be installed as-is.
 CAPTURE_JS = """(() => {
   const FLAG = '__adsb_sync_on';
-  if (window[FLAG]) return;
-  Object.defineProperty(window, FLAG, {value: true, enumerable: false, configurable: false});
+  const FLAGVAL = '__ADSB_FLAG__';
+  const NONCE = '__ADSB_NONCE__';
+  if (window[FLAG] === FLAGVAL) return;
+  try {
+    Object.defineProperty(window, FLAG, {value: FLAGVAL, enumerable: false, configurable: false});
+  } catch (e) {}
   const BIND = '__nse_ev';
   const send = (o) => {
+    o.n = NONCE;
     try { if (typeof window[BIND] === 'function') window[BIND](JSON.stringify(o)); } catch (e) {}
   };
   const selPath = (el) => {
@@ -179,6 +199,34 @@ def _valid_event(event):
     return False
 
 
+def _capture_js(nonce):
+    """CAPTURE_JS with this session's nonce + flag hash baked in."""
+    flag = hashlib.sha256(nonce.encode()).hexdigest()
+    return CAPTURE_JS.replace("__ADSB_NONCE__", nonce).replace(
+        "__ADSB_FLAG__", flag)
+
+
+def _valid_binding_event(event, nonce):
+    """Authenticate one event arriving over the page binding.
+
+    Lane D: the binding is reachable by any master-page script, so
+    an event is trusted only if it carries this session's nonce
+    (known solely to the capture script's closure). ``goto`` is
+    rejected unconditionally here — navigation is queued only by
+    internal paths (framenavigated mirror, ``navigate()``), never
+    by page JS, nonce or not. Returns the event with the nonce
+    stripped, or None.
+    """
+    if not isinstance(event, dict) or event.get("t") == "goto":
+        return None
+    supplied = event.get("n")
+    if not isinstance(supplied, str) or not hmac.compare_digest(
+            supplied, nonce):
+        return None
+    event = {k: v for k, v in event.items() if k != "n"}
+    return event if _valid_event(event) else None
+
+
 class _Follower:
     """Runtime state for one follower inside a session."""
 
@@ -218,7 +266,8 @@ class _SyncSession(threading.Thread):
     """
 
     def __init__(self, manager, session_id, master_name, follower_names,
-                 headless=True, typing_enabled=True, engine="camoufox"):
+                 headless=True, typing_enabled=True, engine="camoufox",
+                 lock_map=None):
         super().__init__(name="SyncSession-%s" % session_id[:8], daemon=True)
         self.manager = manager
         self.session_id = session_id
@@ -227,6 +276,16 @@ class _SyncSession(threading.Thread):
         self.headless = headless
         self.typing_enabled = typing_enabled
         self.engine = engine
+        # Lane D: profile locks are THIS session's snapshot, taken
+        # synchronously in create(). Reading the manager-global map
+        # at launch time let a second session's start overwrite the
+        # first session's locks before its browsers launched.
+        self.lock_map = dict(lock_map or {})
+        # Lane D: per-session binding nonce (see CAPTURE_JS note).
+        self._binding_nonce = secrets.token_hex(16)
+        self._capture_js = _capture_js(self._binding_nonce)
+        self._capture_flag = hashlib.sha256(
+            self._binding_nonce.encode()).hexdigest()
         self._follower_threads = {}
         self.started_at = time.time()
         self.rng = random.Random()
@@ -313,7 +372,9 @@ class _SyncSession(threading.Thread):
 
     def _persona(self, name):
         persona = dict(self.manager.persona_getter(name))
-        lock = (getattr(self.manager, "lock_map", {}) or {}).get(name)
+        # Lane D: this session's lock snapshot only — never the
+        # manager-global map another session may have overwritten.
+        lock = self.lock_map.get(name)
         if lock is not None:
             persona["_profile_lock"] = lock
         return persona
@@ -533,12 +594,19 @@ class _SyncSession(threading.Thread):
         return False
 
     def _inject_capture(self, page):
-        """Ensure CAPTURE_JS is live in ``page`` (flag-verified)."""
+        """Ensure this session's capture script is live in ``page``.
+
+        Lane D: the flag must equal the nonce hash — a page that
+        pre-sets ``__adsb_sync_on`` (truthy) no longer suppresses
+        injection or fakes capture-ready.
+        """
         try:
-            if page.evaluate("() => !!window.__adsb_sync_on"):
+            if page.evaluate(
+                    "() => window.__adsb_sync_on") == self._capture_flag:
                 return True
-            page.evaluate(CAPTURE_JS)
-            return True
+            page.evaluate(self._capture_js)
+            return page.evaluate(
+                "() => window.__adsb_sync_on") == self._capture_flag
         except Exception:
             return False
 
@@ -601,11 +669,19 @@ class _SyncSession(threading.Thread):
             return
 
         def _on_binding(source, payload):
+            # Lane D: authenticate before queueing — any master-page
+            # script can call this binding. Nonce required, goto
+            # rejected (internal nav paths queue it directly), and
+            # payload size capped (paste text is capped at 10k in
+            # the capture script; allow JSON overhead only).
+            if not isinstance(payload, str) or len(payload) > 20000:
+                return
             try:
-                event = json.loads(payload) if isinstance(payload, str) else None
+                event = json.loads(payload)
             except (ValueError, TypeError):
                 return
-            if not _valid_event(event):
+            event = _valid_binding_event(event, self._binding_nonce)
+            if event is None:
                 return
             try:
                 self.inbound.put_nowait(event)
@@ -669,7 +745,7 @@ class _SyncSession(threading.Thread):
                            self.session_id, self.last_error)
             return
         try:
-            context.add_init_script(CAPTURE_JS)
+            context.add_init_script(self._capture_js)
         except Exception:
             pass  # re-injection below is the real mechanism
         _attach(launched.page)
@@ -1115,13 +1191,16 @@ class SyncManager:
         self.launchers = dict(launchers or {})
         # name -> ProfileLock (server sync_start): personas handed
         # to engines carry _profile_lock so browser identities are
-        # recorded in the lock at launch (F10).
+        # recorded in the lock at launch (F10). Lane D: legacy
+        # hand-off only — create() snapshots it per session, so a
+        # later overwrite cannot retarget a live session's locks.
+        # Prefer passing lock_map= to create() directly.
         self.lock_map = {}
         self._sessions = {}
         self._lock = threading.Lock()
 
     def create(self, master_name, follower_names, headless=True,
-               typing_enabled=True):
+               typing_enabled=True, lock_map=None):
         """Start a sync session mirroring ``master_name`` onto ``follower_names``.
 
         Browsers are launched on the session's own thread (headless by
@@ -1135,6 +1214,10 @@ class SyncManager:
                 include the master).
             headless: Launch browsers headless (default True, for servers).
             typing_enabled: Mirror keystrokes too (default True).
+            lock_map: Optional ``{profile_name: ProfileLock}`` for
+                this session only (Lane D). When omitted, the
+                manager-global ``lock_map`` is snapshotted at
+                create time for backwards compatibility.
 
         Returns:
             The new ``session_id`` (str).
@@ -1190,10 +1273,21 @@ class SyncManager:
             if clash:
                 raise ValueError("profiles already in a sync session: %s" % ", ".join(clash))
             session_id = uuid.uuid4().hex[:12]
+            # Lane D: snapshot this session's locks NOW, filtered
+            # to its participants — the session thread launches
+            # asynchronously and must never observe a later
+            # session's lock_map overwrite.
+            source_locks = lock_map if lock_map is not None \
+                else self.lock_map
+            session_locks = {
+                n: source_locks[n]
+                for n in [master_name, *followers]
+                if n in (source_locks or {})}
             session = _SyncSession(self, session_id, master_name, followers,
                                    headless=headless,
                                    typing_enabled=typing_enabled,
-                                   engine=engine)
+                                   engine=engine,
+                                   lock_map=session_locks)
             self._sessions[session_id] = session
         session.start()
         logger.info("sync session %s started: master=%s followers=%s",

@@ -2141,7 +2141,33 @@ def run_job(job_id: str, recipe: Dict, data_path: Optional[str] = None,
 
             # Resume merges the prior summary (F7/H7: counts from rows
             # before the interruption must not vanish).
-            stats = {"success": 0, "failed": 0, "failed_ids": []}
+            #
+            # Lane D: resume reruns from the FIRST FAILED row, so
+            # rows after it that already succeeded run again.
+            # Carrying aggregate counts forward verbatim therefore
+            # double-counted those rows, and a successful rerun
+            # never left failed_ids — the job stayed "error"
+            # forever. Per-row outcomes (row_results) are now the
+            # source of truth: counts are derived, a rerun
+            # overwrites its row's outcome. Legacy summaries (no
+            # row_results) are reconstructed into a baseline that
+            # excludes the rerun range's already-counted rows:
+            # rows before start_row were all counted (resume point
+            # is the first failed/uncompleted row), so prior
+            # successes beyond those belong to the rerun range.
+            stats = {"success": 0, "failed": 0, "failed_ids": [],
+                     "row_results": {}}
+            _baseline = {"success": 0, "failed_ids": []}
+
+            def _recount_stats():
+                results = stats["row_results"]
+                stats["success"] = _baseline["success"] + sum(
+                    1 for ok in results.values() if ok)
+                failed_ids = list(_baseline["failed_ids"]) + [
+                    int(r) for r, ok in results.items() if not ok]
+                stats["failed_ids"] = sorted(set(failed_ids))
+                stats["failed"] = len(stats["failed_ids"])
+
             if start_row > 1:
                 _store = _store_for(job_id)
                 prior = {}
@@ -2152,10 +2178,43 @@ def run_job(job_id: str, recipe: Dict, data_path: Optional[str] = None,
                     except Exception:
                         prior = {}
                 if prior:
-                    stats["success"] = int(prior.get("success") or 0)
-                    stats["failed"] = int(prior.get("failed") or 0)
-                    stats["failed_ids"] = list(
-                        prior.get("failed_ids") or [])
+                    prior_results = prior.get("row_results")
+                    if isinstance(prior_results, dict) \
+                            and prior_results:
+                        for row_key, ok in prior_results.items():
+                            try:
+                                stats["row_results"][
+                                    str(int(row_key))] = bool(ok)
+                            except (TypeError, ValueError):
+                                continue
+                    else:
+                        prior_ids = []
+                        for row_id in prior.get("failed_ids") or []:
+                            try:
+                                row_id = int(row_id)
+                            except (TypeError, ValueError):
+                                continue
+                            if row_id not in prior_ids:
+                                prior_ids.append(row_id)
+                        failed_before = [r for r in prior_ids
+                                         if r < start_row]
+                        failed_in_range = [
+                            r for r in prior_ids
+                            if start_row <= r <= end_idx]
+                        _baseline["failed_ids"] = [
+                            r for r in prior_ids
+                            if r < start_row or r > end_idx]
+                        success_before = max(
+                            0, (start_row - 1) - len(failed_before))
+                        range_len = max(0, end_idx - start_row + 1)
+                        success_in_range = min(
+                            max(0, int(prior.get("success") or 0)
+                                - success_before),
+                            max(0, range_len - len(failed_in_range)))
+                        _baseline["success"] = max(
+                            0, int(prior.get("success") or 0)
+                            - success_in_range)
+                    _recount_stats()
                     if prior.get("outputs"):
                         with _lock:
                             _outputs[job_id] = list(prior["outputs"])
@@ -2165,6 +2224,10 @@ def run_job(job_id: str, recipe: Dict, data_path: Optional[str] = None,
             stopped = False
             first_failed_row = None
             rows_completed = 0
+            # Lane D: first row not yet completed this run (a row
+            # stopped mid-flight is NOT completed and must be the
+            # resume point, not skipped).
+            next_uncompleted = start_idx + 1
             original_page = page
 
             if owns_browser:
@@ -2217,6 +2280,7 @@ def run_job(job_id: str, recipe: Dict, data_path: Optional[str] = None,
                     log(job_id, "  🛑 Stop requested by user.")
                     ulog(job_id, "info", msg="Run stopped by user.")
                     stopped = True
+                    next_uncompleted = i
                     break
 
                 row_ok = True
@@ -2237,16 +2301,24 @@ def run_job(job_id: str, recipe: Dict, data_path: Optional[str] = None,
                         break
 
                 rows_completed += 1
+                if stopped:
+                    # Row cut short: outcome unknown, record
+                    # nothing (any prior outcome for it stands as
+                    # last-known) and resume must rerun it.
+                    next_uncompleted = i
+                else:
+                    next_uncompleted = i + 1
+                    # Lane D: overwrite this row's outcome and
+                    # derive counts — a successful rerun leaves
+                    # failed_ids, a re-failure never duplicates.
+                    stats["row_results"][str(row_id)] = bool(row_ok)
+                    _recount_stats()
                 if row_ok:
-                    stats["success"] += 1
                     log(job_id, f"  ✅ Row {row_id} — done")
                     ulog(job_id, "row_done", row_id=row_id, success=True)
                 else:
-                    if not stopped:
-                        stats["failed"] += 1
-                        stats["failed_ids"].append(row_id)
-                        if first_failed_row is None:
-                            first_failed_row = i
+                    if not stopped and first_failed_row is None:
+                        first_failed_row = i
                     log(job_id, f"  ❌ Row {row_id} — failed")
                     ulog(job_id, "row_done", row_id=row_id, success=False)
                     try:
@@ -2263,16 +2335,43 @@ def run_job(job_id: str, recipe: Dict, data_path: Optional[str] = None,
                 # Resume point: first failed row if any (resume must
                 # not skip failures, F7/H7; later rows re-run,
                 # at-least-once), else first uncompleted row.
-                resume_at = first_failed_row if first_failed_row \
-                    else i + 1
+                # Lane D: failed_ids includes prior failures not yet
+                # rerun, so resume never jumps past one.
+                resume_at = min([*stats["failed_ids"],
+                                 next_uncompleted])
                 _store_write(
                     job_id,
                     lambda st, r=resume_at: st.set_progress(
                         job_id, r, total_rows=end_idx, force=True),
                     "set_progress")
+                # Persist per-row outcomes as we go: a crash/
+                # interrupt mid-run must resume with correct stats,
+                # not the previous run's summary.
+                set_summary(job_id, {
+                    **stats,
+                    "failed_ids": list(stats["failed_ids"]),
+                    "row_results": dict(stats["row_results"]),
+                    "outputs": get_outputs(job_id),
+                    "rows_completed": rows_completed})
                 if stopped:
                     break
                 human_delay(delay.get("between_records_ms", 800))
+
+            # Lane D: final resume point — earliest remaining
+            # failure or (when stopped) first uncompleted row.
+            # Covers stop-at-row-start and prior failures before
+            # this run's start_row, which the per-row progress
+            # write may not have seen.
+            _resume_candidates = list(stats["failed_ids"])
+            if stopped:
+                _resume_candidates.append(next_uncompleted)
+            if _resume_candidates:
+                _store_write(
+                    job_id,
+                    lambda st, r=min(_resume_candidates):
+                    st.set_progress(job_id, r, total_rows=end_idx,
+                                    force=True),
+                    "set_progress")
 
             if owns_browser:
                 # Video saving is a new_context() option; only the browser we

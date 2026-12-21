@@ -374,7 +374,18 @@ def test_launcher_kwargs_dnt_languages_webgl():
     kwargs = build_launch_kwargs(persona)
     prefs = kwargs["firefox_user_prefs"]
     assert prefs["privacy.donottrackheader.enabled"] is True
-    assert prefs["intl.accept_languages"] == "de-DE,de,en-US,en"
+    # Language contract (Husnain rule): ip mode = exit-country
+    # locale + base ONLY (de-DE,de, no en-US tail). Custom mode
+    # with no explicit languages list presents the same
+    # locale+base; an explicit custom list headed by the
+    # presented locale is honoured verbatim (user's choice).
+    assert prefs["intl.accept_languages"] == "de-DE,de"
+    persona["languages"] = ["de-DE", "de", "en-US", "en"]
+    kwargs = build_launch_kwargs(persona)
+    assert kwargs["firefox_user_prefs"][
+        "intl.accept_languages"] == "de-DE,de,en-US,en"
+    # (ip mode itself is covered with a stubbed exit geo in
+    # test_language_ip_country_dec20 / lane B: de exit -> de only.)
 
 
 def test_patchright_context_kwargs_geometry():

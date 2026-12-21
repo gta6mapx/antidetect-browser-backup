@@ -350,6 +350,15 @@ class _SyncPage:
 
     def evaluate(self, script):
         self.evaluates += 1
+        # Lane D: simulate the capture flag (hash value set by
+        # injection, read back by the flag query).
+        import re as _re
+        match = _re.search(r"FLAGVAL = '([0-9a-f]+)'", script or "")
+        if match:
+            self._sync_flag = match.group(1)
+            return None
+        if "__adsb_sync_on" in (script or ""):
+            return getattr(self, "_sync_flag", None)
         return True
 
     def on(self, event, fn):
@@ -508,11 +517,15 @@ def test_l9_unknown_key_and_zero_wheel_not_failures():
         assert _wait_for(
             lambda: launched["master"].browser.binding is not None)
         binding = launched["master"].browser.binding
+        # Lane D: binding events must carry the session nonce.
+        nonce = mgr._sessions[sid]._binding_nonce
         for _ in range(6):
             binding(None, json.dumps(
-                {"t": "key", "key": "F5", "text": "", "mods": []}))
+                {"t": "key", "key": "F5", "text": "", "mods": [],
+                 "n": nonce}))
             binding(None, json.dumps(
-                {"t": "wheel", "x": 1, "y": 1, "dx": 0, "dy": 0}))
+                {"t": "wheel", "x": 1, "y": 1, "dx": 0, "dy": 0,
+                 "n": nonce}))
         time.sleep(0.6)
         fol = mgr.status(sid)["followers"]["fol"]
         assert fol["state"] == "ready"  # not degraded

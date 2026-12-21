@@ -658,6 +658,135 @@ def _acquire_cookie_lock(profile_name):
         raise ProfileBusyError(str(exc))
 
 
+def _invalid_entries(raw) -> list:
+    """Raw entries of a pending payload that cannot be applied.
+
+    Mirrors :func:`parse_storage_state`'s ``invalid`` accounting but
+    returns the entries themselves, for quarantine (Lane A): one bad
+    entry used to keep the whole pending payload alive forever, so
+    every launch re-applied the valid cookies over fresher rotated
+    ones. An origin with any invalid part is quarantined whole
+    (its valid parts still apply; quarantine is preservation, not
+    a second apply queue). Netscape payloads quarantine the
+    skipped lines.
+    """
+    text = raw if isinstance(raw, str) else json.dumps(raw)
+    try:
+        data = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        entries = []
+        for line in text.splitlines():
+            probe = line.strip()
+            if not probe or probe.startswith("#"):
+                continue
+            raw_line = probe[len("#HttpOnly_"):] \
+                if probe.startswith("#HttpOnly_") else line.rstrip("\r")
+            parts = raw_line.split("\t") if "\t" in raw_line \
+                else probe.split()
+            if len(parts) < 7:
+                entries.append(line)
+                continue
+            domain, _flag, path, secure, expiry, name = (
+                part.strip() for part in parts[:6])
+            value = "\t".join(parts[6:])
+            if not normalize({
+                    "name": name, "value": value, "domain": domain,
+                    "path": path,
+                    "expires": float(expiry) if expiry.replace(
+                        ".", "", 1).replace("-", "", 1).isdigit()
+                    else -1,
+                    "secure": secure.upper() == "TRUE"}):
+                entries.append(line)
+        return entries
+    if isinstance(data, dict) and ("cookies" in data
+                                   or "origins" in data):
+        entries = []
+        raw_cookies = data.get("cookies")
+        if raw_cookies is None:
+            raw_cookies = []
+        elif not isinstance(raw_cookies, list):
+            entries.append({"cookies": raw_cookies})
+            raw_cookies = []
+        for entry in raw_cookies:
+            if not (isinstance(entry, dict) and _clean_cookie(entry)):
+                entries.append(entry)
+        raw_origins = data.get("origins")
+        if raw_origins is not None and not isinstance(raw_origins, list):
+            entries.append({"origins": raw_origins})
+            raw_origins = []
+        for entry in raw_origins or []:
+            if not isinstance(entry, dict) or not str(
+                    entry.get("origin") or "").startswith(
+                    ("http://", "https://")):
+                entries.append(entry)
+                continue
+            bad = any(
+                not isinstance(item, dict)
+                or not isinstance(item.get("name"), str)
+                or not isinstance(item.get("value"),
+                                  (str, int, float, bool))
+                for item in entry.get("localStorage") or [])
+            bad = bad or any(
+                not isinstance(db, dict) or not db.get("name")
+                for db in entry.get("indexedDB") or [])
+            if bad:
+                entries.append(entry)
+        return entries
+    if isinstance(data, dict):
+        return [] if _clean_cookie(data) else [data]
+    if isinstance(data, list):
+        return [entry for entry in data
+                if not (isinstance(entry, dict)
+                        and _clean_cookie(entry))]
+    return [data]
+
+
+def _clear_pending_with_quarantine(persona, profile_manager, raw,
+                                   entries):
+    """Clear pending cookie_json, quarantining invalid entries.
+
+    One ``update`` writes both, so the payload is never cleared
+    without its invalid entries landing in
+    ``cookie_json_quarantine`` (appended to any existing quarantine,
+    encrypted at rest by the profile manager). Only when the
+    store's stored payload still matches ``raw`` — a foreign-DB
+    persona never clears/quarantines into the wrong store.
+    Returns ``(ok, error)``.
+    """
+    try:
+        pm = _profile_manager(profile_manager)
+        stored = pm.get(persona["name"])
+        if stored.get("cookie_json") != raw:
+            return False, (
+                "stored cookie_json in the profile store does not "
+                "match this persona; not clearing a foreign store")
+        fields = {"cookie_json": None}
+        if entries:
+            if stored.get("cookie_quarantine_unreadable"):
+                return False, (
+                    "existing cookie quarantine is unreadable; "
+                    "refusing to overwrite it")
+            existing = []
+            prior = stored.get("cookie_json_quarantine")
+            if prior:
+                try:
+                    parsed = json.loads(prior)
+                except (ValueError, TypeError):
+                    parsed = prior
+                existing = parsed if isinstance(parsed, list) \
+                    else [parsed]
+            fields["cookie_json_quarantine"] = json.dumps(
+                existing + list(entries))
+        pm.update(persona["name"], **fields)
+    except Exception as exc:
+        return False, "applied but could not clear column: %s" % exc
+    persona["cookie_json"] = None
+    if "cookie_json_quarantine" in fields:
+        persona["cookie_json_quarantine"] = \
+            fields["cookie_json_quarantine"]
+    return True, None
+
+
 def apply_pending_cookie_json(persona, context, engine_name,
                               profile_manager=None):
     """Apply a stored ``cookie_json`` payload at launch (C5).
@@ -667,10 +796,15 @@ def apply_pending_cookie_json(persona, context, engine_name,
     applied, and no origin skipped. All-expired / nothing-applied /
     partially-skipped payloads are KEPT (reported via
     ``pending_cookie_json_kept``) instead of being destroyed on
-    first launch. Clearing goes through ``profile_manager`` when
-    given, and only when that store's stored payload still matches
-    this persona's — a foreign-DB persona never clears the wrong
-    store. Returns counts, or None when nothing is pending.
+    first launch. Lane A: entries that can never parse/apply do
+    not block clearing — they are quarantined into
+    ``cookie_json_quarantine`` in the same write that clears the
+    column, so the valid part is not re-applied over rotated
+    cookies on every launch. Clearing goes through
+    ``profile_manager`` when given, and only when that store's
+    stored payload still matches this persona's — a foreign-DB
+    persona never clears the wrong store. Returns counts, or None
+    when nothing is pending.
     """
     raw = (persona or {}).get("cookie_json")
     if not raw:
@@ -683,6 +817,18 @@ def apply_pending_cookie_json(persona, context, engine_name,
                 "cookies_applied": 0,
                 "pending_cookie_json_kept": True}
     if not state["cookies"] and not state["origins"]:
+        entries = _invalid_entries(raw) if state.get("invalid") else []
+        if entries:
+            # Nothing valid will ever land: quarantine the invalid
+            # payload and clear, instead of retrying it forever.
+            ok, error = _clear_pending_with_quarantine(
+                persona, profile_manager, raw, entries)
+            return {"error": ("stored cookie_json held only invalid "
+                              "entries; quarantined %d"
+                              % len(entries)) if ok else error,
+                    "cookies_applied": 0,
+                    "cookies_quarantined": len(entries) if ok else 0,
+                    "pending_cookie_json_kept": not ok}
         return {"error": "stored cookie_json held no cookies/origins",
                 "cookies_applied": 0,
                 "pending_cookie_json_kept": True}
@@ -699,13 +845,13 @@ def apply_pending_cookie_json(persona, context, engine_name,
               or counts.get("origins_applied", 0) > 0)
     # L6-03: a PARTIAL landing must not destroy the only copy.
     # Clear only when every live cookie applied AND read back
-    # (expired ones are dropped+counted, not lost silently),
-    # every origin applied, and nothing in the payload was
-    # unparseable.
+    # (expired ones are dropped+counted, not lost silently) and
+    # every origin applied. Lane A: unparseable entries no longer
+    # block clearing — they are quarantined in the clearing write
+    # (below), so a complete valid landing clears exactly once.
     complete = (
         landed
         and not counts.get("origins_skipped")
-        and not state.get("invalid")
         and counts.get("cookies_applied", 0)
             == counts.get("cookies_expected", -1)
         and counts.get("cookies_verified", 0)
@@ -724,21 +870,14 @@ def apply_pending_cookie_json(persona, context, engine_name,
                counts.get("cookies_dropped_expired"),
                counts.get("origins_skipped")))
         return counts
-    try:
-        pm = _profile_manager(profile_manager)
-        stored = pm.get(persona["name"])
-        if stored.get("cookie_json") != raw:
-            counts["pending_cookie_json_kept"] = True
-            counts["error"] = (
-                "stored cookie_json in the profile store does not "
-                "match this persona; not clearing a foreign store")
-            return counts
-        pm.update(persona["name"], cookie_json=None)
-    except Exception as exc:
+    entries = _invalid_entries(raw) if state.get("invalid") else []
+    ok, error = _clear_pending_with_quarantine(
+        persona, profile_manager, raw, entries)
+    if not ok:
         counts["pending_cookie_json_kept"] = True
-        counts["error"] = "applied but could not clear column: %s" % exc
+        counts["error"] = error
         return counts
-    persona["cookie_json"] = None
+    counts["cookies_quarantined"] = len(entries)
     counts["pending_cookie_json_kept"] = False
     return counts
 

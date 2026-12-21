@@ -79,9 +79,9 @@ def test_headers_low_entropy_only_and_match_brands():
 
 
 def test_languages_and_accept_language_agree():
-    assert derive_languages(WIN) == ["de-DE", "de", "en-US", "en"]
+    assert derive_languages(WIN) == ["de-DE", "de"]  # laneB ip mode
     assert accept_language_header(WIN) == \
-        "de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7"
+        "de-DE,de;q=0.9"
     # Unset language_mode = ip (Phase 2 / A9): Berlin timezone
     # derives de-DE even with a stored en-US locale; custom keeps it.
     en = dict(WIN, locale="en-US", language_mode="custom")

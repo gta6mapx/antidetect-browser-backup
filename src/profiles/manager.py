@@ -371,6 +371,7 @@ _META_KEYS = ("client_tag", "template", "engine", "tags",
               # Transient read-time flags: never persisted (H1 — a
               # stale flag outlived the unreadable condition).
               "proxy_secret_unreadable", "cookie_json_unreadable",
+              "cookie_quarantine_unreadable",
               "fingerprint_unreadable")
 
 #: Persona keys backed by dedicated columns (Phase 4 / C6). create()
@@ -440,6 +441,11 @@ def _encrypt_persona_secrets(persona):
         for field in ("password", "change_ip_url"):
             if proxy.get(field):
                 proxy[field] = encrypt_value(proxy[field])
+    # Quarantined invalid cookie entries may carry cookie values:
+    # same at-rest encryption as the pending cookie_json column.
+    if out.get("cookie_json_quarantine"):
+        out["cookie_json_quarantine"] = encrypt_value(
+            out["cookie_json_quarantine"])
     return out
 
 
@@ -461,6 +467,13 @@ def _decrypt_persona_secrets(persona):
                 except Exception:
                     proxy[field] = None
                     persona["proxy_secret_unreadable"] = True
+    quarantine = persona.get("cookie_json_quarantine")
+    if is_encrypted(quarantine):
+        try:
+            persona["cookie_json_quarantine"] = decrypt_value(quarantine)
+        except Exception:
+            persona["cookie_json_quarantine"] = None
+            persona["cookie_quarantine_unreadable"] = True
     return persona
 
 #: Stored persona "mode" fields and what actually consumes them
@@ -758,6 +771,14 @@ class ProfileManager:
         Runs on every open; already-encrypted rows are untouched, so
         it is a no-op after the first pass. A row whose JSON does not
         parse is left exactly as found.
+
+        Lane A lost-update guard: every write is conditional on the
+        exact values this pass read (``... IS ?``). A concurrent
+        writer committing between the read and the write wins; the
+        stale migration write matches zero rows and the next open
+        re-migrates whatever plaintext remains. (BEGIN IMMEDIATE for
+        the whole scan was rejected: it would hold the DB write lock
+        across every row's encryption on every open.)
         """
         from src.security.crypto import encrypt_value, is_encrypted
         try:
@@ -798,12 +819,15 @@ class ProfileManager:
                                             new_cookie = value
                                         conn.execute(
                                             "UPDATE profiles SET %s = ? "
-                                            "WHERE name = ?" % key,
+                                            "WHERE name = ? AND "
+                                            "(%s IS NULL OR %s = '')"
+                                            % (key, key, key),
                                             (value, row["name"]))
                                 persona.pop(key, None)
                                 changed = True
                         for flag in ("proxy_secret_unreadable",
                                      "cookie_json_unreadable",
+                                     "cookie_quarantine_unreadable",
                                      "fingerprint_unreadable"):
                             if persona.pop(flag, None) is not None:
                                 changed = True
@@ -816,20 +840,34 @@ class ProfileManager:
                                     if enc != value:
                                         proxy[field] = enc
                                         changed = True
+                        if persona.get("cookie_json_quarantine"):
+                            enc = encrypt_value(
+                                persona["cookie_json_quarantine"])
+                            if enc != persona["cookie_json_quarantine"]:
+                                persona["cookie_json_quarantine"] = enc
+                                changed = True
                         if changed:
                             new_blob = json.dumps(persona)
                     if new_blob != row["fingerprint_json"] \
                             or new_cookie != row["cookie_json"]:
+                        # Conditional on the read values: never
+                        # clobber a concurrent writer's commit.
                         conn.execute(
                             "UPDATE profiles SET fingerprint_json = ?, "
-                            "cookie_json = ? WHERE name = ?",
-                            (new_blob, new_cookie, row["name"]))
+                            "cookie_json = ? WHERE name = ? "
+                            "AND fingerprint_json IS ? "
+                            "AND cookie_json IS ?",
+                            (new_blob, new_cookie, row["name"],
+                             row["fingerprint_json"],
+                             row["cookie_json"]))
                 for row in conn.execute(
                         "SELECT key, value FROM settings").fetchall():
                     if _is_secret_setting(row["key"]) and row["value"]:
                         conn.execute(
-                            "UPDATE settings SET value = ? WHERE key = ?",
-                            (encrypt_value(row["value"]), row["key"]))
+                            "UPDATE settings SET value = ? "
+                            "WHERE key = ? AND value IS ?",
+                            (encrypt_value(row["value"]), row["key"],
+                             row["value"]))
         except Exception:
             # Migration must never block opening the DB; plaintext
             # remains readable and the next open retries.
@@ -951,16 +989,21 @@ class ProfileManager:
             pass
         return removed_dir
 
-    def _insert(self, persona, allow_existing_dir=False):
+    def _insert(self, persona, allow_existing_dir=False,
+                purge_trashed=False):
         """Persist a persona; raise ValueError if the name already exists.
 
         Phase 1 / C2: the name is validated (path separators, Windows
         device names, trailing dots/spaces, ...) and case-variant
         collisions with ANY existing profile (live or trashed) are
         refused — on NTFS ``Alpha``/``alpha`` share one session dir.
-        Phase 1 / C1: if a soft-deleted profile holds the exact name,
-        it is permanently purged first (row + session dir/extensions
-        + tags + TOTP secret) so the reused name inherits nothing. An
+        Lane A: if a soft-deleted profile holds the exact name, a
+        plain create REFUSES — it used to silently purge the trashed
+        profile (row + session dir/extensions + tags + TOTP secret),
+        destroying data the user only soft-deleted. Purge-recreate
+        happens only with explicit ``purge_trashed=True`` opt-in
+        (a caller that has confirmed permanent deletion with the
+        user), and then the reused name inherits nothing. An
         orphan session dir with no DB row likewise blocks reuse
         (legacy pre-fix delete) unless ``allow_existing_dir`` — only
         backup restore passes that, after exclusively creating and
@@ -987,6 +1030,10 @@ class ProfileManager:
                     "profile name '%s' collides with existing profile "
                     "'%s' (names differing only by case share one "
                     "session dir on Windows)" % (name, row["name"]))
+        if trashed_exact and not purge_trashed:
+            raise ValueError(
+                "profile '%s' is in trash; restore it or purge it "
+                "permanently before recreating the name" % name)
         if trashed_exact:
             # L6-01: never purge a trashed name a live browser
             # still holds (trash+recreate bypassed the L10 check).
@@ -1069,7 +1116,8 @@ class ProfileManager:
         if not isinstance(persona, dict):
             persona = {"fingerprint_unreadable": True}
         for flag in ("proxy_secret_unreadable",
-                     "cookie_json_unreadable"):
+                     "cookie_json_unreadable",
+                     "cookie_quarantine_unreadable"):
             persona.pop(flag, None)  # recomputed below, never stale
         persona["name"] = row["name"]  # PK is authoritative
         # Columns are authoritative for meta keys; fall back to defaults
@@ -1114,7 +1162,8 @@ class ProfileManager:
 
     def create(self, name, os="windows", proxy=None, client_tag=None,
                template=None, generator="high_entropy", engine="camoufox",
-               tags=None, _allow_existing_dir=False, **overrides):
+               tags=None, _allow_existing_dir=False,
+               _purge_trashed=False, **overrides):
         """Create and persist a new persona.
 
         :param name: unique profile name; must be a non-empty string.
@@ -1133,6 +1182,10 @@ class ProfileManager:
         :param engine: ``"camoufox"`` (default) or ``"patchright"``; stored
             in its own column and selects the persona UA family
             (Firefox vs Chromium).
+        :param _purge_trashed: explicit opt-in ONLY — permanently
+            purge a trashed profile holding this exact name before
+            recreating it. Default False: a plain create over a
+            trashed name refuses and leaves trash untouched.
         :param overrides: extra fields merged into the persona (win).
         :return: the persona dict (including ``client_tag``/``template``/
             ``engine``).
@@ -1192,7 +1245,8 @@ class ProfileManager:
         self._enforce_strong_uniqueness(
             persona, seed_explicit="canvas_seed" in overrides)
         self._insert(persona,
-                     allow_existing_dir=_allow_existing_dir)
+                     allow_existing_dir=_allow_existing_dir,
+                     purge_trashed=_purge_trashed)
         if normalized_tags:
             self.set_tags(name, normalized_tags)
         # Re-read: the returned persona is exactly what is stored
@@ -1444,7 +1498,9 @@ class ProfileManager:
             # the current key. An unrelated edit must never wipe it —
             # a recovered old key could still read it.
             _raw_cookie = _raw_proxy_secrets = None
+            _raw_quarantine = None
             if persona.get("cookie_json_unreadable") or \
+                    persona.get("cookie_quarantine_unreadable") or \
                     persona.get("proxy_secret_unreadable"):
                 _raw = _row
                 if _raw is not None:
@@ -1459,6 +1515,9 @@ class ProfileManager:
                         _raw_proxy_secrets = {
                             f: _rp.get(f)
                             for f in ("password", "change_ip_url")}
+                    if isinstance(_blob, dict):
+                        _raw_quarantine = _blob.get(
+                            "cookie_json_quarantine")
             _cookie_unreadable = bool(persona.get("cookie_json_unreadable"))
             persona.update(fields)
             if client_tag is not _UNSET:
@@ -1481,6 +1540,10 @@ class ProfileManager:
                 for _f, _raw_v in _raw_proxy_secrets.items():
                     if _raw_v and not _clean_enc["proxy"].get(_f):
                         _clean_enc["proxy"][_f] = _raw_v
+            if _raw_quarantine and not _clean_enc.get(
+                    "cookie_json_quarantine"):
+                # Same H1 rule for unreadable quarantine ciphertext.
+                _clean_enc["cookie_json_quarantine"] = _raw_quarantine
             set_clause = ("os = :os, timezone = :timezone, locale = :locale, "
                           "fingerprint_json = :fingerprint_json, "
                           "group_name = :group_name, "
@@ -1699,6 +1762,7 @@ class ProfileManager:
             item = dict(item)
             # Private create() kwargs are not importable fields.
             item.pop("_allow_existing_dir", None)
+            item.pop("_purge_trashed", None)
             name = item.pop("name", None)
             # Duplicate classification by PRE-check, not by re-reading
             # after a failure (a profile created then failing on tags

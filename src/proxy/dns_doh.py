@@ -332,6 +332,33 @@ def is_blocked_target(host):
     return "." not in h  # single-label intranet name
 
 
+def validate_hostname(host):
+    """Error string for a malformed hostname, or None (laneB M1).
+
+    Checked LOCALLY before any provider is touched: a label over
+    63 bytes made ``_build_query`` raise inside the provider
+    attempt, and empty labels / spaces / a smuggled ``:port``
+    produced a garbage wire query — every healthy provider then
+    took a 30s cooldown for one bad hostname. IDN labels and
+    underscore service names (``_dmarc``) stay valid.
+    """
+    h = str(host or "").strip().rstrip(".")
+    if not h or len(h) > 253:
+        return "malformed hostname (empty or over 253 chars)"
+    for label in h.split("."):
+        if not label:
+            return "malformed hostname (empty label)"
+        if not all(ch.isalnum() or ch in "-_" for ch in label):
+            return "malformed hostname (bad character)"
+        try:
+            encoded = label.encode("idna")
+        except (UnicodeError, ValueError):
+            return "malformed hostname (bad IDNA label)"
+        if not 1 <= len(encoded) <= 63:
+            return "malformed hostname (label over 63 bytes)"
+    return None
+
+
 def _is_global_ip(ip):
     try:
         return ipaddress.ip_address(str(ip)).is_global
@@ -914,13 +941,21 @@ class DohResolver:
         # Persistent cache (Dec 20): a relaunch must not brick
         # known hosts while DoH through the proxy is failing.
         # Hostnames are stored ONLY as salted-by-scope hashes,
-        # scope = proxy endpoint + provider chain (no credentials,
-        # no visited hostname ever on disk).
+        # scope = proxy endpoint + username hash + provider chain
+        # (laneB H3: the username carries the sticky session /
+        # exit country on providers like Decodo, so the same
+        # endpoint under a different username is a different exit
+        # and must not share cached answers; only its SHA-256
+        # enters the scope, never the raw credential on disk).
         self._cache_path = cache_path
+        username_hash = hashlib.sha256(
+            str(self._proxy.get("username") or "").encode()
+        ).hexdigest()
         scope_src = json.dumps(
             [str(self._proxy.get("type") or ""),
              str(self._proxy.get("host") or ""),
              int(self._proxy.get("port") or 0),
+             username_hash,
              [p["url"] for p in self._providers]],
             separators=(",", ":"))
         self._cache_scope = hashlib.sha256(
@@ -1105,6 +1140,11 @@ class DohResolver:
             return [host]
         except ValueError:
             pass
+        malformed = validate_hostname(host)
+        if malformed:
+            # LaneB M1: local error — no provider attempt, no
+            # cooldown, no negative-cache entry.
+            raise OSError("%s: %s" % (malformed, host))
         key = host.lower()
         now = time.time()
         cached = self._cache.get(key)
@@ -1177,7 +1217,16 @@ class DohResolver:
                     and len(ready) > 1:
                 continue  # probe in flight; use alternatives
             if provider["needs_probe"] \
-                    and not provider["probe_claimed"]:
+                    and not provider["probe_claimed"] \
+                    and not claimed:
+                # LaneB H2: claim ONLY the first recovering
+                # provider. Claiming every one made a concurrent
+                # host find all providers claimed and fall
+                # through to Google (last resort); now it claims
+                # the next provider instead. Later recovering
+                # providers stay in this order unclaimed, so this
+                # host can still fall back to them if the probe
+                # fails.
                 provider["probe_claimed"] = True
                 claimed.append(provider)
             order.append(provider)
@@ -1289,6 +1338,9 @@ class DohResolver:
         instead of bricking a known host; fail-closed otherwise,
         hostname never handed to the upstream resolver.
         """
+        malformed = validate_hostname(host)
+        if malformed:
+            raise OSError("%s: %s" % (malformed, host))
         sem = self._host_sem()
         try:
             await asyncio.wait_for(sem.acquire(),
@@ -1321,7 +1373,27 @@ class DohResolver:
             next_index = 0
             hedge_at = 0.0
 
-            async def _cancel_pending():
+            async def _cancel_pending(record_ema=False):
+                if record_ema:
+                    # LaneB H1: a hedge loser cancelled because
+                    # another provider won was still running at
+                    # cancel time, so its elapsed time is a LOWER
+                    # bound on its latency. Without recording it a
+                    # slow-but-healthy primary's EMA stayed empty
+                    # forever and hedging fired for every host.
+                    # Only ever raise the EMA toward that bound:
+                    # blending a lower bound into a higher known
+                    # EMA would shrink it toward the hedge delay.
+                    now = time.monotonic()
+                    for _task, (_idx, provider, started) \
+                            in tasks.items():
+                        elapsed = now - started
+                        ema = provider.get("latency_ema")
+                        if not ema:
+                            provider["latency_ema"] = elapsed
+                        elif elapsed > ema:
+                            provider["latency_ema"] = \
+                                0.5 * ema + 0.5 * elapsed
                 for task in tasks:
                     task.cancel()
                 if tasks:
@@ -1388,7 +1460,7 @@ class DohResolver:
                             self._refused_until = 0.0
                             provider["needs_probe"] = False
                             provider["cooldown_until"] = 0.0
-                            await _cancel_pending()
+                            await _cancel_pending(record_ema=True)
                             self._store(host, ips, ttl)
                             return ips
                         if isinstance(exc, _AuthoritativeDnsError):
@@ -1422,7 +1494,7 @@ class DohResolver:
                             idx < a_index
                             for idx, _p, _s in tasks.values())
                         if not earlier_pending:
-                            await _cancel_pending()
+                            await _cancel_pending(record_ema=True)
                             self._cache.pop(host, None)
                             self._disk_cache.pop(
                                 self._host_hash(host), None)
