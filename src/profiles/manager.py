@@ -1326,7 +1326,10 @@ class ProfileManager:
             return cursor.rowcount > 0
         # L6-01: trashing a running profile armed the recreate
         # purge under its live session. Refuse while locked.
-        self._assert_not_locked(name, "deleting it")
+        # Own mutation lock (dashboard delete endpoint) is not a
+        # live browser; permanent path already allows it.
+        self._assert_not_locked(name, "deleting it",
+                                allow_own_rollback=True)
         with self._connect() as conn:
             cursor = conn.execute(
                 "UPDATE profiles SET deleted_at = ?"

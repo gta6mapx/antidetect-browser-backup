@@ -4417,11 +4417,21 @@ def create_app() -> FastAPI:
                 raise HTTPException(
                     403, "purging a trashed profile is "
                          "administrators only")
-            # Permanent delete so the name can be reused at once.
-            _profile_manager.delete(name, permanent=True)
+            try:
+                if _persona.get("deleted_at") is not None:
+                    # Already in trash + admin (checked above): purge.
+                    _profile_manager.delete(name, permanent=True)
+                    _activity_log.record(_actor(request),
+                                         "profile.purge", name)
+                    return {"deleted": True, "permanent": True}
+                # Dec 21: UI promises Trash/restore — soft delete
+                # only. (Was permanent=True: Trash stayed empty.)
+                _profile_manager.delete(name, permanent=False)
+            except ValueError as exc:  # busy/running profile
+                raise HTTPException(409, str(exc))
             _activity_log.record(_actor(request),
                                  "profile.delete", name)
-            return {"deleted": True}
+            return {"deleted": True, "trashed": True}
 
     # ------------------------------------------------------------------
     # Groups (AdsPower-style profile organization)

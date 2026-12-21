@@ -87,7 +87,10 @@ const api = {
     "POST", "/api/profiles/bulk-launch-confirm",
     JSON.stringify({ names })),
   stop: (name) => req("POST", "/api/profiles/" + encodeURIComponent(name) + "/stop"),
-  health: (name) => req("GET", "/api/profiles/" + encodeURIComponent(name) + "/health"),
+  // Health backend budget: network 25s + detection 20s + wire 12s.
+  // Default 20s abort made every slow check "Backend did not answer".
+  health: (name) => req("GET", "/api/profiles/" + encodeURIComponent(name) + "/health",
+    undefined, { timeout: 90000 }),
   warmupScenarios: () => req("GET", "/api/warmup/scenarios").then(d => d.scenarios || []),
   warmupRun: (name, scenario, headless, seedHistory) =>
     req("POST", "/api/warmup/run", JSON.stringify({
@@ -189,14 +192,17 @@ const api = {
     if (engine) fd.append("engine", engine);
     return req("POST", "/api/migrate/adspower/txt-session", fd, { raw: true });
   },
+  // Export/import launch the profile headless (90s launch budget);
+  // default 20s abort hid the result while backend finished.
   cookiesExport: (profile, fmt) =>
-    req("POST", "/api/cookies/export", JSON.stringify({ profile, fmt })),
+    req("POST", "/api/cookies/export", JSON.stringify({ profile, fmt }),
+      { timeout: 180000 }),
   cookiesImport: (file, profile, clear) => {
     const fd = new FormData();
     fd.append("file", file);
     fd.append("profile", profile);
     fd.append("clear", clear ? "true" : "false");
-    return req("POST", "/api/cookies/import", fd, { raw: true });
+    return req("POST", "/api/cookies/import", fd, { raw: true, timeout: 180000 });
   },
   syncStart: (p) => req("POST", "/api/sync/start", JSON.stringify(p)),
   syncStop: (id) => req("POST", "/api/sync/stop", JSON.stringify({ session_id: id })),
@@ -3694,8 +3700,9 @@ if ($("btn-ck-export")) $("btn-ck-export").addEventListener("click", async () =>
   box.innerHTML = "Launching profile headless&hellip;";
   try {
     const res = await api.cookiesExport(name, $("ck-fmt").value);
-    box.innerHTML = `<span class="ok">Exported to:</span> <span class="ps-mono">${esc(res.path || "")}</span>`;
-    toast(`Cookies exported for "${name}".`, "success");
+    box.innerHTML = `<span class="ok">Exported ${res.cookie_count ?? 0} cookie(s) to:</span> <span class="ps-mono">${esc(res.path || "")}</span>`
+      + (res.warning ? `<br><span class="warn">${esc(res.warning)}</span>` : "");
+    toast(`Cookies exported for "${name}" (${res.cookie_count ?? 0}).`, "success");
   } catch (err) {
     box.innerHTML = `<span class="err">Export failed: ${esc(err.message || err)}</span>`;
     toast("Cookie export failed: " + (err.message || err), "error");

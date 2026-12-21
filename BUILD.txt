@@ -1,1 +1,1 @@
-2026-12-21 orphan browser guard: live exact-dir scan, launch abort if orphan alive; tests passed Linux, design/Create Profile untouched; Windows test pending
+2026-12-21 three dashboard bugs: delete to Trash soft-delete, cookie export and health timeouts; real dashboard retest passed Linux, design/Create Profile untouched; Windows test pending
