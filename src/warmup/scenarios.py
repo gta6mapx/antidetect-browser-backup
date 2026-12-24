@@ -45,7 +45,9 @@ BUILTIN_SCENARIOS: list[WarmupScenario] = [
             ),
             ScenarioStep(
                 "open_url",
-                {"url": "https://www.amazon.com/s?k=wireless+headphones"},
+                {"url": "https://www.amazon.com/s?k=wireless+headphones",
+                 "fallback_urls": [
+                     "https://www.ebay.com/sch/i.html?_nkw=wireless+earbuds"]},
                 "Visit Amazon product catalog",
             ),
             ScenarioStep(
@@ -72,7 +74,8 @@ BUILTIN_SCENARIOS: list[WarmupScenario] = [
         steps=[
             ScenarioStep(
                 "open_url",
-                {"url": "https://www.youtube.com"},
+                {"url": "https://www.youtube.com",
+                 "fallback_urls": ["https://www.youtube.com/feed/trending"]},
                 "Navigate to YouTube homepage",
             ),
             ScenarioStep(
@@ -88,7 +91,8 @@ BUILTIN_SCENARIOS: list[WarmupScenario] = [
             ScenarioStep(
                 "watch_youtube",
                 {"watch_seconds": 15, "topic": "technology",
-                 "url": "https://www.youtube.com/results?search_query=tech+review"},
+                 "url": "https://www.youtube.com/results?search_query=tech+review",
+                 "fallback_urls": ["https://www.youtube.com/feed/trending"]},
                 "Play a video and watch for the timed pause",
             ),
             ScenarioStep(
@@ -109,7 +113,8 @@ BUILTIN_SCENARIOS: list[WarmupScenario] = [
         steps=[
             ScenarioStep(
                 "open_url",
-                {"url": "https://coinmarketcap.com"},
+                {"url": "https://coinmarketcap.com",
+                 "fallback_urls": ["https://www.coingecko.com"]},
                 "Open CoinMarketCap crypto rankings",
             ),
             ScenarioStep(
@@ -151,7 +156,8 @@ BUILTIN_SCENARIOS: list[WarmupScenario] = [
             ),
             ScenarioStep(
                 "open_url",
-                {"url": "https://www.investopedia.com"},
+                {"url": "https://www.investopedia.com",
+                 "fallback_urls": ["https://www.nerdwallet.com"]},
                 "Read Investopedia financial guides",
             ),
             ScenarioStep(

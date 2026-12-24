@@ -115,6 +115,13 @@ def sanitize_identity(fingerprint: dict) -> dict:
         headers = dict(headers)
         headers.pop("accept-language", None)
         clean["headers"] = headers
+    # Frozen identity seed (Lane A): keep only a valid one; a corrupt
+    # value is dropped so ensure re-freezes the legacy seed instead
+    # of keying draws from garbage.
+    seed = clean.get("_identity_seed")
+    if not (isinstance(seed, int) and not isinstance(seed, bool)
+            and 0 <= seed <= 0xFFFFFFFF):
+        clean.pop("_identity_seed", None)
     _sanitize_plugins_fonts(clean)
     _clamp_window(clean)
     gpu = clean.get("gpu")
@@ -124,6 +131,59 @@ def sanitize_identity(fingerprint: dict) -> dict:
         gpu["renderer"] = gpu["renderer"].removesuffix(
             ", or similar").strip()
     return clean
+
+
+def _legacy_identity_seed(pin) -> int:
+    """Pre-freeze presented seed for ``pin``, verbatim legacy formula.
+
+    salt = sha256(whole pin) and seed = crc(UA|platform|screen|
+    cores|salt) with the UA version included -- exactly what the
+    vendor computed before Lane A. Freezing THIS value means
+    migrating an existing profile redraws nothing; only future
+    edits/version refreshes stop churning the seeded values.
+    """
+    import hashlib
+    import zlib
+
+    import orjson
+    from camoufox.fingerprints import from_fpgen
+    blob = orjson.dumps(
+        pin, option=orjson.OPT_SORT_KEYS | orjson.OPT_NON_STR_KEYS,
+        default=str)
+    salt = int.from_bytes(hashlib.sha256(blob).digest()[:8], "big")
+    config = from_fpgen(copy.deepcopy(pin))
+    parts = [str(config.get("navigator.userAgent", "")),
+             str(config.get("navigator.platform", "")),
+             str(config.get("screen.width", "")),
+             str(config.get("screen.height", "")),
+             str(config.get("navigator.hardwareConcurrency", "")),
+             str(salt)]
+    return zlib.crc32("|".join(parts).encode("utf-8")) & 0xFFFFFFFF
+
+
+def _freeze_identity_seed(pin):
+    """Store the frozen identity seed in ``pin`` if absent (Lane A).
+
+    The vendor salt hashes the whole pin, so viewport/DPR/
+    colorDepth heals, screen/cores edits and Firefox version
+    refreshes each redrew fonts/GPU/voices/media/audio. With the
+    seed frozen in the pin, the vendor keys every seeded draw from
+    it alone (pinned_identity_seed) and an edit presents only the
+    edited field. A fresh draw freezes its own legacy seed (the
+    draw itself is the entropy); regeneration re-pins, so it gets
+    a new seed with the new identity.
+    """
+    seed = pin.get("_identity_seed")
+    if isinstance(seed, int) and not isinstance(seed, bool) \
+            and 0 <= seed <= 0xFFFFFFFF:
+        return pin
+    try:
+        pin["_identity_seed"] = _legacy_identity_seed(pin)
+    except Exception as exc:
+        # Never fail a launch over seed freezing: the vendor falls
+        # back to the salt-derived seed (old behaviour).
+        log.warning("[PIN] identity seed freeze failed: %s", exc)
+    return pin
 
 
 _APPLE_FONTS = {"Helvetica", "Geneva", "San Francisco", "SF Pro",
@@ -448,7 +508,7 @@ def draw_identity(os_name: str = "windows", persona: dict = None) -> dict:
         log.warning("[PIN] fpgen draw missed persona constraints "
                     "(screen=%sx%s cores=%s); healing pin to persona",
                     want_w, want_h, cores)
-    return _heal_pin_to_persona(drawn, persona)
+    return _freeze_identity_seed(_heal_pin_to_persona(drawn, persona))
 
 
 def load_pinned_identity(profile_dir: str):
@@ -581,8 +641,8 @@ def ensure_pinned_identity(profile_dir: str, os_name: str = "windows",
     existing = load_pinned_identity(profile_dir)
     if existing is not None and _is_valid_pin(existing, normalized,
                                               persona):
-        healed = _heal_pin_to_persona(sanitize_identity(existing),
-                                      persona)
+        healed = _freeze_identity_seed(_heal_pin_to_persona(
+            sanitize_identity(existing), persona))
         if healed != existing:
             save_pinned_identity(profile_dir, healed)
         return _refresh_version_and_reload(profile_dir, normalized,
@@ -638,19 +698,21 @@ def _presented_gpu_fonts(pin):
     """(vendor, renderer, fonts) the vendor will actually present.
 
     fpgen.yml does not map pin gpu/allFonts; launch_options samples
-    GPU + font subset seeded by identity_seed(config, salt(pin)).
+    GPU + font subset seeded by the pin's frozen identity seed
+    (Lane A; legacy salt-derived seed for an unmigrated pin).
     Recompute that draw so dashboard/gate/health compare the
     presented device, not pin fiction (F3/F14). (None,None,None)
     on any failure; callers fall back to pin fields.
     """
     try:
         from camoufox.fingerprints import (
-            _generate_random_font_subset, from_fpgen, identity_salt,
-            identity_seed)
+            _generate_random_font_subset, from_fpgen,
+            pinned_identity_seed)
         from camoufox.webgl import sample_webgl_for_screen
         config = from_fpgen(copy.deepcopy(pin))
-        salt = identity_salt(pin)
-        seed = identity_seed(config, salt)
+        seed = pinned_identity_seed(pin)
+        if seed is None:
+            seed = _legacy_identity_seed(pin)
         plat = config.get("navigator.platform") or ""
         os_key = "mac" if plat == "MacIntel" else \
             "win" if plat == "Win32" else "lin"

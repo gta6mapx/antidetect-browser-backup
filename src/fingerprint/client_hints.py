@@ -88,8 +88,14 @@ def _seed_material(persona: dict) -> str:
     if persona.get("canvas_seed"):
         return str(persona["canvas_seed"])
     screen = persona.get("screen") or {}
+    # UA browser-version tokens are volatile (Lane A): a Chrome/
+    # Firefox update must not redraw GPU/battery/hints for a
+    # seedless persona, same as the Camoufox identity_seed.
+    ua = re.sub(r"(Firefox|Chrome|Chromium|Edg)/\d+(?:\.\d+)*",
+                r"\1/", str(persona.get("user_agent") or ""))
+    ua = re.sub(r"rv:\d+(?:\.\d+)*", "rv:", ua)
     return "|".join(str(x or "") for x in (
-        persona.get("user_agent"), persona.get("os"),
+        ua, persona.get("os"),
         persona.get("platform"), screen.get("width"),
         screen.get("height"), persona.get("webgl_renderer")))
 

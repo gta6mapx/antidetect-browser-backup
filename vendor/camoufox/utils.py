@@ -22,7 +22,7 @@ from .exceptions import (
     InvalidPropertyType,
     NonFirefoxFingerprint,
 )
-from .fingerprints import Screen, from_fpgen, from_preset, generate_fingerprint, get_random_preset, _generate_random_font_subset, _generate_random_voice_subset, fix_navigator_arch, fix_hardware_concurrency, identity_salt, identity_seed, fix_screen_no_taskbar, clamp_screen_to_display, clamp_window_dimensions, clamp_window_position, raise_screen_to_modern_floor, set_media_devices_defaults, WINDOWS_11_MARKER_FONTS
+from .fingerprints import Screen, from_fpgen, from_preset, generate_fingerprint, get_random_preset, _generate_random_font_subset, _generate_random_voice_subset, fix_navigator_arch, fix_hardware_concurrency, identity_salt, identity_seed, pinned_identity_seed, fix_screen_no_taskbar, clamp_screen_to_display, clamp_window_to_display, clamp_window_dimensions, clamp_window_position, raise_screen_to_modern_floor, set_media_devices_defaults, WINDOWS_11_MARKER_FONTS
 from . import coherence
 from .geolocation import geoip_allowed, get_geolocation
 from .ip import Proxy, public_ip, valid_ipv4, valid_ipv6
@@ -1030,6 +1030,19 @@ def launch_options(
     # fingerprints.identity_salt): stable when the caller pinned the identity
     # -- a Fingerprint, a preset dict, or their own config naming the UA --
     # and fresh otherwise.
+    # A caller-supplied fingerprint is a pinned identity: its screen
+    # is the persona's panel and must not be capped to the host
+    # display below (Lane A screen-cap drift), and a frozen seed in
+    # it keys every seeded draw so pin edits/version refreshes do
+    # not redraw fonts/GPU/voices/media/audio (Lane A salt churn).
+    _caller_pinned = fingerprint is not None
+    _frozen_seed = pinned_identity_seed(fingerprint) \
+        if _caller_pinned else None
+
+    def _draw_seed():
+        return _frozen_seed if _frozen_seed is not None \
+            else identity_seed(config, _identity_salt)
+
     if fingerprint is not None:
         _identity_salt = identity_salt(fingerprint)
     elif isinstance(fingerprint_preset, dict):
@@ -1142,14 +1155,20 @@ def launch_options(
         # Rewriting those to 1366x768 would break the very coherence #729 is
         # about, and _user_set_screen_window is read before the preset merges
         # in, so it does not cover this.
-        if not _used_preset:
+        if not _used_preset and not _caller_pinned:
             raise_screen_to_modern_floor(config)
         # Headful on a real monitor only: this bound exists so the window fits
         # the screen it is drawn on. headless has no window to overflow, and
         # headless='virtual' reaches here as headless=False (see async_api) with
         # a 1x1 Xvfb (virtdisplay.py) that is not a real screen.
         if headless is False and not virtual_display and screen_cons:
-            clamp_screen_to_display(config, screen_cons.max_width, screen_cons.max_height)
+            if _caller_pinned:
+                # Pinned persona screen stays presented even when it
+                # exceeds the host monitor; only the window box is
+                # fitted to the real display so it renders on-screen.
+                clamp_window_to_display(config, screen_cons.max_width, screen_cons.max_height)
+            else:
+                clamp_screen_to_display(config, screen_cons.max_width, screen_cons.max_height)
         fix_screen_no_taskbar(config, target_os)
         clamp_window_dimensions(config)
         clamp_window_position(config)
@@ -1186,7 +1205,7 @@ def launch_options(
         try:
             config['fonts'] = _generate_random_font_subset(
                 os_name,
-                seed=identity_seed(config, _identity_salt),
+                seed=_draw_seed(),
                 # host's own OS on macOS/Windows: the real system fonts are used
                 # (font-hijacker.patch keeps the bundle inactive), so only the
                 # OS base is claimed
@@ -1204,7 +1223,7 @@ def launch_options(
     # mediaDevices: key. An empty enumerateDevices() list is a headless tell;
     # a wrong label after a grant is a spoof tell.
     if not _user_set_media_devices:
-        set_media_devices_defaults(config, _identity_salt)
+        set_media_devices_defaults(config, _identity_salt, seed=_frozen_seed)
 
     # Scrollbars: a stock Firefox on a GNOME/KDE desktop and on macOS draws
     # overlay scrollbars (no layout gutter, scrollbar-width "auto"). On Windows it
@@ -1324,7 +1343,7 @@ def launch_options(
     # canvas seed: the browser adds no canvas noise (#528), and no glyph-spacing
     # noise either (ci/tribal-rules.yml: no-glyph-spacing-noise).
     if not _user_set_audio_seed:
-        _ident = identity_seed(config, _identity_salt)
+        _ident = _draw_seed()
         config['audio:seed'] = ((_ident * 2654435761 + 97) & 0xFFFFFFFF) or 1
 
     # Set geolocation
@@ -1432,7 +1451,7 @@ def launch_options(
             )
         try:
             config['voices'] = _generate_random_voice_subset(
-                os_name_v, voice_locale, seed=identity_seed(config, _identity_salt)
+                os_name_v, voice_locale, seed=_draw_seed()
             )
         except (OSError, ValueError, KeyError) as e:
             # An empty list still blocks the host's voices (see below), so a
@@ -1493,11 +1512,11 @@ def launch_options(
         # gets that device's recorded parameters. webgl_for_gpu raises for a GPU
         # fpgen has never seen: the caller asked for something that does not exist.
         if webgl_config:
-            webgl_fp = webgl_for_gpu(target_os, *webgl_config, seed=identity_seed(config, _identity_salt))
+            webgl_fp = webgl_for_gpu(target_os, *webgl_config, seed=_draw_seed())
         elif config.get('webGl:vendor') and config.get('webGl:renderer'):
             webgl_fp = webgl_for_gpu(
                 target_os, config['webGl:vendor'], config['webGl:renderer'],
-                seed=identity_seed(config, _identity_salt),
+                seed=_draw_seed(),
             )
         else:
             # Synthetic path: keep the GPU coherent with the screen fpgen
@@ -1506,7 +1525,7 @@ def launch_options(
             # panel -- which consistency checks read as masking (#729).
             webgl_fp = sample_webgl_for_screen(
                 target_os, config.get('screen.width'), config.get('screen.height'),
-                seed=identity_seed(config, _identity_salt),
+                seed=_draw_seed(),
                 cores=config.get('navigator.hardwareConcurrency'),
             )
         enable_webgl2 = webgl_fp.pop('webGl2Enabled')

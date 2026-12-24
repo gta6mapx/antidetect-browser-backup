@@ -55,7 +55,8 @@ async function req(method, path, body, opts = {}) {
 
 const api = {
   get: (path) => req("GET", path),
-  analyticsOverview: () => req("GET", "/api/analytics/overview"),
+  analyticsOverview: (force) => req("GET",
+    "/api/analytics/overview" + (force ? "?refresh=1" : "")),
   // Slow-call timeouts = backend budget + margin (the 20s default
   // aborted while the backend was still legitimately working):
   // scraper fetch = 30s feed fallback + 45s library path;
@@ -2793,12 +2794,12 @@ function _hbars(rows, colorFn) {
     <span class="ps-an-val">${r.val}</span></div>`).join("");
 }
 
-async function renderAnalytics() {
+async function renderAnalytics(force) {
   const body = $("analytics-body");
   body.innerHTML = `<div class="ps-empty"><div>Loading analytics…</div></div>`;
   let d;
   try {
-    d = await api.analyticsOverview();
+    d = await api.analyticsOverview(force === true);
   } catch (e) {
     body.innerHTML = `<div class="ps-empty"><div>Failed to load analytics: ${esc(e.message || e)}</div></div>`;
     return;
@@ -2817,6 +2818,7 @@ async function renderAnalytics() {
     { val: s.stale || 0, color: "#ff9f43", label: "Stale" },
     { val: s.empty || 0, color: "#8a8f98", label: "Empty" },
     { val: s.never || 0, color: "#5a5f6a", label: "Never" },
+    { val: s.error || 0, color: "#ff6b6b", label: "Error" },
   ], 150, 20, g.logged_in, "Gmail in");
   const gmailRing = _donut([
     { val: g.pct, color: "#f5b942", label: "in" },
@@ -2853,7 +2855,7 @@ async function renderAnalytics() {
   <div class="ps-an-hero">
     <div class="ps-an-card hero1"><div class="ps-an-ic">&#128101;</div>
       <div><div class="ps-an-v">${d.profiles.total || 0}</div><div class="ps-an-k">Total Profiles</div>
-      <div class="ps-an-sub">${d.profiles.running || 0} running · ${d.profiles.starting || 0} starting · ${d.profiles.failed || 0} failed · ${d.profiles.stopped || 0} stopped</div></div></div>
+      <div class="ps-an-sub">${d.profiles.running || 0} running · ${d.profiles.starting || 0} starting · ${d.profiles.failed || 0} failed · ${d.profiles.stopped || 0} stopped${d.profiles.stopping ? ` · ${d.profiles.stopping} stopping` : ""}${d.profiles.other ? ` · ${d.profiles.other} other` : ""}</div></div></div>
     <div class="ps-an-card hero2"><div class="ps-an-ic">&#9993;</div>
       <div><div class="ps-an-v">${g.logged_in}</div><div class="ps-an-k">Gmail Logged In</div>
       <div class="ps-an-sub">${g.pct}% of fleet</div></div></div>
@@ -2865,11 +2867,11 @@ async function renderAnalytics() {
       <div class="ps-an-sub">${d.issue_count ? "need attention" : "all clear"}</div></div></div>
     <div class="ps-an-card hero5"><div class="ps-an-ic">&#128190;</div>
       <div><div class="ps-an-v">${d.disk.total_mb || 0}<small> MB</small></div><div class="ps-an-k">Disk Used</div>
-      <div class="ps-an-sub">avg ${d.disk.avg_mb || 0} MB / profile</div></div></div>
+      <div class="ps-an-sub">avg ${d.disk.avg_mb || 0} MB / profile${d.disk.trash_mb ? ` · ${d.disk.trash_mb} MB in trash` : ""}</div></div></div>
   </div>
   <div class="ps-an-donuts">
     <div class="ps-an-panel center"><h3>Session Health</h3>${donut}
-      <div class="ps-an-legends">${legend([["Healthy", "#3ddc84", s.healthy || 0], ["No Gmail", "#f5b942", s.no_gmail || 0], ["Stale", "#ff9f43", s.stale || 0], ["Empty", "#8a8f98", s.empty || 0], ["Never", "#5a5f6a", s.never || 0]])}</div></div>
+      <div class="ps-an-legends">${legend([["Healthy", "#3ddc84", s.healthy || 0], ["No Gmail", "#f5b942", s.no_gmail || 0], ["Stale", "#ff9f43", s.stale || 0], ["Empty", "#8a8f98", s.empty || 0], ["Never", "#5a5f6a", s.never || 0], ["Error", "#ff6b6b", s.error || 0]])}</div></div>
     <div class="ps-an-panel center"><h3>Gmail Coverage</h3>${gmailRing}
       <div class="ps-an-legends">${legend([["Logged in", "#f5b942", g.logged_in], ["Not logged in", "#ffffff12", g.total - g.logged_in]])}</div></div>
     <div class="ps-an-panel center"><h3>Trust Score</h3>${trustRing}
@@ -2884,10 +2886,11 @@ async function renderAnalytics() {
     <div class="ps-an-panel"><h3>Recent Activity</h3><div class="ps-an-feed">${acts || '<div class="ps-an-sub">No activity yet</div>'}</div></div>
     <div class="ps-an-panel"><h3>Issues ${d.issue_count ? `(${d.issue_count})` : ""}</h3>
       ${issues || '<div class="ps-an-sub">No issues — all clear ✓</div>'}
+      ${d.issue_count > (d.issues || []).length ? `<div class="ps-an-sub">+${d.issue_count - (d.issues || []).length} more</div>` : ""}
       ${relayLines ? `<h3 style="margin-top:12px">Proxy relays</h3>${relayLines}` : ""}</div>
   </div>`;
 }
-if ($("analytics-refresh")) $("analytics-refresh").addEventListener("click", renderAnalytics);
+if ($("analytics-refresh")) $("analytics-refresh").addEventListener("click", () => renderAnalytics(true));
 document.addEventListener("click", async (e) => {
   if (!e.target || e.target.id !== "btn-storage-diag") return;
   const out = $("storage-diag-out");
@@ -3134,7 +3137,13 @@ if ($("scraper-save")) $("scraper-save").addEventListener("click", async () => {
   if (!working.length) { toast("No working proxies to save — check them first", "info"); return; }
   try {
     const d = await api.scraperSave(working);
-    toast(`Saved ${d.added.length} proxies`, "success");
+    // Honest result: a fully-skipped save is not a success toast.
+    if (d.added.length)
+      toast(`Saved ${d.added.length} proxies` +
+            (d.skipped ? ` (${d.skipped} skipped)` : ""), "success");
+    else
+      toast(`No proxies saved` +
+            (d.skipped ? ` — ${d.skipped} skipped` : ""), "error");
     await refreshProfiles();
   } catch (e) {
     toast("Save failed: " + (e.message || e), "error");

@@ -351,6 +351,13 @@ class ScenarioExecutor:
             if not url:
                 logger.warning("warmup: open_url step has no url")
                 return False
+            # Lane B: one blocked/down site (Amazon 503/captcha,
+            # CoinMarketCap 403) used to fail this step AND the
+            # dependent scroll/dwell/cookie steps after it — the
+            # 2/7 partial. Alternate real sites from the variant
+            # pool keep the browsing going; only tried on failure.
+            return self._navigate_with_fallbacks(
+                page, url, step.params.get("fallback_urls"))
         else:  # google_search — URL template is configurable for tests
             query = step.params.get("query")
             if not query:
@@ -377,6 +384,13 @@ class ScenarioExecutor:
         try:
             if not self._navigate(page, "https://www.google.com/"):
                 return False
+            # Lane B: EU exit IPs get Google's consent dialog over
+            # the search box; the probe already knows Google's accept
+            # selector but nothing invoked it here, so the typed
+            # search always timed out into a consent-page fallback.
+            # Best-effort: no dialog is the common case, and an
+            # unmatched dialog still falls through to the URL search.
+            self._cookie_step(page)
             box = page.locator(
                 'textarea[name="q"], input[name="q"]').first
             box.click(timeout=5000)
@@ -394,25 +408,102 @@ class ScenarioExecutor:
             logger.debug("warmup typed search fell back to URL: %s", exc)
             return False
 
-    def _navigate(self, page: Any, url: str) -> bool:
+    def _navigate_with_fallbacks(self, page: Any, url: str,
+                                 fallback_urls: Any) -> bool:
+        """Navigate to ``url``; on failure try each fallback site once.
+
+        Fallbacks come from the scenario/variant pool (same niche,
+        different site). Unsafe schemes are refused by ``_navigate``
+        itself, duplicates of the primary are skipped, and a
+        non-list param is ignored rather than crashing the step.
+        """
+        if self._navigate(page, url):
+            return True
+        if not isinstance(fallback_urls, (list, tuple)):
+            return False
+        # Bounded: at most two fallback sites, single attempt each
+        # (they are the retry) — a dead proxy must not turn one
+        # step into 8 x 45s of timeouts.
+        tried = 0
+        for fallback in fallback_urls:
+            if tried >= 2:
+                break
+            if not fallback or str(fallback) == str(url):
+                continue
+            tried += 1
+            logger.info("warmup: %s failed, trying fallback %s",
+                        url, fallback)
+            if self._navigate(page, str(fallback), retry=False):
+                return True
+        return False
+
+    @staticmethod
+    def _page_loaded_at(page: Any, url: str) -> bool:
+        """True when ``page`` already shows a loaded document at ``url``.
+
+        Lane B: a heavy site through a slow proxy can exceed the 45s
+        ``domcontentloaded`` budget while the document is in fact
+        rendered and browsable — goto raises, the step failed, and
+        the dependent scroll/dwell steps cascaded. Host must match
+        (www-insensitive, so site redirects count) and, for
+        non-root targets, the path must match too, so a still-open
+        previous page on the same host is not mistaken for success.
+        """
+        try:
+            current = str(getattr(page, "url", "") or "")
+            target = urlparse(url)
+            landed = urlparse(current)
+            host = lambda h: (h or "").lower().removeprefix("www.")  # noqa: E731
+            if not landed.netloc or host(landed.netloc) != host(target.netloc):
+                return False
+            if target.path not in ("", "/") \
+                    and landed.path.rstrip("/") != target.path.rstrip("/"):
+                return False
+            state = page.evaluate("() => document.readyState")
+            return state in ("interactive", "complete")
+        except Exception:
+            return False
+
+    def _navigate(self, page: Any, url: str, retry: bool = True) -> bool:
         try:
             safe_url = sanitize_url(url)
         except ValueError as exc:
             logger.warning("warmup: refused navigation target: %s", exc)
             return False
-        try:
-            response = page.goto(safe_url, wait_until="domcontentloaded",
-                                 timeout=45000)
-            status = getattr(response, "status", None)
-            if isinstance(status, int) and status >= 400:
-                logger.warning("warmup navigation to %s returned HTTP %s",
-                               url, status)
-                return False
-            time.sleep(self._rng.uniform(0.6, 1.6))  # post-navigation settle
-            return True
-        except Exception as exc:
-            logger.warning("warmup navigation failed for %s: %s", url, exc)
-            return False
+        # Lane B: one transient failure (proxy reset, TLS hiccup,
+        # 429/503) used to fail the step and cascade into every
+        # dependent step. Retry exactly once after a human pause;
+        # permanent answers (404/403) are not retried, and a goto
+        # that timed out on an already-loaded page is a success,
+        # not a reload.
+        for attempt in (1, 2) if retry else (1,):
+            try:
+                response = page.goto(safe_url,
+                                     wait_until="domcontentloaded",
+                                     timeout=45000)
+                status = getattr(response, "status", None)
+                if isinstance(status, int) and status >= 400:
+                    logger.warning(
+                        "warmup navigation to %s returned HTTP %s",
+                        url, status)
+                    if status in (429, 503) and retry and attempt == 1:
+                        time.sleep(self._rng.uniform(1.5, 3.5))
+                        continue
+                    return False
+                time.sleep(self._rng.uniform(0.6, 1.6))  # settle
+                return True
+            except Exception as exc:
+                if self._page_loaded_at(page, safe_url):
+                    logger.info(
+                        "warmup navigation to %s timed out but the "
+                        "page is loaded; continuing", url)
+                    time.sleep(self._rng.uniform(0.6, 1.6))
+                    return True
+                logger.warning("warmup navigation failed for %s "
+                               "(attempt %d): %s", url, attempt, exc)
+                if retry and attempt == 1:
+                    time.sleep(self._rng.uniform(1.0, 2.5))
+        return False
 
     def _scroll_step(self, page: Any, step: ScenarioStep) -> bool:
         if page is None:
@@ -483,7 +574,8 @@ class ScenarioExecutor:
         watch_s = _clamped_seconds(step.params.get("watch_seconds", 10),
                                    10.0, hi=120.0)
         url = step.params.get("url")
-        if url and not self._navigate(page, url):
+        if url and not self._navigate_with_fallbacks(
+                page, url, step.params.get("fallback_urls")):
             return False
         state = self._video_state(page, play=True)
         if not state.get("ok"):

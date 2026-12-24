@@ -205,10 +205,20 @@ def identity_seed(config: Dict[str, Any], salt: int = 0) -> int:
     as a spoofed browser (daijro/camoufox#442, #765, #378). The presented
     values alone are far too common to tell identities apart, so callers mix in
     identity_salt() (see there).
+
+    The UA's browser-version tokens are stripped before hashing: a real
+    machine that updates Firefox/Chrome keeps its fonts, GPU, voices and
+    media devices, so a version bump alone must not redraw them (Lane A
+    salt churn). Callers with a pinned identity should prefer the frozen
+    seed (pinned_identity_seed) so screen/cores/window edits do not
+    redraw them either.
     """
     import zlib
+    ua = re.sub(r'(Firefox|Chrome|Chromium|Edg)/\d+(?:\.\d+)*', r'\1/',
+                str(config.get('navigator.userAgent', '')))
+    ua = re.sub(r'rv:\d+(?:\.\d+)*', 'rv:', ua)
     parts = [
-        str(config.get('navigator.userAgent', '')),
+        ua,
         str(config.get('navigator.platform', '')),
         str(config.get('screen.width', '')),
         str(config.get('screen.height', '')),
@@ -217,6 +227,33 @@ def identity_seed(config: Dict[str, Any], salt: int = 0) -> int:
         str(salt),
     ]
     return zlib.crc32('|'.join(parts).encode('utf-8')) & 0xFFFFFFFF
+
+
+#: Key under which a pinned identity carries its frozen identity seed.
+#: Not an fpgen field: from_fpgen maps only fpgen.yml fields, so it
+#: never reaches the presented config.
+IDENTITY_SEED_KEY = '_identity_seed'
+
+
+def pinned_identity_seed(pinned: Any) -> Optional[int]:
+    """The frozen identity seed stored in a pinned identity, or None.
+
+    identity_salt() hashes the WHOLE pin, so any pin mutation -- a
+    viewport/DPR/colorDepth heal, a Firefox version refresh, a screen
+    or cores edit -- used to redraw every seeded value (fonts, GPU,
+    voices, media devices, audio seed) even though a real machine
+    keeps them across those events. A pin carrying a frozen seed
+    keys every seeded draw from that seed alone, so edits present
+    the edited field and nothing else changes. The pin owner
+    (src.fingerprints.pinned) freezes the legacy seed value, so
+    migrating an existing profile redraws nothing.
+    """
+    if isinstance(pinned, dict):
+        seed = pinned.get(IDENTITY_SEED_KEY)
+        if isinstance(seed, int) and not isinstance(seed, bool) \
+                and 0 <= seed <= 0xFFFFFFFF:
+            return seed
+    return None
 
 
 def _rng(seed: Optional[int]) -> Random:
@@ -963,6 +1000,43 @@ def clamp_screen_to_display(
             config[avail_key] = max(1, cap - max(0, screen - avail))
 
 
+def clamp_window_to_display(
+    config: Dict[str, Any],
+    max_width: Optional[int],
+    max_height: Optional[int],
+) -> None:
+    """Fit the WINDOW box inside the real display; keep the screen.
+
+    For a caller-pinned identity the screen is the persona's panel,
+    not the host's: clamp_screen_to_display rewrote a 2560x1440
+    persona to the 1920x1080 host monitor, so the presented screen
+    (and, through identity_seed, the seeded fonts/GPU) drifted from
+    the pin/dashboard and changed again on another monitor (Lane A
+    screen-cap drift). A window smaller than the claimed screen is
+    ordinary -- not maximized -- so only outer/inner/position are
+    bounded by the real display, preserving the chrome delta.
+    Screen/avail are never touched.
+    """
+    for axis, cap in (('Width', max_width), ('Height', max_height)):
+        if not cap:
+            continue
+        outer_key = f'window.outer{axis}'
+        inner_key = f'window.inner{axis}'
+        outer = config.get(outer_key)
+        if outer and outer > cap:
+            inner = config.get(inner_key)
+            chrome = max(0, outer - inner) if inner else 0
+            config[outer_key] = cap
+            if inner:
+                config[inner_key] = max(1, cap - chrome)
+        pos_key = 'window.screenX' if axis == 'Width' \
+            else 'window.screenY'
+        pos = config.get(pos_key)
+        outer_now = config.get(outer_key)
+        if pos is not None and outer_now:
+            config[pos_key] = max(0, min(pos, cap - outer_now))
+
+
 def clamp_window_position(config: Dict[str, Any]) -> None:
     """Keep the window box inside the screen: 0 <= screenX/Y <= screen - outer.
 
@@ -979,7 +1053,8 @@ def clamp_window_position(config: Dict[str, Any]) -> None:
         config[pos_key] = max(0, min(pos, screen - outer))
 
 
-def set_media_devices_defaults(config: Dict[str, Any], salt: int = 0) -> None:
+def set_media_devices_defaults(config: Dict[str, Any], salt: int = 0,
+                               seed: Optional[int] = None) -> None:
     """Give the identity a plausible set of media devices.
 
     The patched media backend (media-device-spoofing.patch) enumerates and
@@ -1006,7 +1081,11 @@ def set_media_devices_defaults(config: Dict[str, Any], salt: int = 0) -> None:
         os_key = 'mac'
     else:
         os_key = 'lin'
-    config.update(draw_media_devices(os_key, identity_seed(config, salt)))
+    # A frozen pinned seed wins over the salt-derived seed so pin
+    # edits do not redraw the device list (pinned_identity_seed).
+    config.update(draw_media_devices(
+        os_key, seed if seed is not None
+        else identity_seed(config, salt)))
 
 
 _MEDIA_DEVICES_CACHE: Optional[Dict[str, Any]] = None

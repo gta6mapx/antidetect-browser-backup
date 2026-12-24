@@ -140,6 +140,14 @@ class WarmupRunner:
             if step.action == "open_url" and "url" in params \
                     and pool.get("urls"):
                 params["url"] = pool["urls"][variant % len(pool["urls"])]
+                # Lane B: the rest of the pool becomes fallback
+                # sites (shuffled per run) so one blocked/down site
+                # no longer fails the step and its dependent
+                # scroll/dwell/cookie steps with it.
+                fallbacks = [u for u in pool["urls"]
+                             if u != params["url"]]
+                rng.shuffle(fallbacks)
+                params["fallback_urls"] = fallbacks
             # Per-run duration jitter so dwell/scroll/watch timings are
             # not byte-identical across profiles (F7/M1).
             for key in ("duration_sec", "watch_seconds"):
@@ -291,10 +299,18 @@ class WarmupRunner:
                     if seed_history:
                         history_seeded, warning = self._seed_history(
                             profile_name, persona, seed)
-                        if warning and warning.startswith("ERROR: "):
-                            errors.append(warning[len("ERROR: "):])
-                        elif warning:
-                            warnings.append(warning)
+                        if warning:
+                            # Lane B: seeding is auxiliary (disclosed
+                            # fabricated history); its failure used
+                            # to land in errors and the `if not
+                            # errors` gate below then skipped the
+                            # launch entirely — 0 steps for a locked
+                            # places.sqlite. It is a disclosed
+                            # warning now; browsing always runs.
+                            warnings.append(
+                                warning[len("ERROR: "):]
+                                if warning.startswith("ERROR: ")
+                                else warning)
                     if not errors:
                         try:
                             _lock = profile_lock or acquired_lock

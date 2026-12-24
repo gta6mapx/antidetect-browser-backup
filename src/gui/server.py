@@ -5169,82 +5169,144 @@ def create_app() -> FastAPI:
         return {"relays": out}
 
     # -- analytics (VIP dashboard) -----------------------------------------
-    _analytics_cache: dict = {"at": 0.0, "data": None}
+    _analytics_cache: dict = {"at": 0.0, "data": None, "names": None,
+                              "launch_errors": 0}
 
-    @app.get("/api/analytics/overview")
-    def analytics_overview():
-        """Master analytics: profiles, Gmail sessions, proxies, issues.
-
-        Cached 60s — session audit walks profile dirs (fine at 1000 scale).
-        """
-        import time
-        now = time.time()
-        if _analytics_cache["data"] and now - _analytics_cache["at"] < 60:
-            # Cached heavy aggregates, but live running/issue state
-            # is refreshed from the registry on every call (#5).
-            cached = dict(_analytics_cache["data"])
-            live_now = _live_status_map()
-            names_now = [p.get("name") for p in _profile_manager.list()]
-            buckets_now = _status_buckets(names_now, live_now)
-            cached["profiles"] = {
-                **cached.get("profiles", {}),
-                "total": len(names_now), **buckets_now}
-            cached["cached"] = True
-            cached["cache_age_s"] = round(now - _analytics_cache["at"], 1)
-            cached["stale_sections"] = [
-                "gmail", "sessions", "trust", "disk", "issues"]
-            cached["relays"] = [
-                {"profile": n, "verdict": st["verdict"],
-                 "upstream": st["upstream"]}
-                for n, e in list(_running.items())
-                for st in [_relay_status_for(e)] if st is not None]
-            return cached
-        profiles = _profile_manager.list()
-        total = len(profiles)
-        # Status/error live in the _running registry (+ drive
-        # overlay), never on raw personas (#5: this used to read
-        # p["status"] and report running: 0 forever).
-        live = _live_status_map()
-        buckets = _status_buckets(
-            [p.get("name") for p in profiles], live)
-        running = buckets["running"]
-        # Session health via rookie-cookies audit (no browser launch).
-        health = {"healthy": 0, "no_gmail": 0, "stale": 0,
-                  "empty": 0, "never": 0, "error": 0}
-        issues = []
-        gmail_in = 0
-        for p in profiles:
-            name = p.get("name", "")
-            try:
-                st = _session_status_for(name)
-            except Exception:
-                health["error"] += 1
-                continue
-            s = st.get("status", "error")
-            health[s] = health.get(s, 0) + 1
-            if st.get("gmail_logged_in"):
-                gmail_in += 1
-            if s == "stale":
-                issues.append({"type": "stale_session", "profile": name,
-                               "detail": st.get("detail", "")})
-            if live.get(name, {}).get("error"):
-                issues.append({"type": "launch_error", "profile": name,
-                               "detail": str(live[name]["error"])[:120]})
-        # Proxies + groups.
+    def _analytics_cheap(profiles):
+        """Engines/groups/proxies sections — no disk walk, so these
+        stay fresh even on a cached analytics response (Lane D:
+        they used to lag the refreshed profile total, so the page's
+        own numbers did not add up)."""
         try:
             n_proxies = len(_proxy_manager.list())
         except Exception:
             n_proxies = 0
         try:
-            groups = _profile_manager.list_groups()
-            n_groups = len(groups)
+            n_groups = len(_profile_manager.list_groups())
         except Exception:
             n_groups = 0
-        # Engine split.
         engines = {}
         for p in profiles:
-            e = p.get("engine") or "camoufox"
+            raw = p.get("engine") or "camoufox"
+            try:
+                from src.engines import normalize_engine_name
+                e = normalize_engine_name(raw)
+            except Exception:
+                # Legacy/imported alias or unknown value: fold case
+                # so one engine never splits into two bars.
+                e = str(raw).strip().lower() or "camoufox"
             engines[e] = engines.get(e, 0) + 1
+        group_counts: dict = {}
+        for p in profiles:
+            g = p.get("group_name") or "Ungrouped"
+            group_counts[g] = group_counts.get(g, 0) + 1
+        groups_top = sorted(group_counts.items(),
+                             key=lambda kv: -kv[1])[:8]
+        return {
+            "proxies": {"total": n_proxies},
+            "groups": {"total": n_groups,
+                       "total_including_ungrouped": len(group_counts),
+                       "top": [{"name": k, "count": v}
+                               for k, v in groups_top]},
+            "engines": engines,
+        }
+
+    def _analytics_relays(names):
+        # Only live profiles: a _running entry left behind by a
+        # trashed/deleted profile must not add a relay line for a
+        # profile the fleet total does not count.
+        name_set = set(names)
+        return [
+            {"profile": n, "verdict": st["verdict"],
+             "upstream": st["upstream"]}
+            for n, e in list(_running.items()) if n in name_set
+            for st in [_relay_status_for(e)] if st is not None]
+
+    @app.get("/api/analytics/overview")
+    def analytics_overview(refresh: bool = False):
+        """Master analytics: profiles, Gmail sessions, proxies, issues.
+
+        Cached 60s — session audit walks profile dirs (fine at 1000
+        scale). ``refresh=1`` (the page's Refresh button) bypasses
+        the cache; a changed profile set always recomputes so every
+        denominator on the page describes the same fleet.
+        """
+        import time
+        now = time.time()
+        profiles = _profile_manager.list()
+        names = [p.get("name") for p in profiles]
+        if (not refresh and _analytics_cache["data"]
+                and now - _analytics_cache["at"] < 60
+                and _analytics_cache["names"] == frozenset(names)):
+            # Cached heavy aggregates, but live running/issue state
+            # is refreshed from the registry on every call (#5).
+            # names=... so an external/orphan browser counts running
+            # here exactly as on the Profiles page (Lane D).
+            cached = dict(_analytics_cache["data"])
+            live_now = _live_status_map(names=names)
+            buckets_now = _status_buckets(names, live_now)
+            cached["profiles"] = {
+                **cached.get("profiles", {}),
+                "total": len(names), **buckets_now}
+            cached.update(_analytics_cheap(profiles))
+            # Launch errors are live state; stale-session issues
+            # stay from the snapshot. Adjust the count by the delta
+            # (the issues list itself is capped at 50).
+            fresh_launch = [
+                {"type": "launch_error", "profile": n,
+                 "detail": str(live_now[n]["error"])[:120]}
+                for n in names if live_now.get(n, {}).get("error")]
+            cached["issues"] = (
+                [i for i in cached.get("issues", [])
+                 if i.get("type") == "stale_session"]
+                + fresh_launch)[:50]
+            cached["issue_count"] = max(
+                0, cached.get("issue_count", 0)
+                - _analytics_cache["launch_errors"]
+                + len(fresh_launch))
+            cached["cached"] = True
+            cached["cache_age_s"] = round(now - _analytics_cache["at"], 1)
+            cached["stale_sections"] = [
+                "gmail", "sessions", "trust", "disk", "issues"]
+            cached["relays"] = _analytics_relays(names)
+            return cached
+        total = len(profiles)
+        # Status/error live in the _running registry (+ drive
+        # overlay), never on raw personas (#5: this used to read
+        # p["status"] and report running: 0 forever).
+        # names=... : external/orphan browsers count running here
+        # exactly as on the Profiles page (Lane D).
+        live = _live_status_map(names=names)
+        buckets = _status_buckets(names, live)
+        # Session health via rookie-cookies audit (no browser launch).
+        health = {"healthy": 0, "no_gmail": 0, "stale": 0,
+                  "empty": 0, "never": 0, "error": 0}
+        issues = []
+        gmail_in = 0
+        launch_errors = 0
+        for p in profiles:
+            name = p.get("name", "")
+            try:
+                st = _session_status_for(name)
+            except Exception:
+                # Lane D: a session-audit error must not swallow
+                # this profile's launch error below.
+                health["error"] += 1
+                st = None
+            if st is not None:
+                s = st.get("status", "error")
+                health[s] = health.get(s, 0) + 1
+                if st.get("gmail_logged_in"):
+                    gmail_in += 1
+                if s == "stale":
+                    issues.append({"type": "stale_session",
+                                   "profile": name,
+                                   "detail": st.get("detail", "")})
+            if live.get(name, {}).get("error"):
+                launch_errors += 1
+                issues.append({"type": "launch_error", "profile": name,
+                               "detail": str(live[name]["error"])[:120]})
+        cheap = _analytics_cheap(profiles)
         _load_last_used()
         # Trust scores (fast consistency checks only, no network).
         trust_buckets = {"excellent": 0, "good": 0, "fair": 0, "poor": 0}
@@ -5278,29 +5340,64 @@ def create_app() -> FastAPI:
                     trust_buckets["poor"] += 1
         except Exception:
             pass
-        # Groups breakdown (top 8).
-        group_counts: dict = {}
-        for p in profiles:
-            g = p.get("group_name") or "Ungrouped"
-            group_counts[g] = group_counts.get(g, 0) + 1
-        groups_top = sorted(group_counts.items(), key=lambda kv: -kv[1])[:8]
-        # Disk usage.
-        disk_mb, disk_n = 0.0, 0
+        # Disk usage (Lane D): "Disk Used" is live + trash dirs —
+        # trashed profiles still occupy disk until purged, and
+        # excluding them understated the total vs the folder on
+        # disk. avg is live MB per profile that has a dir (a
+        # never-launched profile has no dir to average in).
+        # Symlinks are not followed/counted at target size and
+        # hardlinked files count once, so shared files never
+        # double-count.
+        disk_mb, trash_mb, disk_n = 0.0, 0.0, 0
         try:
+            import stat as _stat
             from src import paths as _paths
-            for p in profiles:
-                pdir = str(_paths.profile_dir(p.get("name", "")))
-                if not os.path.isdir(pdir):
-                    continue
+            seen_dirs: set = set()
+            seen_inodes: set = set()
+
+            def _dir_mb(pdir):
                 sz = 0
                 for _r, _d, fs in os.walk(pdir):
                     for fn in fs:
                         try:
-                            sz += os.path.getsize(os.path.join(_r, fn))
+                            st = os.lstat(os.path.join(_r, fn))
                         except OSError:
-                            pass
-                disk_mb += sz / (1024 * 1024)
+                            continue
+                        if _stat.S_ISLNK(st.st_mode):
+                            continue
+                        if st.st_nlink > 1:
+                            key = (st.st_dev, st.st_ino)
+                            if key in seen_inodes:
+                                continue
+                            seen_inodes.add(key)
+                        sz += st.st_size
+                return sz / (1024 * 1024)
+
+            for p in profiles:
+                pdir = str(_paths.profile_dir(p.get("name", "")))
+                if not os.path.isdir(pdir):
+                    continue
+                # Case-variant names share one dir on Windows:
+                # count that dir once.
+                key = os.path.realpath(pdir).casefold()
+                if key in seen_dirs:
+                    continue
+                seen_dirs.add(key)
+                disk_mb += _dir_mb(pdir)
                 disk_n += 1
+            try:
+                trashed = _profile_manager.list_trash()
+            except Exception:
+                trashed = []
+            for p in trashed:
+                pdir = str(_paths.profile_dir(p.get("name", "")))
+                if not os.path.isdir(pdir):
+                    continue
+                key = os.path.realpath(pdir).casefold()
+                if key in seen_dirs:
+                    continue
+                seen_dirs.add(key)
+                trash_mb += _dir_mb(pdir)
         except Exception:
             pass
         # Recent activity.
@@ -5315,19 +5412,18 @@ def create_app() -> FastAPI:
             "gmail": {"logged_in": gmail_in, "total": total,
                       "pct": round(100 * gmail_in / total) if total else 0},
             "sessions": health,
-            "proxies": {"total": n_proxies},
-            "groups": {"total": n_groups,
-                       "total_including_ungrouped": len(group_counts),
-                       "top": [{"name": k, "count": v} for k, v in groups_top]},
-            "engines": engines,
+            **cheap,
             "trust": {"avg": (round(trust_sum / trust_n, 1)
                               if trust_n else None),
                       "buckets": trust_buckets, "scored": trust_n,
                       "total": total,
                       "meaning": "identity consistency of launched "
                                  "profiles only; not site trust"},
-            "disk": {"total_mb": round(disk_mb, 1),
-                     "avg_mb": round(disk_mb / total, 1) if total else 0,
+            "disk": {"total_mb": round(disk_mb + trash_mb, 1),
+                     "live_mb": round(disk_mb, 1),
+                     "trash_mb": round(trash_mb, 1),
+                     "avg_mb": (round(disk_mb / disk_n, 1)
+                                if disk_n else 0),
                      "profiles_with_dir": disk_n},
             "activity": [{"action": a.get("action"), "target": a.get("target"),
                           "user": a.get("username"), "ts": a.get("ts"),
@@ -5337,14 +5433,12 @@ def create_app() -> FastAPI:
             "issue_count": len(issues),
             # Relay one-line verdicts (#6): proxy dead / site
             # failing / proxy OK per running relayed profile.
-            "relays": [
-                {"profile": n, "verdict": st["verdict"],
-                 "upstream": st["upstream"]}
-                for n, e in list(_running.items())
-                for st in [_relay_status_for(e)] if st is not None],
+            "relays": _analytics_relays(names),
         }
         _analytics_cache["at"] = now
         _analytics_cache["data"] = data
+        _analytics_cache["names"] = frozenset(names)
+        _analytics_cache["launch_errors"] = launch_errors
         return data
 
     # -- warmup (Phase 6) --------------------------------------------------
@@ -6030,15 +6124,40 @@ def create_app() -> FastAPI:
 
     @app.post("/api/scraper/save")
     def scraper_save(request: Request, payload: dict):
-        """Save checked proxies into the proxy store. Body: {"proxies": [...]}."""
-        items = payload.get("proxies", [])[:100]
+        """Save checked proxies into the proxy store. Body: {"proxies": [...]}.
+
+        Lane C: name allocation must skip names already in the
+        store (``n = len(existing)`` regenerated e.g. ``scraped-2``
+        after ``scraped-1`` was deleted, so the save silently
+        skipped everything); proxy auth in the payload is preserved
+        (dropping it stored an authenticated proxy credential-free,
+        to 407 at use time — invalid auth skips the item instead of
+        saving it bare); malformed items skip instead of 500ing the
+        whole batch. Role/private-host rules unchanged: viewer is
+        refused by the middleware, member private hosts skip,
+        admin keeps full local use.
+        """
+        items = payload.get("proxies", [])
+        if items is None:
+            items = []
+        if not isinstance(items, list):
+            raise HTTPException(400, "proxies must be a list")
+        items = items[:100]
         added, skipped = [], []
         existing = {p["name"] for p in _proxy_manager.list()}
-        n = len(existing)
+        n = 1
         for p in items:
-            host = (p.get("host") or "").strip()
+            if not isinstance(p, dict):
+                skipped.append(p)
+                continue
+            host = p.get("host")
+            host = host.strip() if isinstance(host, str) else ""
+            raw_port = p.get("port", 0)
+            if isinstance(raw_port, bool):
+                skipped.append(p)
+                continue
             try:
-                port = int(p.get("port", 0))
+                port = int(raw_port)
             except (TypeError, ValueError):
                 skipped.append(p)
                 continue
@@ -6050,11 +6169,17 @@ def create_app() -> FastAPI:
                 if is_private_host(host):
                     skipped.append(p)
                     continue
-            n += 1
+            while "scraped-%d" % n in existing:
+                n += 1
             name = "scraped-%d" % n
             try:
-                _proxy_manager.add(name, host, port,
-                                   ptype=(p.get("type") or "http"))
+                _proxy_manager.add(
+                    name, host, port,
+                    username=p.get("username") or None,
+                    password=p.get("password") or None,
+                    ptype=str(p.get("type") or "http").strip().lower())
+                existing.add(name)
+                n += 1
                 added.append(name)
             except ValueError:
                 skipped.append(p)
